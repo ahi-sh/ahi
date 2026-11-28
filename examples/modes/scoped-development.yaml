@@ -1,4 +1,4 @@
-# Example: grouped permissions for all nine tools. Unlisted actions are denied.
+# Example: grouped permissions across the builtin tools. Unlisted tools and actions are denied.
 version: 2
 default_mode: development
 modes:
@@ -20,6 +20,7 @@ modes:
             - docs
         - tools:
             - edit_file
+            - edit_lines
             - write_file
           paths:
             - docs
@@ -58,6 +59,7 @@ modes:
       files:
         - tools:
             - edit_file
+            - edit_lines
             - write_file
           paths:
             - docs/published

@@ -40,7 +40,7 @@ pub(crate) const RETIRED_FILE_NAME: &str = "ahi.actions.yaml";
 
 /// Builtin tools that change files. They are governed by `action: file_write`
 /// rules, never by `tool_call`, so the filename states the trust boundary.
-pub(crate) const WRITE_TOOLS: [&str; 2] = ["edit_file", "write_file"];
+pub(crate) const WRITE_TOOLS: [&str; 3] = ["edit_file", "edit_lines", "write_file"];
 /// The builtin tool that runs a program. Governed by `action: command`
 /// rules, matched on an argv prefix and a working directory.
 pub(crate) const COMMAND_TOOL: &str = "run_command";
@@ -257,12 +257,13 @@ mod tests {
     use super::*;
     use std::fs;
 
-    const TOOLS: [&str; 7] = [
+    const TOOLS: [&str; 8] = [
         "read_file",
         "list_dir",
         "find_files",
         "search_files",
         "edit_file",
+        "edit_lines",
         "write_file",
         "run_command",
     ];
@@ -407,10 +408,25 @@ mod tests {
         );
         assert_eq!(
             policy.advertised_tools(),
-            ["edit_file", "write_file"],
-            "both advertised, in first-seen order"
+            ["edit_file", "write_file", "edit_lines"],
+            "all three advertised, in first-seen order"
         );
-        assert_eq!(policy.rules[2].tools, ["edit_file", "write_file"]);
+        assert_eq!(
+            policy.rules[2].tools,
+            ["edit_file", "edit_lines", "write_file"],
+            "a rule naming no tool governs every write tool"
+        );
+        assert_eq!(
+            policy.evaluate("edit_lines", "tests/x.rs", &[]),
+            Verdict::Approve {
+                rule_id: "any-tests".into()
+            }
+        );
+        assert_eq!(
+            policy.evaluate("edit_lines", "src/main.rs", &[]),
+            Verdict::Deny { rule_id: None },
+            "edit-src governs edit_file only"
+        );
         assert_eq!(policy.rules[0].action, ActionKind::FileWrite);
         let approve = |rule: &str| Verdict::Approve {
             rule_id: rule.into(),

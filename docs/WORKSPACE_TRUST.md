@@ -6,7 +6,7 @@ New workspaces start in **Plan**. A workspace policy takes precedence at startup
 | --- | --- |
 | Plan | Read/search workspace files, load skill instructions, inspect Git, and read/write a temporary draft. No workspace writes, host commands, script execution or delegation. |
 | Trusted | Use ordinary tools, host commands, configured workers and bundled scripts without routine approvals. This bypasses workspace rules but not built-in protected paths and tool limits. It is not a sandbox. |
-| Full Access | Everything Trusted allows, and the six file tools (`read_file`, `list_dir`, `find_files`, `search_files`, `edit_file`, `write_file`) also accept an absolute host path. Chosen only from `/mode` and confirmed with **f** each process; see below. |
+| Full Access | Everything Trusted allows, and the seven file tools (`read_file`, `list_dir`, `find_files`, `search_files`, `edit_file`, `edit_lines`, `write_file`) also accept an absolute host path. Chosen only from `/mode` and confirmed with **f** each process; see below. |
 
 ## Full Access
 

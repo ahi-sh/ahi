@@ -2883,7 +2883,7 @@ def main() -> None:
             followup = gateway_requests[-1][2]["messages"]
             assert followup[-2]["tool_calls"][0]["id"] == "call_1", followup
             assert followup[-1] == {"role": "tool", "tool_call_id": "call_1",
-                                    "content": "pub fn tool_fixture() {}\n"}, followup
+                                    "content": "[lines 1-1 of 1]\n1 | pub fn tool_fixture() {}\n"}, followup
             session.capture("tool-approved-result")
             session.send("verify tool denial\r")
             session.expect("› 1. read_file src/lib.rs")

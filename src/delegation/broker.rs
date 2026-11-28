@@ -164,6 +164,7 @@ pub(super) fn restrict(
                     | "search_files"
                     | "write_file"
                     | "edit_file"
+                    | "edit_lines"
                     | "plan_scratch"
             ) && child.allows(t)
                 && parent.allows(t)

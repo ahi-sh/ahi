@@ -24,14 +24,14 @@ fn discovered_names_cannot_be_replaced_by_file_or_ancestor_symlinks() {
         .unwrap();
     let regex = Regex::new("needle").unwrap();
     let budget = AtomicU64::new(SCAN_BUDGET);
-    let mut scanner = Scanner::new(&workspace, &regex, &budget);
+    let mut scanner = Scanner::new(&workspace, &regex, &budget, 0);
     match scanner.scan(candidate) {
         FileResult::Hits(hits) => assert_eq!(hits.rendered, "nested/data.txt:1:needle inside"),
         _ => panic!("ordinary descendant must be readable"),
     }
     assert_eq!(
         crate::tools::read_file::run(&workspace, candidate, None, None),
-        Ok(("needle inside\n".into(), 1))
+        Ok(("[lines 1-1 of 1]\n1 | needle inside\n".into(), 1))
     );
     assert_eq!(
         crate::tools::read_file::run(&workspace, "nested", None, None),
@@ -66,7 +66,7 @@ fn discovered_names_cannot_be_replaced_by_file_or_ancestor_symlinks() {
     }
     assert_eq!(
         crate::tools::read_file::run(&workspace, candidate, None, None),
-        Ok(("needle restored\n".into(), 1))
+        Ok(("[lines 1-1 of 1]\n1 | needle restored\n".into(), 1))
     );
     fs::remove_dir_all(root).unwrap();
     fs::remove_dir_all(outside).unwrap();
