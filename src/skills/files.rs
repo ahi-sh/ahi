@@ -16,7 +16,7 @@ pub(crate) fn valid_reference(path: &str) -> bool {
         && !path.chars().any(char::is_control)
 }
 
-pub(super) fn checked_file(root: &Path, relative: &str) -> Result<PathBuf, String> {
+fn checked_file(root: &Path, relative: &str) -> Result<PathBuf, String> {
     if !valid_reference(relative) {
         return Err(
             "file must be a relative path inside the skill directory, without '.' or '..'".into(),
@@ -40,7 +40,7 @@ pub(super) fn checked_file(root: &Path, relative: &str) -> Result<PathBuf, Strin
     Ok(path)
 }
 
-pub(super) fn read(root: &Path, relative: &str) -> Result<String, String> {
+pub(super) fn open(root: &Path, relative: &str) -> Result<(fs::File, u64), String> {
     let _path = checked_file(root, relative)?;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let file = ahi_unix::directory::Directory::open(root)
@@ -54,10 +54,14 @@ pub(super) fn read(root: &Path, relative: &str) -> Result<String, String> {
     if !metadata.is_file() {
         return Err(format!("{relative} is not a regular file"));
     }
-    if metadata.len() > MAX_FILE_BYTES {
+    Ok((file, metadata.len()))
+}
+
+pub(super) fn read(root: &Path, relative: &str) -> Result<String, String> {
+    let (file, size) = open(root, relative)?;
+    if size > MAX_FILE_BYTES {
         return Err(format!(
-            "{relative} is {} bytes; the cap is {MAX_FILE_BYTES}",
-            metadata.len()
+            "{relative} is {size} bytes; the cap is {MAX_FILE_BYTES}"
         ));
     }
     let mut bytes = Vec::new();

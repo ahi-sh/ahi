@@ -397,8 +397,21 @@ impl ChatScreen {
             }
             crate::tool_policy::ExecutionMode::Policy => policy,
         };
-        let catalog =
-            crate::skills::enumerate(&self.workspace_root, std::env::home_dir().as_deref());
+        let home = std::env::home_dir();
+        let (catalog, skills) = match crate::system_prompt::DiscoveryPaths::discover(
+            &self.workspace_root,
+            home.as_deref(),
+        ) {
+            Ok(paths) => {
+                let catalog = crate::skills::enumerate(paths.repository, paths.operator_home);
+                let summary = header::skills_text(&catalog, policy.as_ref());
+                (catalog, summary)
+            }
+            Err(error) => (
+                crate::skills::Catalog::default(),
+                format!("Skills: {error}"),
+            ),
+        };
         self.skill_menu.names = catalog.skills.iter().map(|skill| skill.id()).collect();
         self.skill_menu.descriptions = catalog
             .skills
@@ -414,7 +427,6 @@ impl ChatScreen {
                 )
             })
             .collect();
-        let skills = header::skills_text(&catalog, policy.as_ref());
         let text = header::text(
             120,
             &self.selection.model,

@@ -1,15 +1,97 @@
+use std::collections::BTreeMap;
+
+use serde::Serialize;
 use serde_json::{json, Value};
 
-use super::{ActionKind, ActionPolicy, Effect, ExecutionMode, ToolRule};
+use super::{ActionKind, ActionPolicy, Effect, ExecutionMode, ToolRule, Verdict};
 
 const MAX_SUMMARY_BYTES: usize = 32 * 1024;
 
+#[derive(Default)]
+pub(crate) struct CommandCatalog {
+    pub(crate) argv: bool,
+    pub(crate) scripts: BTreeMap<String, Vec<ScriptCall>>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct ScriptCall {
+    script: String,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    path: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    args: Vec<String>,
+}
+
 impl ActionPolicy {
+    pub(crate) fn command_catalog<'a>(
+        &self,
+        skills: impl Iterator<Item = &'a crate::skills::Skill>,
+    ) -> CommandCatalog {
+        let argv = self.rules.iter().any(|rule| {
+            rule.action == ActionKind::Command
+                && rule.effect == Effect::Approve
+                && !matches!(
+                    self.evaluate(
+                        super::COMMAND_TOOL,
+                        rule.path.as_deref().unwrap_or(""),
+                        rule.argv.as_deref().unwrap_or_default()
+                    ),
+                    Verdict::Deny { .. }
+                )
+        });
+        let mut scripts = BTreeMap::new();
+        for skill in skills {
+            let id = skill.id();
+            let approvals: Vec<_> = self
+                .rules
+                .iter()
+                .filter(|rule| {
+                    rule.effect == Effect::Approve
+                        && rule
+                            .skill_script
+                            .as_ref()
+                            .is_some_and(|(selector, _)| rule.selects_skill(selector, &id))
+                })
+                .collect();
+            if approvals.is_empty() {
+                continue;
+            }
+            for script in crate::skills::runnable_scripts(skill) {
+                // Denies cover prefixes. If a rule's own minimum arguments and
+                // directory are denied, every extension of that call is denied too.
+                let approved = approvals.iter().find(|rule| {
+                    rule.selects_script(&id, &script)
+                        && !matches!(
+                            self.evaluate_skill_command(
+                                &id,
+                                &script,
+                                rule.path.as_deref().unwrap_or(""),
+                                rule.argv.as_deref().unwrap_or_default()
+                            ),
+                            Verdict::Deny { .. }
+                        )
+                });
+                if let Some(rule) = approved {
+                    scripts
+                        .entry(id.clone())
+                        .or_insert_with(Vec::new)
+                        .push(ScriptCall {
+                            script,
+                            path: rule.path.clone().unwrap_or_default(),
+                            args: rule.argv.clone().unwrap_or_default(),
+                        });
+                }
+            }
+        }
+        CommandCatalog { argv, scripts }
+    }
+
     pub(crate) fn capability_details(
         &self,
         mode: &ExecutionMode,
         advertised: &[&str],
         visible_skills: &[String],
+        commands: &CommandCatalog,
     ) -> String {
         if advertised.is_empty() {
             return String::new();
@@ -43,7 +125,7 @@ impl ActionPolicy {
                 .map(String::as_str)
                 .filter(|tool| advertised.contains(tool))
                 .collect();
-            if tools.is_empty() || !rule_visible(rule, visible_skills) {
+            if tools.is_empty() || !rule_visible(rule, visible_skills, commands) {
                 continue;
             }
             let line = describe_rule(rule, &tools).to_string();
@@ -59,21 +141,25 @@ impl ActionPolicy {
     }
 }
 
-fn rule_visible(rule: &ToolRule, visible_skills: &[String]) -> bool {
-    let selector = match rule.action {
-        ActionKind::Skill => rule.argv.as_ref().and_then(|argv| argv.first()),
-        ActionKind::SkillCommand => rule.skill_script.as_ref().map(|(skill, _)| skill),
-        _ => return true,
-    };
-    selector.is_some_and(|selector| {
-        if let Some(scope) = selector.strip_suffix('*') {
-            visible_skills.iter().any(|id| id.starts_with(scope))
-        } else {
-            visible_skills.iter().any(|id| {
-                id == selector || (rule.effect == Effect::Deny && id.eq_ignore_ascii_case(selector))
-            })
-        }
-    })
+fn rule_visible(rule: &ToolRule, visible_skills: &[String], commands: &CommandCatalog) -> bool {
+    match rule.action {
+        ActionKind::Skill => rule
+            .argv
+            .as_ref()
+            .and_then(|argv| argv.first())
+            .is_some_and(|selector| {
+                visible_skills
+                    .iter()
+                    .any(|id| rule.selects_skill(selector, id))
+            }),
+        ActionKind::SkillCommand => commands.scripts.iter().any(|(id, paths)| {
+            paths
+                .iter()
+                .any(|call| rule.selects_script(id, &call.script))
+        }),
+        ActionKind::Command => commands.argv,
+        _ => true,
+    }
 }
 
 fn describe_rule(rule: &ToolRule, tools: &[&str]) -> Value {

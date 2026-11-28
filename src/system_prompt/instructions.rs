@@ -13,17 +13,32 @@ pub(crate) struct Instructions {
     guidance: String,
 }
 
+pub(crate) struct DiscoveryPaths<'a> {
+    pub(crate) directory: &'a Path,
+    pub(crate) repository: &'a Path,
+    pub(crate) operator_home: Option<&'a Path>,
+}
+
+impl<'a> DiscoveryPaths<'a> {
+    pub(crate) fn discover(directory: &'a Path, operator_home: Option<&'a Path>) -> Result<Self> {
+        Ok(Self {
+            directory,
+            repository: repository_root(directory)?,
+            operator_home,
+        })
+    }
+}
+
 impl Instructions {
-    pub(crate) fn load(directory: &Path, operator_home: Option<&Path>) -> Result<Self> {
-        let repository = repository_root(directory)?;
+    pub(crate) fn load(paths: &DiscoveryPaths<'_>) -> Result<Self> {
         let mut text = String::new();
-        if let Some(home) = operator_home {
+        if let Some(home) = paths.operator_home {
             append_file(&mut text, "Operator", &home.join(".agents/AGENTS.md"), true)?;
         }
         append_file(
             &mut text,
             "Repository",
-            &repository.join("AGENTS.md"),
+            &paths.repository.join("AGENTS.md"),
             false,
         )?;
         Ok(Self { guidance: text })

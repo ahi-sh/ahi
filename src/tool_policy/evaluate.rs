@@ -12,6 +12,22 @@ impl ToolRule {
             .as_deref()
             .is_none_or(|prefix| argv.len() >= prefix.len() && argv[..prefix.len()] == *prefix)
     }
+
+    pub(super) fn selects_skill(&self, selector: &str, skill: &str) -> bool {
+        if let Some(scope) = selector.strip_suffix("/*") {
+            return skill.split_once('/').is_some_and(|(name, _)| name == scope);
+        }
+        selector == skill || (self.effect == Effect::Deny && selector.eq_ignore_ascii_case(skill))
+    }
+
+    pub(super) fn selects_script(&self, skill: &str, script: &str) -> bool {
+        self.skill_script.as_ref().is_some_and(|(id, path)| {
+            self.selects_skill(id, skill)
+                && (path == "scripts/**"
+                    || path == script
+                    || (self.effect == Effect::Deny && path.eq_ignore_ascii_case(script)))
+        })
+    }
 }
 
 impl ActionPolicy {
@@ -62,16 +78,7 @@ impl ActionPolicy {
             rule.argv
                 .as_ref()
                 .and_then(|argv| argv.first())
-                .is_some_and(|selector| {
-                    if matches!(selector.as_str(), "operator/*" | "repo/*") {
-                        name.split_once('/')
-                            .is_some_and(|(scope, _)| selector == &format!("{scope}/*"))
-                    } else if rule.effect == Effect::Deny {
-                        selector.eq_ignore_ascii_case(name)
-                    } else {
-                        selector == name
-                    }
-                })
+                .is_some_and(|selector| rule.selects_skill(selector, name))
         };
         if let Some(rule) = skill_rules().find(|rule| rule.effect == Effect::Deny && matches(rule))
         {
@@ -101,15 +108,8 @@ impl ActionPolicy {
         args: &[String],
     ) -> Verdict {
         let matching = |rule: &ToolRule| {
-            let Some((skill_selector, script_selector)) = &rule.skill_script else {
-                return false;
-            };
             let deny = rule.effect == Effect::Deny;
-            let equal = |a: &str, b: &str| a == b || (deny && a.eq_ignore_ascii_case(b));
-            (equal(skill_selector, skill)
-                || (skill_selector == "operator/*" && skill.starts_with("operator/"))
-                || (skill_selector == "repo/*" && skill.starts_with("repo/")))
-                && (equal(script_selector, script) || script_selector == "scripts/**")
+            rule.selects_script(skill, script)
                 && rule.argv_matches(args)
                 && rule.path.as_deref().is_none_or(|prefix| {
                     if deny {

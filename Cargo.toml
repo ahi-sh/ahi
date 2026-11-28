@@ -52,6 +52,9 @@ unicode-width = "=0.2.3"
 ureq = { version = "=3.5.2", default-features = false, features = ["rustls"] }
 yaml-rust2 = "=0.13.1"
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "=1.1.6", features = ["fs"] }
+
 # In-repo Win32 clipboard; with ahi-unix, the only unsafe code in the workspace.
 [target.'cfg(windows)'.dependencies]
 ahi-win32 = { path = "crates/ahi-win32", version = "=0.1.1" }

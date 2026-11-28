@@ -8,6 +8,7 @@
 //! never write it and never create a grant.
 
 mod capabilities;
+pub(crate) use capabilities::CommandCatalog;
 mod config;
 mod evaluate;
 mod mode;

@@ -3118,6 +3118,78 @@ fn advertised_tools(request: &serde_json::Value) -> Vec<String> {
         .collect()
 }
 
+#[cfg(unix)]
+#[test]
+fn worktree_script_can_run_on_the_first_call_from_a_subdirectory() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let script = "scripts/checks/verify";
+    let (url, server) = server_sequence(vec![
+        calls_stream(&[(
+            "verify",
+            "run_command",
+            json!({
+                "skill": "repo/rust-review", "script": script, "path": "checks", "args": ["--verify"]
+            }),
+        )]),
+        text_stream("done"),
+    ]);
+    let policy = "version: 1\nrules:\n\
+        - {id: scripts, action: skill_command, match: {skill: repo/rust-review, script: 'scripts/**', path: checks, argv: [--verify]}, effect: approve}\n\
+        - {id: private, action: skill_command, match: {skill: repo/rust-review, script: scripts/checks/private}, effect: deny}\n";
+    let fixture = skill_fixture(&url, policy);
+    git2::Repository::init(&fixture.workspace).unwrap();
+    let directory = fixture.workspace.join("src");
+    fs::create_dir(directory.join("checks")).unwrap();
+    fs::write(
+        directory.join("checks/evidence"),
+        "verified inside the requested cwd",
+    )
+    .unwrap();
+    let skill = fixture.workspace.join(".agents/skills/rust-review");
+    fs::create_dir_all(skill.join("scripts/checks")).unwrap();
+    for (name, mode) in [
+        (script, 0o755),
+        ("scripts/checks/private", 0o755),
+        ("scripts/checks/inactive", 0o644),
+    ] {
+        let file = skill.join(name);
+        fs::write(&file, "#!/bin/sh\ncat evidence\n").unwrap();
+        fs::set_permissions(file, fs::Permissions::from_mode(mode)).unwrap();
+    }
+    let mut backend = fixture
+        .backend()
+        .in_workspace(directory)
+        .with_actions(Some(fixture.workspace.join("ahi.tools.yaml")));
+    let events = collect(&mut backend, request());
+    assert_eq!(events.last(), Some(&ResponseEvent::Completed));
+    let requests = server.join().unwrap();
+    assert_eq!(requests.len(), 2);
+    let first = request_body(&requests[0]);
+    assert_eq!(advertised_tools(&first), ["run_command"]);
+    let schema = &first["tools"][0]["function"];
+    let description = schema["description"].as_str().unwrap();
+    for expected in ["repo/rust-review", script, "--verify", "checks"] {
+        assert!(description.contains(expected), "{description}");
+    }
+    for hidden in [
+        "scripts/checks/private",
+        "scripts/checks/inactive",
+        ".agents/skills",
+        "Look twice",
+    ] {
+        assert!(!description.contains(hidden), "{description}");
+    }
+    let continuation = request_body(&requests[1]);
+    assert_eq!(continuation["tools"], first["tools"]);
+    let result = continuation["messages"].as_array().unwrap().last().unwrap();
+    assert_eq!(result["tool_call_id"], "verify");
+    assert!(result["content"]
+        .as_str()
+        .unwrap()
+        .contains("verified inside the requested cwd"));
+}
+
 #[test]
 fn an_approved_skill_is_advertised_by_description_and_loaded_as_a_tool_result() {
     let (url, server) = server_sequence(vec![
@@ -3150,7 +3222,12 @@ fn an_approved_skill_is_advertised_by_description_and_loaded_as_a_tool_result() 
         text_stream("done"),
     ]);
     let fixture = skill_fixture(&url, SKILL_RULES);
-    let (events, approvals) = collect_answering(&mut fixture.backend(), request(), vec![]);
+    git2::Repository::init(&fixture.workspace).unwrap();
+    let mut backend = fixture
+        .backend()
+        .in_workspace(fixture.workspace.join("src"))
+        .with_actions(Some(fixture.workspace.join("ahi.tools.yaml")));
+    let (events, approvals) = collect_answering(&mut backend, request(), vec![]);
     assert!(approvals.is_empty());
     let got = results(&events);
     assert_eq!(got[0].0, "c1");
@@ -3286,7 +3363,7 @@ fn explicit_skill_is_loaded_once_before_the_first_model_request() {
         .as_str()
         .unwrap();
     assert!(description.contains("Private review"));
-    assert!(description.contains("source: repo; location:"));
+    assert!(!description.contains("location:"));
     assert!(!description.contains("Bash(*)"));
     assert_eq!(advertised_tools(&first), ["read_file", "load_skill"]);
 }
