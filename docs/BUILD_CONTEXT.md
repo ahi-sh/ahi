@@ -88,3 +88,15 @@ To inspect compiler evidence on that host, install the same ahi version there an
 ```json
 {"target":"firmware","argv":["ahi","tools","inspect-build-context","{\"language\":\"c\",\"source\":\"src/main.c\",\"select\":\"obj/device/main.o\",\"header\":\"platform.h\",\"dependency_file\":\"obj/device/main.d\",\"include_trace_file\":\"obj/device/main.includes\"}"]}
 ```
+
+## Read local build diagnostics
+
+Request structured output for one authorized local command by adding `diagnostics` to its arguments.
+
+```json
+{"argv":["make","test"],"diagnostics":{}}
+```
+
+The report includes the executing host, working directory, requested command and exit status. A printed compiler command can be recorded as a possible source of a diagnostic. A failing test after a successful compile remains attributed to the requested build command when the output lacks evidence of the failing subprocess.
+
+By default the parser reads the bounded stdout and stderr captures. Set `AHI_COMMAND_DIAGNOSTIC_LOGS=1` on the executing ahi process to retain full raw streams as owner-only files under its cache. The raw files contain the original bytes. Recognized credentials are masked in the structured report. SSH calls currently return ordinary command output. Structured diagnostics for remote builds remain open in issue #155.

@@ -7,7 +7,7 @@
 //! successful tool call whose content says `exit N`.
 
 use std::ffi::OsString;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -79,6 +79,7 @@ pub(super) fn run(
     cwd: &Path,
     timeout_secs: u64,
     toolchain_env: &[String],
+    diagnostics: Option<(&super::diagnostics::Request, &Path)>,
     cancel: &AtomicBool,
     mut report: impl FnMut(CommandUpdate),
 ) -> Result<(String, CommandReport, CommandOutput), RunError> {
@@ -88,6 +89,20 @@ pub(super) fn run(
     if !cwd.is_dir() {
         return Err(RunError::before("not a directory"));
     }
+    let capture = diagnostics
+        .filter(|_| super::diagnostics::retain_logs())
+        .map(|(_, cache)| super::diagnostics::Capture::create(cache))
+        .transpose()
+        .map_err(|_| RunError::before("cannot create private command diagnostic log"))?;
+    let log = |name| {
+        capture
+            .as_ref()
+            .map(|capture| capture.stream(name))
+            .transpose()
+            .map_err(|_| RunError::before("cannot open private command diagnostic log"))
+    };
+    let stdout_log = log("stdout.log")?;
+    let stderr_log = log("stderr.log")?;
     let mut env = crate::precommit::local_hook::scrub_env(std::env::vars_os(), toolchain_env);
     // The hook runner's marker is not this; name the caller honestly.
     env.retain(|(key, _)| key != "PRE_COMMIT");
@@ -121,14 +136,15 @@ pub(super) fn run(
         .map_err(|_| RunError::before("cannot start the program (not found or not executable)"))?;
     report(CommandUpdate::Started);
     let (send, pending) = std::sync::mpsc::channel();
+    let live_stdout = diagnostics.is_none().then_some(send);
     let stdout = child
         .stdout
         .take()
-        .map(|pipe| thread::spawn(move || drain(pipe, Some(send))));
+        .map(|pipe| thread::spawn(move || drain(pipe, live_stdout, stdout_log)));
     let stderr = child
         .stderr
         .take()
-        .map(|pipe| thread::spawn(move || drain(pipe, None)));
+        .map(|pipe| thread::spawn(move || drain(pipe, None, stderr_log)));
     // Coalesce tiny writes. The drain sends only the bounded retained prefix.
     let mut flush = || {
         let bytes: Vec<u8> = pending.try_iter().flatten().collect();
@@ -162,14 +178,14 @@ pub(super) fn run(
             }
         }
     };
-    let join = |handle: Option<thread::JoinHandle<(Vec<u8>, bool)>>| {
+    let join = |handle: Option<thread::JoinHandle<(Vec<u8>, bool, bool)>>| {
         handle
             .and_then(|h| h.join().ok())
-            .unwrap_or((Vec::new(), false))
+            .unwrap_or((Vec::new(), false, false))
     };
-    let (out, out_cut) = join(stdout);
+    let (out, out_cut, out_complete) = join(stdout);
     flush();
-    let (err, err_cut) = join(stderr);
+    let (err, err_cut, err_complete) = join(stderr);
     let duration_ms = started.elapsed().as_millis();
     let Some(status) = status else {
         return Err(RunError::after(if cancelled {
@@ -179,6 +195,33 @@ pub(super) fn run(
         }));
     };
     let exit_code = status.code();
+    let report = CommandReport {
+        exit_code,
+        duration_ms,
+        env_names,
+    };
+    if let Some((request, _)) = diagnostics {
+        if !out_complete || !err_complete {
+            return Err(RunError::after(
+                "cannot retain complete command diagnostic log",
+            ));
+        }
+        let streams = CommandOutput {
+            stdout: String::from_utf8_lossy(&out).into_owned(),
+            stderr: String::from_utf8_lossy(&err).into_owned(),
+            stdout_cut: out_cut,
+            stderr_cut: err_cut,
+        };
+        let content = super::diagnostics::report(capture, request, argv, cwd, exit_code, streams)
+            .map_err(|_| RunError::after("cannot read command diagnostic log"))?;
+        let output = CommandOutput {
+            stdout: content.clone(),
+            stderr: String::new(),
+            stdout_cut: false,
+            stderr_cut: false,
+        };
+        return Ok((content, report, output));
+    }
     let mut content = match exit_code {
         Some(code) => format!("exit {code}"),
         None => "exit (killed by signal)".to_string(),
@@ -190,11 +233,7 @@ pub(super) fn run(
     }
     Ok((
         content,
-        CommandReport {
-            exit_code,
-            duration_ms,
-            env_names,
-        },
+        report,
         CommandOutput {
             stdout: String::from_utf8_lossy(&out)
                 .trim_end_matches('\n')
@@ -220,14 +259,30 @@ fn kill_tree(child: &mut Child) {
 /// Read a pipe to its end, keeping the first `MAX_STREAM_BYTES` and noting
 /// whether more arrived. The pipe is drained fully so the child never
 /// blocks on a full buffer.
-fn drain(mut pipe: impl Read, live: Option<std::sync::mpsc::Sender<Vec<u8>>>) -> (Vec<u8>, bool) {
+fn drain(
+    mut pipe: impl Read,
+    live: Option<std::sync::mpsc::Sender<Vec<u8>>>,
+    mut log: Option<std::fs::File>,
+) -> (Vec<u8>, bool, bool) {
     let mut kept = Vec::new();
     let mut cut = false;
+    let mut complete = true;
     let mut buffer = [0u8; 8192];
     loop {
         match pipe.read(&mut buffer) {
-            Ok(0) | Err(_) => break,
+            Ok(0) => break,
+            Err(_) => {
+                complete = false;
+                break;
+            }
             Ok(n) => {
+                if log
+                    .as_mut()
+                    .is_some_and(|file| file.write_all(&buffer[..n]).is_err())
+                {
+                    complete = false;
+                    log = None;
+                }
                 let room = MAX_STREAM_BYTES.saturating_sub(kept.len());
                 if n > room {
                     cut = true;
@@ -242,7 +297,7 @@ fn drain(mut pipe: impl Read, live: Option<std::sync::mpsc::Sender<Vec<u8>>>) ->
             }
         }
     }
-    (kept, cut)
+    (kept, cut, complete)
 }
 
 fn section(content: &mut String, name: &str, bytes: &[u8], cut: bool) {

@@ -763,7 +763,7 @@ impl ToolRuntime {
         ran: Option<bool>,
     ) -> ToolRecord {
         let record = ToolRecord::Command {
-            argv: prepared.argv().to_vec(),
+            argv: prepared.recorded_argv().into_owned(),
             cwd: match prepared.ssh() {
                 Some(destination) => format!(
                     "SSH {} ({})",

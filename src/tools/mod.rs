@@ -31,6 +31,7 @@ mod plan_scratch;
 mod structural_search;
 mod symbol_lookup;
 pub(crate) use plan_scratch::Scratch;
+mod diagnostics;
 mod find_files;
 mod helpers;
 mod list_dir;
@@ -202,11 +203,13 @@ pub(super) enum Arguments {
         ssh: Option<Box<ssh_target::Destination>>,
         argv: Vec<String>,
         timeout_secs: u64,
+        diagnostics: Option<diagnostics::Request>,
     },
     SkillCommand {
         // Scoped ID, relative script path, then arguments.
         argv: Vec<String>,
         timeout_secs: u64,
+        diagnostics: Option<diagnostics::Request>,
     },
     /// `load_skill`: `name` holds the one skill name, as a list so policy
     /// and grants match it the way they match an argv prefix; `file` names
@@ -277,6 +280,22 @@ impl PreparedCall {
         }
     }
 
+    pub(super) fn recorded_argv(&self) -> std::borrow::Cow<'_, [String]> {
+        match &self.arguments {
+            Arguments::Command {
+                argv,
+                diagnostics: Some(_),
+                ..
+            }
+            | Arguments::SkillCommand {
+                argv,
+                diagnostics: Some(_),
+                ..
+            } => diagnostics::redact_argv(argv).into(),
+            _ => self.argv().into(),
+        }
+    }
+
     /// What the call would do, from its arguments alone, for the approval
     /// prompt: line counts for a write, the command line for a command,
     /// nothing for a read. No file is touched. The command line is the one
@@ -284,7 +303,7 @@ impl PreparedCall {
     pub(super) fn detail(&self) -> String {
         match &self.arguments {
             Arguments::Command { .. } | Arguments::SkillCommand { .. } => {
-                let command = run_command::render(self.argv());
+                let command = run_command::render(&self.recorded_argv());
                 match self.ssh() {
                     Some(destination) => {
                         format!("{} — {command}", destination.endpoint.location(&self.path))
@@ -555,13 +574,15 @@ pub(super) fn schemas(
                 let mut properties = json!({
                     "path": string("Working directory relative to the workspace; defaults to '.'"),
                     "timeout": integer("Seconds before the program is killed", 1),
+                    "diagnostics": {"type":"object","description":"Report build/test diagnostics from command output. Full private logs are retained only when enabled by the operator.",
+                        "properties":{"target":string("Selected build target or top module, when known")},"additionalProperties":false}
                 });
                 if commands.argv || !commands.ssh_targets.is_empty() {
                     description.push_str(" For a direct command, supply argv without a shell.");
                     properties["argv"] = json!({"type":"array", "items":{"type":"string"}, "minItems":1, "description":"Program and arguments, one element each"});
                 }
                 if !commands.ssh_targets.is_empty() {
-                    description.push_str(" For SSH, supply a saved target and argv. Path is relative to its checkout.");
+                    description.push_str(" For SSH, supply a saved target and argv. Path is relative to its checkout. Diagnostics require the execution host.");
                     properties["target"] = json!({"type":"string","enum":commands.ssh_targets});
                 }
                 if !commands.scripts.is_empty() {
@@ -649,6 +670,7 @@ struct RawArguments {
     overwrite: Option<bool>,
     argv: Option<Vec<String>>,
     timeout: Option<u64>,
+    diagnostics: Option<diagnostics::Request>,
     worker: Option<String>,
     prompt: Option<String>,
     task: Option<String>,
@@ -761,6 +783,7 @@ pub(super) fn prepare_with_targets(
     let no_paging = raw.offset.is_none() && raw.limit.is_none();
     let no_command = raw.target.is_none()
         && raw.argv.is_none()
+        && raw.diagnostics.is_none()
         && raw.skill.is_none()
         && raw.script.is_none()
         && raw.args.is_none()
@@ -876,7 +899,7 @@ pub(super) fn prepare_with_targets(
                 Some(secs) => secs.min(run_command::MAX_TIMEOUT_SECS),
             };
             let ssh = if let Some(name) = raw.target {
-                if scoped {
+                if scoped || raw.diagnostics.is_some() {
                     return Err("SSH targets take argv, path and timeout only");
                 }
                 if argv[0].starts_with('-') {
@@ -890,13 +913,30 @@ pub(super) fn prepare_with_targets(
             } else {
                 None
             };
+            let diagnostics = raw.diagnostics;
+            if let Some(request) = &diagnostics {
+                request.validate()?;
+                if !scoped
+                    && Path::new(&argv[0])
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|name| name.eq_ignore_ascii_case("ssh"))
+                {
+                    return Err("SSH command diagnostics require a report from the execution host");
+                }
+            }
             if scoped {
-                Arguments::SkillCommand { argv, timeout_secs }
+                Arguments::SkillCommand {
+                    argv,
+                    timeout_secs,
+                    diagnostics,
+                }
             } else {
                 Arguments::Command {
                     ssh,
                     argv,
                     timeout_secs,
+                    diagnostics,
                 }
             }
         }
@@ -1109,9 +1149,16 @@ pub(super) fn execute(
             })
         }
         Arguments::Command {
-            argv, timeout_secs, ..
+            argv,
+            timeout_secs,
+            diagnostics,
+            ..
         }
-        | Arguments::SkillCommand { argv, timeout_secs } => {
+        | Arguments::SkillCommand {
+            argv,
+            timeout_secs,
+            diagnostics,
+        } => {
             let ssh = call.ssh();
             let cwd = workspace
                 .resolve(if ssh.is_some() { "" } else { &call.path })
@@ -1149,13 +1196,16 @@ pub(super) fn execute(
                 &cwd,
                 *timeout_secs,
                 toolchain_env,
+                diagnostics
+                    .as_ref()
+                    .map(|request| (request, workspace.cache.as_path())),
                 cancel,
                 command_update,
             )?;
             Ok(Executed {
                 content,
                 detail: Some(ToolDetail::Command {
-                    argv: argv.clone(),
+                    argv: call.recorded_argv().into_owned(),
                     exit_code: report.exit_code,
                     stdout: output.stdout,
                     stderr: output.stderr,
@@ -2763,6 +2813,7 @@ mod tests {
                 ssh: None,
                 argv: vec!["sh".into(), "-c".into(), "echo 'a b'".into()],
                 timeout_secs: run_command::MAX_TIMEOUT_SECS,
+                diagnostics: None,
             },
             "timeout is clamped"
         );
@@ -2821,6 +2872,7 @@ mod tests {
                         ssh: None,
                         argv: argv.iter().map(|t| t.to_string()).collect(),
                         timeout_secs: timeout,
+                        diagnostics: None,
                     },
                 },
                 &workspace,
@@ -2892,6 +2944,7 @@ mod tests {
                     ssh: None,
                     argv: vec!["sh".into(), "-c".into(), "sleep 30 & sleep 30".into()],
                     timeout_secs: 60,
+                    diagnostics: None,
                 },
             },
             &workspace,
