@@ -11,6 +11,11 @@ fn selected_hdl_port_and_multiline_instance() {
             ("sv", "search_code", structural("systemverilog", "*.sv")),
             ("v", "search_code", structural("verilog", "*.v")),
             (
+                "params",
+                "search_code",
+                json!({"language":"verilog","path":"src","glob":"*.v","pattern":"Child #(.WIDTH($W)) $INSTANCE(.rst, $$$);"}),
+            ),
+            (
                 "host",
                 "lookup_symbol",
                 lookup("native.tree.json", "definition", "top.sv", 3, 6),
@@ -128,6 +133,10 @@ fn selected_hdl_port_and_multiline_instance() {
     assert_eq!(instances[0]["source"], "Child old(.clk(x));");
     assert_eq!(
         instances[1]["source"],
+        "Child #(.WIDTH(8)) wide[1:0](.rst, .clk(x));"
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(content("params")).unwrap()["source"],
         "Child #(.WIDTH(8)) wide[1:0](.rst, .clk(x));"
     );
     assert_eq!(content("host"), "src/native.sv:1:26-1:29");

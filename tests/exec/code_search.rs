@@ -20,11 +20,23 @@ fn scoped_structural_search_and_replacement_previews() {
             ),
             ("rust", "search_code", search("rust", "$X.emit($Y)")),
             ("c", "search_code", search("c", "emit($X);")),
+            (
+                "positions",
+                "search_code",
+                json!({"path":"src","language":"c","pattern":"emit($X);","selector":"call_expression"}),
+            ),
+            ("incomplete", "search_code", search("c", "emit($X)")),
+            ("broken", "search_code", search("c", "if (")),
             ("cpp", "search_code", search("cpp", "$X.emit($Y)")),
             (
                 "rewrite",
                 "preview_replacement",
                 json!({"path":"src","kind":"structural","language":"python","pattern":"emit($X)","replacement":"record($X)"}),
+            ),
+            (
+                "selected",
+                "preview_replacement",
+                json!({"path":"src","kind":"structural","language":"c","pattern":"emit($X);","selector":"call_expression","replacement":"record($X)"}),
             ),
             (
                 "raw",
@@ -45,9 +57,12 @@ fn scoped_structural_search_and_replacement_previews() {
     for (name, source) in [
         ("script.py", python),
         ("ignored.py", "emit(9)"),
-        ("main.c", "void f(){emit(1);}"),
+        ("main.c", "void f(){emit(1); x = emit(2);}"),
         ("method.cpp", "void f(){obj.emit(1);}"),
-        ("lib.rs", "impl Widget { fn f(&self){ self.emit(1); } }"),
+        (
+            "lib.rs",
+            "impl Widget { fn f(&self){ self.emit(1); } }\nfn free(){ other.emit(2); }",
+        ),
         (".gitignore", "ignored.py\n"),
     ] {
         fs::write(src.join(name), source).unwrap();
@@ -88,18 +103,38 @@ fn scoped_structural_search_and_replacement_previews() {
         content("limited").contains("results truncated")
             && !content("limited").contains("ignored.py")
     );
-    for (id, source) in [
-        ("rust", "self.emit(1)"),
-        ("cpp", "obj.emit(1)"),
-        ("c", "emit(1);"),
-    ] {
-        assert_eq!(
-            serde_json::from_str::<Value>(content(id))
-                .unwrap_or_else(|_| panic!("{id} {}", content(id)))["source"],
-            source
-        );
-    }
+    let sources = |id: &str| -> Vec<Value> {
+        content(id)
+            .lines()
+            .map(|line| {
+                serde_json::from_str::<Value>(line).unwrap_or_else(|_| panic!("{id} {line}"))
+                    ["source"]
+                    .clone()
+            })
+            .collect()
+    };
+    // A pattern alone does not scope matches to the enclosing impl block.
+    assert_eq!(
+        sources("rust"),
+        vec![json!("self.emit(1)"), json!("other.emit(2)")]
+    );
+    assert_eq!(sources("cpp"), vec![json!("obj.emit(1)")]);
+    assert_eq!(sources("c"), vec![json!("emit(1);")]);
+    assert_eq!(
+        sources("positions"),
+        vec![json!("emit(1)"), json!("emit(2)")]
+    );
+    assert_eq!(
+        content("incomplete"),
+        "[no matches; the pattern parses as macro_type_specifier]"
+    );
+    assert!(
+        content("broken").contains("syntax error"),
+        "{}",
+        content("broken")
+    );
     assert!(content("rewrite").contains("+record(2)"));
+    assert!(content("selected").contains("+void f(){record(1); x = record(2);}"));
     assert!(content("raw").contains("raw$1(1)") && content("regex").contains("count(1)"));
     assert_eq!(fs::read_to_string(src.join("script.py")).unwrap(), python);
     fs::remove_dir_all(dir).unwrap();
