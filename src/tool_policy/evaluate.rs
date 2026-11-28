@@ -151,9 +151,24 @@ impl ActionPolicy {
     /// `path` is the file, directory, or working directory the call names;
     /// `argv` is empty for every tool but `run_command`.
     pub(crate) fn evaluate(&self, tool: &str, path: &str, argv: &[String]) -> Verdict {
+        self.evaluate_target(tool, None, path, argv)
+    }
+
+    pub(crate) fn evaluate_ssh(&self, target: &str, path: &str, argv: &[String]) -> Verdict {
+        self.evaluate_target(super::COMMAND_TOOL, Some(target), path, argv)
+    }
+
+    fn evaluate_target(
+        &self,
+        tool: &str,
+        target: Option<&str>,
+        path: &str,
+        argv: &[String],
+    ) -> Verdict {
         let matching = || {
             self.rules.iter().filter(move |rule| {
-                rule.skill_script.is_none()
+                rule.ssh_target.as_deref() == target
+                    && rule.skill_script.is_none()
                     && rule.governs(tool)
                     && rule.argv_matches(argv)
                     && rule
@@ -169,6 +184,7 @@ impl ActionPolicy {
         let folded = path.to_lowercase();
         if let Some(rule) = self.rules.iter().find(|rule| {
             rule.effect == Effect::Deny
+                && rule.ssh_target.as_deref() == target
                 && rule.skill_script.is_none()
                 && rule.governs(tool)
                 && rule.argv_matches(argv)

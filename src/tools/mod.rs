@@ -14,8 +14,8 @@
 //! an absolute host path. The same spelling, symlink, protected-name, state
 //! exclusion, and output rules apply there; only the anchor differs.
 
-mod code_search;
 pub(crate) mod build_context;
+mod code_search;
 mod compilation_database;
 pub(crate) mod delegate;
 mod hdl;
@@ -40,6 +40,7 @@ pub(crate) use load_skill::SkillReport;
 pub(crate) mod read_file;
 mod run_command;
 mod search_files;
+pub(crate) mod ssh_target;
 mod write_file;
 
 use serde::Deserialize;
@@ -198,6 +199,7 @@ pub(super) enum Arguments {
         overwrite: bool,
     },
     Command {
+        ssh: Option<Box<ssh_target::Destination>>,
         argv: Vec<String>,
         timeout_secs: u64,
     },
@@ -238,7 +240,17 @@ pub(super) struct PreparedCall {
 impl PreparedCall {
     /// What the operator sees and approves: the path only. Patterns are
     /// never shown, so a prompt cannot carry model-chosen text.
+    pub(super) fn ssh(&self) -> Option<&ssh_target::Destination> {
+        match &self.arguments {
+            Arguments::Command { ssh, .. } => ssh.as_deref(),
+            _ => None,
+        }
+    }
+
     pub(super) fn target(&self) -> &str {
+        if let Some(destination) = self.ssh() {
+            return &destination.name;
+        }
         match &self.arguments {
             Arguments::LocalDelegate(_) => return crate::delegation::local::SELECTOR,
             Arguments::Delegate { worker, .. } => return &worker[0],
@@ -271,8 +283,14 @@ impl PreparedCall {
     /// argument the operator must see to decide, so it is shown.
     pub(super) fn detail(&self) -> String {
         match &self.arguments {
-            Arguments::Command { argv, .. } | Arguments::SkillCommand { argv, .. } => {
-                run_command::render(argv)
+            Arguments::Command { .. } | Arguments::SkillCommand { .. } => {
+                let command = run_command::render(self.argv());
+                match self.ssh() {
+                    Some(destination) => {
+                        format!("{} — {command}", destination.endpoint.location(&self.path))
+                    }
+                    None => command,
+                }
             }
             Arguments::Skill { file, .. } => match file {
                 Some(file) => format!("reference {file}"),
@@ -536,11 +554,15 @@ pub(super) fn schemas(
                 let mut description = String::from("Run a program in a workspace directory. Returns the exit code, stdout and stderr (32 KiB per stream). Default timeout 120 s, maximum 600.");
                 let mut properties = json!({
                     "path": string("Working directory relative to the workspace; defaults to '.'"),
-                    "timeout": integer("Seconds before the program is killed", 1)
+                    "timeout": integer("Seconds before the program is killed", 1),
                 });
-                if commands.argv {
+                if commands.argv || !commands.ssh_targets.is_empty() {
                     description.push_str(" For a direct command, supply argv without a shell.");
                     properties["argv"] = json!({"type":"array", "items":{"type":"string"}, "minItems":1, "description":"Program and arguments, one element each"});
+                }
+                if !commands.ssh_targets.is_empty() {
+                    description.push_str(" For SSH, supply a saved target and argv. Path is relative to its checkout.");
+                    properties["target"] = json!({"type":"string","enum":commands.ssh_targets});
                 }
                 if !commands.scripts.is_empty() {
                     description.push_str(" For a bundled script, supply skill, script and any indicated path or argument prefix. Available calls by skill: ");
@@ -555,7 +577,17 @@ pub(super) fn schemas(
                 ToolSchema {
                     name: RUN_COMMAND,
                     description: description.into(),
-                    parameters: json!({"type":"object","properties":properties,"additionalProperties":false}),
+                    parameters: {
+                        let mut schema = json!({"type":"object","properties":properties,"additionalProperties":false});
+                        if !commands.argv && !commands.ssh_targets.is_empty() {
+                            if commands.scripts.is_empty() {
+                                schema["required"] = json!(["target","argv"]);
+                            } else {
+                                schema["oneOf"] = json!([{"required":["target","argv"]},{"required":["skill","script"]}]);
+                            }
+                        }
+                        schema
+                    },
                 }
             },
         })
@@ -597,6 +629,7 @@ fn skill_description(skills: &[&crate::skills::Skill]) -> String {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawArguments {
+    target: Option<String>,
     skill: Option<String>,
     script: Option<String>,
     args: Option<Vec<String>>,
@@ -635,9 +668,18 @@ pub(super) fn prepare(call: &ToolCall) -> Result<PreparedCall, &'static str> {
 /// Parse a call's arguments. With `host_paths` (Full Access only) the file
 /// tools also accept an absolute host path, normalized lexically like a
 /// relative one; no other tool does, and nothing on disk is consulted.
+#[cfg(test)]
 pub(super) fn prepare_scoped(
     call: &ToolCall,
     host_paths: bool,
+) -> Result<PreparedCall, &'static str> {
+    prepare_with_targets(call, host_paths, &ssh_target::Targets::new())
+}
+
+pub(super) fn prepare_with_targets(
+    call: &ToolCall,
+    host_paths: bool,
+    targets: &ssh_target::Targets,
 ) -> Result<PreparedCall, &'static str> {
     let tool = BUILTIN
         .into_iter()
@@ -717,7 +759,8 @@ pub(super) fn prepare_scoped(
         && raw.content.is_none()
         && raw.overwrite.is_none();
     let no_paging = raw.offset.is_none() && raw.limit.is_none();
-    let no_command = raw.argv.is_none()
+    let no_command = raw.target.is_none()
+        && raw.argv.is_none()
         && raw.skill.is_none()
         && raw.script.is_none()
         && raw.args.is_none()
@@ -832,10 +875,29 @@ pub(super) fn prepare_scoped(
                 Some(0) => return Err(INVALID),
                 Some(secs) => secs.min(run_command::MAX_TIMEOUT_SECS),
             };
+            let ssh = if let Some(name) = raw.target {
+                if scoped {
+                    return Err("SSH targets take argv, path and timeout only");
+                }
+                if argv[0].starts_with('-') {
+                    return Err("an SSH executable cannot start with a dash");
+                }
+                let endpoint = targets
+                    .get(&name)
+                    .ok_or("no policy-approved saved SSH target with that name")?
+                    .clone();
+                Some(Box::new(ssh_target::Destination { name, endpoint }))
+            } else {
+                None
+            };
             if scoped {
                 Arguments::SkillCommand { argv, timeout_secs }
             } else {
-                Arguments::Command { argv, timeout_secs }
+                Arguments::Command {
+                    ssh,
+                    argv,
+                    timeout_secs,
+                }
             }
         }
         READ_FILE => {
@@ -1046,16 +1108,24 @@ pub(super) fn execute(
                 skill: None,
             })
         }
-        Arguments::Command { argv, timeout_secs }
+        Arguments::Command {
+            argv, timeout_secs, ..
+        }
         | Arguments::SkillCommand { argv, timeout_secs } => {
+            let ssh = call.ssh();
             let cwd = workspace
-                .resolve(&call.path)
+                .resolve(if ssh.is_some() { "" } else { &call.path })
                 .map_err(|message| ToolFailure {
                     message: message.into(),
                     ran: Some(false),
                 })?;
             let resolved;
-            let command = if matches!(call.arguments, Arguments::SkillCommand { .. }) {
+            let command = if let Some(destination) = ssh {
+                let program = helpers::analysis_program(workspace.root(), "ssh")
+                    .ok_or("cannot find an operator-installed SSH client")?;
+                resolved = destination.endpoint.command(&program, &call.path, argv);
+                &resolved
+            } else if matches!(call.arguments, Arguments::SkillCommand { .. }) {
                 let skill = skills
                     .get(&argv[0])
                     .ok_or("no valid skill with that scoped ID is installed")?;
@@ -1066,6 +1136,13 @@ pub(super) fn execute(
                 &resolved
             } else {
                 argv
+            };
+            let agent_environment;
+            let toolchain_env = if ssh.is_some() {
+                agent_environment = [String::from("SSH_AUTH_SOCK")];
+                &agent_environment[..]
+            } else {
+                toolchain_env
             };
             let (content, report, output) = run_command::run(
                 command,
@@ -2683,8 +2760,9 @@ mod tests {
         assert_eq!(
             ok(json!({"argv": ["sh", "-c", "echo 'a b'"], "timeout": 5000})).arguments,
             Arguments::Command {
+                ssh: None,
                 argv: vec!["sh".into(), "-c".into(), "echo 'a b'".into()],
-                timeout_secs: run_command::MAX_TIMEOUT_SECS
+                timeout_secs: run_command::MAX_TIMEOUT_SECS,
             },
             "timeout is clamped"
         );
@@ -2740,6 +2818,7 @@ mod tests {
                     tool: RUN_COMMAND,
                     path: path.into(),
                     arguments: Arguments::Command {
+                        ssh: None,
                         argv: argv.iter().map(|t| t.to_string()).collect(),
                         timeout_secs: timeout,
                     },
@@ -2810,6 +2889,7 @@ mod tests {
                 tool: RUN_COMMAND,
                 path: String::new(),
                 arguments: Arguments::Command {
+                    ssh: None,
                     argv: vec!["sh".into(), "-c".into(), "sleep 30 & sleep 30".into()],
                     timeout_secs: 60,
                 },

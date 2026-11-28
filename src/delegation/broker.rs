@@ -60,6 +60,7 @@ fn covers(broad: &crate::tool_policy::ToolRule, narrow: &crate::tool_policy::Too
     broad.action == narrow.action
         && narrow.tools.iter().all(|t| broad.tools.contains(t))
         && broad.skill_script == narrow.skill_script
+        && broad.ssh_target == narrow.ssh_target
         && broad.path.as_deref().is_none_or(|p| {
             crate::tool_policy::path_within(p, narrow.path.as_deref().unwrap_or(""))
         })

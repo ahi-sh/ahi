@@ -40,3 +40,4 @@ docs/*
 !docs/MODEL_CONTEXT.md
 !docs/SOURCE_SEARCH.md
 
+!docs/BUILD_CONTEXT.md

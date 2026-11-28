@@ -61,6 +61,8 @@ struct ScriptGroup {
 #[serde(deny_unknown_fields)]
 struct Commands {
     #[serde(default)]
+    ssh_target: Option<String>,
+    #[serde(default)]
     programs: Vec<String>,
     #[serde(default)]
     argv_prefixes: Vec<Vec<String>>,
@@ -244,6 +246,7 @@ impl Modes {
                             push(
                                 "command",
                                 RawMatch {
+                                    ssh_target: commands.ssh_target.clone(),
                                     argv: Some(prefix.clone()),
                                     path: Some(dir.clone()),
                                     ..Default::default()

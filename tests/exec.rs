@@ -23,6 +23,9 @@ mod hdl_search;
 
 #[path = "exec/python_symbols.rs"]
 mod python_symbols;
+#[cfg(unix)]
+#[path = "exec/ssh_command.rs"]
+mod ssh_command;
 #[path = "exec/symbol_lookup.rs"]
 mod symbol_lookup;
 

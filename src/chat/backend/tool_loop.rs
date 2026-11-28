@@ -69,6 +69,7 @@ pub(super) struct TurnContext {
 pub(super) struct ToolRuntime {
     policy: ActionPolicy,
     workspace: Workspace,
+    ssh_targets: tools::ssh_target::Targets,
     /// Where `audit.log` lives; every write appends a line there.
     state_dir: PathBuf,
     turn: TurnContext,
@@ -153,7 +154,13 @@ impl ToolRuntime {
         if advertised.is_empty() {
             return Ok(None);
         }
+        let ssh_targets = if advertised.iter().any(|tool| tool == tools::RUN_COMMAND) {
+            tools::ssh_target::load(&state.config, &policy.ssh_targets())?
+        } else {
+            Default::default()
+        };
         Ok(Some(Self {
+            ssh_targets,
             workspace,
             state_dir: state.state.clone(),
             turn,
@@ -174,7 +181,7 @@ impl ToolRuntime {
             !skill.disable_model_invocation || self.explicit_skills.contains(&skill.id())
         };
         let skills: Vec<_> = self.skills.iter().filter(|skill| visible(skill)).collect();
-        let commands = if self
+        let mut commands = if self
             .advertised
             .iter()
             .any(|name| name == tools::RUN_COMMAND)
@@ -184,12 +191,18 @@ impl ToolRuntime {
         } else {
             Default::default()
         };
+        commands
+            .ssh_targets
+            .retain(|name| self.ssh_targets.contains_key(name));
         let enabled: Vec<_> = self
             .advertised
             .iter()
             .filter(|tool| tool.as_str() != tools::LOAD_SKILL || !skills.is_empty())
             .filter(|tool| {
-                tool.as_str() != tools::RUN_COMMAND || commands.argv || !commands.scripts.is_empty()
+                tool.as_str() != tools::RUN_COMMAND
+                    || commands.argv
+                    || !commands.scripts.is_empty()
+                    || !commands.ssh_targets.is_empty()
             })
             .cloned()
             .collect();
@@ -282,12 +295,12 @@ impl ToolRuntime {
     ) -> Result<Vec<ChatMessage>> {
         let mut plans: Vec<Plan> = calls
             .iter()
-            .map(
-                |call| match tools::prepare_scoped(call, self.mode.host_paths()) {
+            .map(|call| {
+                match tools::prepare_with_targets(call, self.mode.host_paths(), &self.ssh_targets) {
                     Err(message) => Plan::Done(Box::new(error(&call.name, None, message))),
                     Ok(prepared) => self.plan(prepared),
-                },
-            )
+                }
+            })
             .collect();
         let cancelled = self.ask(calls, &mut plans, sender)?;
         let mut messages = Vec::with_capacity(calls.len());
@@ -405,6 +418,13 @@ impl ToolRuntime {
             )));
         }
         let verdict = match &prepared.arguments {
+            Arguments::Command {
+                ssh: Some(destination),
+                argv,
+                ..
+            } => self
+                .policy
+                .evaluate_ssh(&destination.name, &prepared.path, argv),
             Arguments::SkillCommand { argv, .. } => {
                 self.policy
                     .evaluate_skill_command(&argv[0], &argv[1], &prepared.path, &argv[2..])
@@ -449,6 +469,7 @@ impl ToolRuntime {
                     && grant.destination == self.destination
                     && grant.tool == prepared.tool
                     && path_within(&grant.prefix, &prepared.path)
+                    && grant.ssh.as_ref() == prepared.ssh()
                     && grant.skill_script == skill_script
                     && if skill_script {
                         prepared.argv() == grant.argv
@@ -538,6 +559,7 @@ impl ToolRuntime {
                                 tool: prepared.tool.to_string(),
                                 prefix,
                                 skill_script,
+                                ssh: prepared.ssh().cloned(),
                                 argv: if skill_script || prepared.tool == tools::LOAD_SKILL {
                                     prepared.argv().to_vec()
                                 } else {
@@ -742,7 +764,14 @@ impl ToolRuntime {
     ) -> ToolRecord {
         let record = ToolRecord::Command {
             argv: prepared.argv().to_vec(),
-            cwd: prepared.path.clone(),
+            cwd: match prepared.ssh() {
+                Some(destination) => format!(
+                    "SSH {} ({})",
+                    destination.name,
+                    destination.endpoint.location(&prepared.path)
+                ),
+                None => prepared.path.clone(),
+            },
             outcome: outcome.to_string(),
             ran,
             exit_code: report.exit_code,

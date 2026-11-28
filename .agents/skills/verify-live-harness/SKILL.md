@@ -72,3 +72,10 @@ For numbered reads, line edits, or search context, run `cargo test --all-feature
 3. Submit a natural-language request. Don't supply the JSON template or the expected hidden value. Observe picker state, approval prompt, streaming, and exit only where relevant. On failure, don't broaden permissions or spend another turn without authorization.
 4. Inspect `ahi session show "$id" --json` with the same binary/state. Pair each assistant `calls[].id` with its tool `result.call_id`; inspect arguments, exit code and content/presentation. Compare against the fixture and the observed screen. Distinguish a malformed request, a policy decision, an execution error and a display-only failure.
 5. Report binary version, model, surface, requested/active mode, fixture, session ID and separate verdicts for invocation, effect and display. Mark unobserved layers **not tested**. Keep captures local, then remove only the disposable fixture.
+
+
+## Verify per-call SSH and build evidence
+
+Run `cargo test --locked --all-features --test exec build_context:: -- --include-ignored` for build inspection. Installations of Clang, uv, Cargo, Icarus Verilog, Verilator and Yosys must already be available for the toolchain fixture.
+
+Run `cargo test --locked --all-features --test exec ssh_command:: -- --ignored` on a host with an OpenSSH client and server that support a disposable loopback login. The fixture creates temporary keys, a known-hosts file and separate local and SSH checkout directories. Check the target name advertised to the model, exact remote argument values, execution directory, exit status and policy denials. Use the tool result from the build host to establish which compiler and header the selected translation unit used. The operator configuration and policy examples are in `docs/BUILD_CONTEXT.md`.
