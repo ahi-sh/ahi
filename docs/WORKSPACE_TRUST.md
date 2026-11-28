@@ -6,7 +6,11 @@ New workspaces start in **Plan**. A workspace policy takes precedence at startup
 | --- | --- |
 | Plan | Read/search workspace files, load skill instructions, inspect Git, and read/write a temporary draft. No workspace writes, host commands, script execution or delegation. |
 | Trusted | Use ordinary tools, host commands, configured workers and bundled scripts without routine approvals. This bypasses workspace rules but not built-in protected paths and tool limits. It is not a sandbox. |
-| Full Access | Everything Trusted allows, and the seven file tools (`read_file`, `list_dir`, `find_files`, `search_files`, `edit_file`, `edit_lines`, `write_file`) also accept an absolute host path. Chosen only from `/mode` and confirmed with **f** each process; see below. |
+| Full Access | Everything Trusted allows. The ordinary file tools (`read_file`, `list_dir`, `find_files`, `search_files`, `edit_file`, `edit_lines`, `write_file`) also accept an absolute host path. Code search and replacement previews can use an absolute search directory. Chosen only from `/mode` and confirmed with **f** each process; see below. |
+
+In standalone and service-backed chat, the seven file tools resolve relative paths from the directory where the operator launched the terminal client. For example, launch in `/work/project/component` inside the Git worktree `/work/project`. In both Trusted and Full Access, `src/input.txt` selects `/work/project/component/src/input.txt`. Repo skill discovery can find skills at the worktree root without changing this base directory.
+
+Full Access also accepts `/work/project/README.md` in the parent directory and `/work/project/sibling/notes.txt` in a sibling directory. Select Trusted again in `/mode` to refuse those absolute paths on the next turn. Relative paths still select the same files. Both modes reject `..` in a file-tool path.
 
 ## Full Access
 
@@ -26,7 +30,7 @@ With a connector, host paths refer to the **service host**, not the terminal cli
 
 **A workspace policy is an authorization source, not a request for trust.** Its default named mode can allow commands on first launch without the Trusted prompt. Review a checkout’s `ahi.modes.yaml` (or legacy policy) before opening chat there, or supply an operator-controlled `--tools` file. The trust prompt governs bypassing that policy, not actions the policy already approves.
 
-A version 2 `ahi.modes.yaml` declares a `default_mode` (`plan` or a named mode) and optionally a `modes` mapping. Named modes can `allow`, `ask` or `deny` operations; unlisted actions are denied. Include `git_inspect` or `plan_scratch` in a named mode's tool grants only when appropriate. Use a `files` match for individual supported workspace file operations; `write_files: true` covers edit and write. See [scoped development](../examples/modes/scoped-development.yaml) for a complete example.
+A version 2 `ahi.modes.yaml` declares a `default_mode` (`plan` or a named mode) and optionally a `modes` mapping. Workspace policies cannot redefine `trusted` or `full-access`. Named modes can `allow`, `ask` or `deny` operations; unlisted actions are denied. Include `git_inspect` or `plan_scratch` in a named mode's tool grants only when appropriate. Use a `files` match for individual supported workspace file operations; `write_files: true` covers edit and write. See [scoped development](../examples/modes/scoped-development.yaml) for a complete example.
 
 Command groups match a listed program or argv token prefix plus any specified `working_dirs`. These select the launch directory, not filesystem confinement. Skill scripts and worker delegation have separate permissions. Invalid policies fail closed. Version 1 policies continue to work, including under `ahi.tools.yaml`; do not leave both filenames present.
 

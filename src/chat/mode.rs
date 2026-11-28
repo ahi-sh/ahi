@@ -444,13 +444,14 @@ mod tests {
             Modes::startup(&root, &state, None).unwrap().selected,
             ExecutionMode::ReadWrite
         );
-        // A workspace policy cannot name the built-in as a mode.
-        std::fs::write(
-            root.join("ahi.modes.yaml"),
-            "version: 2\ndefault_mode: full-access\nmodes:\n  full-access:\n    allow:\n      tools: [read_file]\n",
-        )
-        .unwrap();
-        assert!(Modes::startup(&root, &state, None).is_err());
+        for name in ["trusted", "full-access"] {
+            std::fs::write(
+                root.join("ahi.modes.yaml"),
+                format!("version: 2\ndefault_mode: plan\nmodes:\n  {name}:\n    allow:\n      tools: [read_file]\n"),
+            )
+            .unwrap();
+            assert!(Modes::startup(&root, &state, None).is_err(), "{name}");
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
