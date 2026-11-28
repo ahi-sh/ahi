@@ -2508,6 +2508,137 @@ fn a_dropped_approval_denies_the_batch_and_ends_the_turn() {
 }
 
 #[test]
+fn batched_reads_observe_the_preceding_write_and_keep_their_call_ids() {
+    let (url, server) = server_sequence(vec![
+        calls_stream(&[
+            ("before", "read_file", json!({"path":"src/a.rs"})),
+            ("missing", "read_file", json!({"path":"src/missing.rs"})),
+            (
+                "update",
+                "write_file",
+                json!({"path":"src/a.rs","content":"updated\n","overwrite":true}),
+            ),
+            ("after", "read_file", json!({"path":"src/a.rs"})),
+            ("other", "read_file", json!({"path":"src/b.rs"})),
+        ]),
+        text_stream("ok"),
+    ]);
+    let fixture = ToolFixture::new(&url, APPROVE_READS, json!({"id":"vendor/model"}));
+    let mut input = request();
+    input.mode = crate::tool_policy::ExecutionMode::ReadWrite;
+    let outcomes = results(&collect(&mut fixture.backend(), input));
+    let ids: Vec<_> = outcomes
+        .iter()
+        .map(|(id, code, _)| (id.as_str(), *code))
+        .collect();
+    assert_eq!(
+        ids,
+        [
+            ("before", 0),
+            ("missing", 1),
+            ("update", 0),
+            ("after", 0),
+            ("other", 0)
+        ]
+    );
+    assert!(outcomes[0].2.contains("fn a() {}"));
+    assert_eq!(outcomes[3].2, "[lines 1-1 of 1]\n1 | updated\n");
+    let requests = server.join().unwrap();
+    let continuation = request_body(&requests[1]);
+    let messages: Vec<_> = continuation["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["role"] == "tool")
+        .map(|message| {
+            (
+                message["tool_call_id"].as_str().unwrap(),
+                message["content"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        messages,
+        outcomes
+            .iter()
+            .map(|(id, _, content)| (id.as_str(), content.as_str()))
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+#[ignore = "measure real filesystem reads on a machine with at least two available CPUs"]
+fn measure_parallel_read_batch() {
+    let fixture = ToolFixture::new(
+        "http://127.0.0.1",
+        APPROVE_READS,
+        json!({"id":"vendor/model"}),
+    );
+    let line = format!("{}\n", "x".repeat(255));
+    let contents = line.repeat(16 * 1024);
+    let calls: Vec<_> = (0..8)
+        .map(|index| {
+            let path = format!("src/input-{index}");
+            fs::write(fixture.workspace.join(&path), &contents).unwrap();
+            crate::tools::call(
+                &format!("read-{index}"),
+                "read_file",
+                json!({"path":path,"limit":1}),
+            )
+        })
+        .collect();
+    let paths = crate::system_prompt::DiscoveryPaths::discover(&fixture.workspace, None).unwrap();
+    let mut runtime = ToolRuntime::load(
+        &paths,
+        &Directories::single_root(fixture.state.clone()),
+        "fixture",
+        "fixture",
+        Default::default(),
+        None,
+        TurnContext {
+            local: None,
+            frozen: None,
+            scratch: Default::default(),
+            mode: crate::tool_policy::ExecutionMode::Policy,
+            caller: Default::default(),
+            deadline: None,
+            cancel: Default::default(),
+        },
+    )
+    .unwrap()
+    .unwrap();
+    let mut measure = |batch_size| {
+        let (sender, _receiver) = std::sync::mpsc::channel();
+        let started = Instant::now();
+        let mut duration = Duration::ZERO;
+        for batch in calls.chunks(batch_size) {
+            let results = runtime.run_round(batch, &sender).unwrap();
+            assert_eq!(results.len(), batch.len());
+            for result in results {
+                assert_eq!(
+                    result.role,
+                    crate::chat::transcript::TranscriptRole::Tool { exit_code: 0 }
+                );
+                duration += result.elapsed.unwrap();
+            }
+        }
+        (started.elapsed(), duration)
+    };
+    let _ = measure(1);
+    let mut sequential = Vec::new();
+    let mut parallel = Vec::new();
+    for _ in 0..3 {
+        sequential.push(measure(1).0);
+        parallel.push(measure(calls.len()));
+    }
+    sequential.sort_unstable();
+    parallel.sort_unstable();
+    let (batch_wall, read_sum) = parallel[1];
+    eprintln!("Eight 4 MiB reads, median of three runs: sequential {:?}, batch {batch_wall:?}, sum of concurrent read durations {read_sum:?}", sequential[1]);
+    assert!(read_sum > batch_wall, "the read durations did not overlap");
+}
+
+#[test]
 fn repeated_tool_calls_continue_past_eight_rounds_and_complete() {
     let mut responses: Vec<_> = (0..12)
         .map(|n| calls_stream(&[(&format!("c{n}"), "read_file", json!({"path": "src/a.rs"}))]))

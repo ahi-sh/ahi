@@ -144,10 +144,7 @@ pub(in crate::tools) fn walk(
         }
     }
 
-    let threads = thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
-        .clamp(1, 16);
+    let threads = workspace.parallelism.min(16);
     if subdirectories.len() < PARALLEL_FROM * 2 || threads == 1 {
         let mut walker = Walker::new(workspace, relative, &root_rules, &scanned);
         for (rel, abs) in subdirectories {

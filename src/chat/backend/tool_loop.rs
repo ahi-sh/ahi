@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::Arc;
+use std::thread;
 use std::time::{Duration, Instant};
 
 use super::{
@@ -290,7 +291,25 @@ impl ToolRuntime {
             .collect();
         let cancelled = self.ask(calls, &mut plans, sender)?;
         let mut messages = Vec::with_capacity(calls.len());
+        let mut reads = Vec::new();
         for (call, plan) in calls.iter().zip(plans) {
+            let plan = match plan {
+                Plan::Run(prepared, rule)
+                    if !cancelled
+                        && matches!(
+                            prepared.tool,
+                            tools::READ_FILE
+                                | tools::LIST_DIR
+                                | tools::FIND_FILES
+                                | tools::SEARCH_FILES
+                        ) =>
+                {
+                    reads.push((call, prepared, rule));
+                    continue;
+                }
+                barrier => barrier,
+            };
+            self.finish_reads(&mut reads, sender, &mut messages)?;
             let outcome = match plan {
                 Plan::Done(outcome) => *outcome,
                 // A cancelled batch runs nothing further, including calls that
@@ -309,41 +328,52 @@ impl ToolRuntime {
                     });
                 }),
             };
-            let mut message = ChatMessage::new(
-                TranscriptRole::Tool {
-                    exit_code: outcome.exit_code,
-                },
-                &outcome.output,
-            );
-            message.tool = Some(ToolPayload::Result {
-                call_id: call.id.clone(),
-                name: call.name.clone(),
-                content: outcome.content.clone(),
-            });
-            message.detail = outcome.detail.clone();
-            message.elapsed = Some(outcome.elapsed);
-            emit(
-                sender,
-                ResponseEvent::ToolResult {
-                    call_id: call.id.clone(),
-                    tool: call.name.clone(),
-                    output: outcome.output,
-                    content: outcome.content,
-                    exit_code: outcome.exit_code,
-                    detail: outcome.detail,
-                    elapsed: outcome.elapsed,
-                    record: outcome.record.map(Box::new),
-                },
-            )?;
-            emit(sender, ResponseEvent::ToolCallReturned)?;
-            messages.push(message);
+            messages.push(deliver(call, outcome, sender)?);
         }
+        self.finish_reads(&mut reads, sender, &mut messages)?;
         if cancelled {
             return Err(Error::new(
                 "tool approval was cancelled; no further calls ran",
             ));
         }
         Ok(messages)
+    }
+
+    fn finish_reads(
+        &mut self,
+        reads: &mut Vec<(&ToolCall, PreparedCall, String)>,
+        sender: &Sender<ResponseEvent>,
+        messages: &mut Vec<ChatMessage>,
+    ) -> Result<()> {
+        let width = self.workspace.parallelism;
+        for group in reads.chunks(width) {
+            self.workspace.parallelism = width / group.len();
+            let ((first, prepared, rule), remaining) = group.split_first().expect("nonempty chunk");
+            let delivered = thread::scope(|scope| {
+                let workers: Vec<_> = remaining
+                    .iter()
+                    .map(|(_, prepared, rule)| {
+                        thread::Builder::new()
+                            .spawn_scoped(scope, || self.run(prepared, rule, |_| {}))
+                    })
+                    .collect();
+                messages.push(deliver(first, self.run(prepared, rule, |_| {}), sender)?);
+                for ((call, prepared, rule), worker) in remaining.iter().zip(workers) {
+                    let outcome = match worker {
+                        Ok(handle) => handle.join().unwrap_or_else(|_| {
+                            error(prepared.tool, Some(prepared.target()), "read worker failed")
+                        }),
+                        Err(_) => self.run(prepared, rule, |_| {}),
+                    };
+                    messages.push(deliver(call, outcome, sender)?);
+                }
+                Ok(())
+            });
+            self.workspace.parallelism = width;
+            delivered?;
+        }
+        reads.clear();
+        Ok(())
     }
 
     fn plan(&self, prepared: PreparedCall) -> Plan {
@@ -531,7 +561,7 @@ impl ToolRuntime {
     }
 
     fn run(
-        &mut self,
+        &self,
         prepared: &PreparedCall,
         rule_id: &str,
         command_update: impl FnMut(tools::CommandUpdate),
@@ -854,6 +884,41 @@ impl ToolRuntime {
             ),
         };
     }
+}
+
+fn deliver(
+    call: &ToolCall,
+    outcome: Outcome,
+    sender: &Sender<ResponseEvent>,
+) -> Result<ChatMessage> {
+    let mut message = ChatMessage::new(
+        TranscriptRole::Tool {
+            exit_code: outcome.exit_code,
+        },
+        &outcome.output,
+    );
+    message.tool = Some(ToolPayload::Result {
+        call_id: call.id.clone(),
+        name: call.name.clone(),
+        content: outcome.content.clone(),
+    });
+    message.detail = outcome.detail.clone();
+    message.elapsed = Some(outcome.elapsed);
+    emit(
+        sender,
+        ResponseEvent::ToolResult {
+            call_id: call.id.clone(),
+            tool: call.name.clone(),
+            output: outcome.output,
+            content: outcome.content,
+            exit_code: outcome.exit_code,
+            detail: outcome.detail,
+            elapsed: outcome.elapsed,
+            record: outcome.record.map(Box::new),
+        },
+    )?;
+    emit(sender, ResponseEvent::ToolCallReturned)?;
+    Ok(message)
 }
 
 fn empty() -> Outcome {

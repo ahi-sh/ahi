@@ -92,14 +92,11 @@ pub(super) fn run(
 
     let context = query.context.min(MAX_CONTEXT);
     let budget = AtomicU64::new(SCAN_BUDGET);
-    let scanned: Vec<FileResult> = if files.len() <= CHUNK {
+    let threads = workspace.parallelism.min(16);
+    let scanned: Vec<FileResult> = if files.len() <= CHUNK || threads == 1 {
         let mut scanner = Scanner::new(workspace, &regex, &budget, context);
         files.iter().map(|path| scanner.scan(path)).collect()
     } else {
-        let threads = thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1)
-            .clamp(1, 16);
         let per_thread = files.len().div_ceil(threads).max(CHUNK);
         thread::scope(|scope| {
             let handles: Vec<_> = files
