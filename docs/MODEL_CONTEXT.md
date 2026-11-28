@@ -66,7 +66,9 @@ Before the first send, ahi checks the serialized request size, including history
 
 ## Turn snapshots and provider requests
 
-Every mode starts with the same compiled core. The rest of the system prefix reflects the active mode, workspace, and instructions. Every tool continuation reuses the first request’s system prefix byte-for-byte. If a tool result makes the continuation too large, ahi reports the size error before sending that request. Changes to either `AGENTS.md` file take effect on the next turn.
+Every mode starts with the same compiled core. The rest of the system prefix reflects the active mode, workspace, and instructions. Every tool continuation reuses the first request’s system prefix byte-for-byte. Changes to either `AGENTS.md` file take effect on the next turn.
+
+After each tool batch, ahi records the results and serializes the next request, including the prefix, tool schemas, history, and the new results. The complete JSON body must fit the selected model’s `inputLimits.maxRequestBytes` when declared. All requests also have a 16 MiB ceiling. For example, five file reads can return 60 KiB each in one turn. If the request fits, the model receives all five results and can answer from the last one. If it exceeds either limit, ahi reports the size error before sending the continuation.
 
 For example, select Trusted while a Plan turn is running. The running turn keeps its Plan prefix and tools. Submit the next prompt in the same chat to use the Trusted prefix and tools. Selecting and confirming Full Access follows the same rule. See [workspace trust and execution modes](WORKSPACE_TRUST.md).
 

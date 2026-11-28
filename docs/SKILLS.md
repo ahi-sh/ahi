@@ -84,8 +84,8 @@ Before the first model request, the shared backend:
 
 1. Deduplicates the turn's explicit IDs in order. It does not scan the prompt,
    history, assistant text, or tool output for selections.
-2. Runs actual `load_skill` calls through the existing policy, approval channel,
-   cancellation checks, and output budget.
+2. Runs each `load_skill` call with the usual policy, approval, cancellation,
+   and per-file size checks.
 3. Records the calls and results as a normal, replayable tool exchange. The
    original user prompt remains unchanged, including its digest in headless runs.
 4. Sends the resulting instructions to the model as tool results. Each result
@@ -97,9 +97,11 @@ turn. Explicitly selected manual-only skills become available for subsequent
 supporting-file calls during that turn. They are not automatically re-enabled
 by their presence in history on later turns.
 
-A failed, denied, or cancelled explicit load prevents inference. Explicit
-loads that fill the turn’s 256 KiB tool-output budget end the turn before
-the first provider request. Headless execution
+A failed, denied, or cancelled explicit load prevents inference. All successful
+loads count toward the size of the first provider request. If that request
+exceeds a byte limit even with the compact prefix, ahi reports the size error
+before sending it. See [Model context](MODEL_CONTEXT.md#turn-snapshots-and-provider-requests).
+Headless execution
 denies an `ask: true` load when no operator is attending; explicit syntax does
 not bypass approvals. Automatic loads retain normal tool-loop error behavior.
 
