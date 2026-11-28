@@ -38,4 +38,5 @@ docs/*
 !docs/WORKSPACE_TRUST.md
 !docs/CHAT_QUEUE.md
 !docs/MODEL_CONTEXT.md
+!docs/SOURCE_SEARCH.md
 

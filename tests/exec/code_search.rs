@@ -1,0 +1,106 @@
+use super::*;
+use serde_json::{json, Value};
+
+#[test]
+#[ignore = "requires ast-grep on the operator PATH"]
+fn scoped_structural_search_and_replacement_previews() {
+    let search = |language, pattern| json!({"path":"src","language":language,"pattern":pattern});
+    let (url, gateway) = loopback(tool_round(
+        &[
+            (
+                "literal",
+                "search_files",
+                json!({"path":"src","glob":"*.py","pattern":"emit(","literal":true}),
+            ),
+            ("structural", "search_code", search("python", "emit($X)")),
+            (
+                "limited",
+                "search_code",
+                json!({"path":"src","language":"python","pattern":"emit($X)","limit":1}),
+            ),
+            ("rust", "search_code", search("rust", "$X.emit($Y)")),
+            ("c", "search_code", search("c", "emit($X);")),
+            ("cpp", "search_code", search("cpp", "$X.emit($Y)")),
+            (
+                "rewrite",
+                "preview_replacement",
+                json!({"path":"src","kind":"structural","language":"python","pattern":"emit($X)","replacement":"record($X)"}),
+            ),
+            (
+                "raw",
+                "preview_replacement",
+                json!({"path":"src","kind":"literal","glob":"*.py","pattern":"emit","replacement":"raw$1"}),
+            ),
+            (
+                "regex",
+                "preview_replacement",
+                json!({"path":"src","kind":"regex","glob":"*.py","pattern":"emit[(]([0-9])[)]","replacement":"count($1)"}),
+            ),
+        ],
+        "done",
+    ));
+    let dir = fixture(&url);
+    let src = dir.join("work/src");
+    let python = "label = '🌱'; emit(1)\nemit(\n    2\n)\n# emit(3)\nexample = 'emit(4)'\n";
+    for (name, source) in [
+        ("script.py", python),
+        ("ignored.py", "emit(9)"),
+        ("main.c", "void f(){emit(1);}"),
+        ("method.cpp", "void f(){obj.emit(1);}"),
+        ("lib.rs", "impl Widget { fn f(&self){ self.emit(1); } }"),
+        (".gitignore", "ignored.py\n"),
+    ] {
+        fs::write(src.join(name), source).unwrap();
+    }
+    fs::write(dir.join("work/outside.py"), "emit(10)").unwrap();
+    let policy = dir.join("ops/search.yaml");
+    fs::write(&policy,"version: 2\ndefault_mode: search\nmodes:\n  search:\n    allow:\n      files:\n        - {tools: [search_files, search_code, preview_replacement], paths: [src]}\n").unwrap();
+    let result = exec(
+        &dir,
+        &["-p", "find calls", "--tools", policy.to_str().unwrap()],
+    );
+    assert_eq!(code(&result), 0, "{}", err(&result));
+    let requests = gateway.join().unwrap();
+    let wire: Value = serde_json::from_str(requests[1].split_once("\r\n\r\n").unwrap().1).unwrap();
+    let content = |id: &str| {
+        wire["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["tool_call_id"].as_str() == Some(id))
+            .unwrap()["content"]
+            .as_str()
+            .unwrap()
+    };
+    let rows: Vec<Value> = content("structural")
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap_or_else(|_| panic!("{line}")))
+        .collect();
+    assert_eq!(
+        rows,
+        vec![
+            json!({"path":"src/script.py","start":[1,15],"end":[1,22],"source":"emit(1)"}),
+            json!({"path":"src/script.py","start":[2,1],"end":[4,2],"source":"emit(\n    2\n)"})
+        ]
+    );
+    assert!(content("literal").contains("# emit(3)") && content("literal").contains("emit(4)"));
+    assert!(
+        content("limited").contains("results truncated")
+            && !content("limited").contains("ignored.py")
+    );
+    for (id, source) in [
+        ("rust", "self.emit(1)"),
+        ("cpp", "obj.emit(1)"),
+        ("c", "emit(1);"),
+    ] {
+        assert_eq!(
+            serde_json::from_str::<Value>(content(id))
+                .unwrap_or_else(|_| panic!("{id} {}", content(id)))["source"],
+            source
+        );
+    }
+    assert!(content("rewrite").contains("+record(2)"));
+    assert!(content("raw").contains("raw$1(1)") && content("regex").contains("count(1)"));
+    assert_eq!(fs::read_to_string(src.join("script.py")).unwrap(), python);
+    fs::remove_dir_all(dir).unwrap();
+}

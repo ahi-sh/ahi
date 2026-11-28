@@ -1,0 +1,393 @@
+use super::helpers::{glob::Glob, walk, Workspace};
+use super::{
+    normalize_host_path, normalize_relative_path, Arguments, PreparedCall, ToolCall, ToolSchema,
+    INVALID, PREVIEW_REPLACEMENT, SEARCH_CODE,
+};
+use regex::{Regex, RegexBuilder};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::io::Read;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+const MAX_FILE: u64 = 2 * 1024 * 1024;
+const SCAN_BUDGET: u64 = 256 * 1024 * 1024;
+const OUTPUT_BUDGET: usize = super::search_files::MAX_OUTPUT_BYTES;
+const BATCH: usize = 32;
+const LANGUAGES: &[&str] = &["python", "rust", "c", "cpp", "verilog", "systemverilog"];
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum Kind {
+    Literal,
+    Regex,
+    Structural,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Query {
+    kind: Option<Kind>,
+    pattern: String,
+    language: Option<String>,
+    replacement: Option<String>,
+    glob: Option<String>,
+    limit: Option<usize>,
+}
+
+pub(super) fn schema(name: &'static str, directory: &str) -> ToolSchema {
+    let mut properties = json!({
+        "path":{"type":"string","description":directory},
+        "pattern":{"type":"string","minLength":1},
+        "language":{"type":"string","enum":LANGUAGES},
+        "glob":{"type":"string","description":"File glob within the scope"},
+        "limit":{"type":"integer","minimum":1,"maximum":500}
+    });
+    let (description, required) = if name == SEARCH_CODE {
+        ("Find structural patterns in source code. Returns exact matched source and 1-based start and exclusive end positions (UTF-16 columns) in file order.", vec!["pattern", "language"])
+    } else {
+        properties["kind"] = json!({"type":"string","enum":["literal","regex","structural"]});
+        properties["replacement"] = json!({"type":"string","description":"Literal text, regex replacement with $1 or ${name} captures, or an ast-grep rewrite"});
+        ("Preview replacements as a unified diff. Source files are read only. Structural previews require a language.", vec!["kind", "pattern", "replacement"])
+    };
+    ToolSchema {
+        name,
+        description: description.into(),
+        parameters: json!({
+            "type":"object", "properties":properties, "required":required, "additionalProperties":false
+        }),
+    }
+}
+
+pub(super) fn prepare(
+    call: &ToolCall,
+    tool: &'static str,
+    host_paths: bool,
+) -> Result<PreparedCall, &'static str> {
+    let mut raw = call.arguments.clone();
+    let path = match raw.remove("path") {
+        None => String::new(),
+        Some(Value::String(path)) if host_paths && Path::new(&path).is_absolute() => {
+            normalize_host_path(&path).ok_or("invalid absolute directory path")?
+        }
+        Some(Value::String(path)) => {
+            normalize_relative_path(&path).ok_or("expected a workspace-relative directory")?
+        }
+        _ => return Err(INVALID),
+    };
+    let mut query: Query = serde_json::from_value(Value::Object(raw)).map_err(|_| INVALID)?;
+    if query.pattern.is_empty()
+        || query.pattern.len() > 512
+        || query.limit.is_some_and(|n| !(1..=500).contains(&n))
+    {
+        return Err("pattern must be 1 to 512 bytes and limit must be 1 to 500");
+    }
+    if tool == SEARCH_CODE {
+        if query.replacement.is_some() || query.kind.is_some() {
+            return Err(INVALID);
+        }
+        query.kind = Some(Kind::Structural);
+    } else if tool != PREVIEW_REPLACEMENT
+        || query.kind.is_none()
+        || query.replacement.as_ref().is_none_or(|s| s.len() > 8192)
+    {
+        return Err("a replacement of at most 8 KiB and a match kind are required");
+    }
+    if let Some(language) = &query.language {
+        if !LANGUAGES.contains(&language.as_str()) {
+            return Err("unsupported language");
+        }
+    } else if query.kind == Some(Kind::Structural) {
+        return Err("structural patterns require a language");
+    }
+    if query.glob.as_ref().is_some_and(|g| Glob::new(g).is_none()) {
+        return Err("invalid glob pattern");
+    }
+    Ok(PreparedCall {
+        tool,
+        path,
+        arguments: Arguments::CodeSearch(query),
+    })
+}
+
+pub(super) struct SourceMatch {
+    pub(super) file: usize,
+    pub(super) start: usize,
+    pub(super) end: usize,
+    pub(super) replacement: Option<String>,
+}
+
+fn language_matches(path: &str, language: &str) -> bool {
+    let ext = Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("");
+    match language {
+        "python" => matches!(ext, "py" | "pyi"),
+        "rust" => ext == "rs",
+        "c" => matches!(ext, "c" | "h"),
+        "cpp" => matches!(
+            ext,
+            "cpp" | "cxx" | "cc" | "C" | "c++" | "h" | "hpp" | "hxx" | "hh"
+        ),
+        "verilog" => matches!(ext, "v" | "vh"),
+        "systemverilog" => matches!(ext, "sv" | "svh" | "v" | "vh"),
+        _ => false,
+    }
+}
+
+impl Query {
+    fn text_regex(&self) -> Result<Option<Regex>, &'static str> {
+        if self.kind == Some(Kind::Structural) {
+            return Ok(None);
+        }
+        let pattern = if self.kind == Some(Kind::Literal) {
+            regex::escape(&self.pattern)
+        } else {
+            self.pattern.clone()
+        };
+        RegexBuilder::new(&pattern)
+            .multi_line(true)
+            .crlf(true)
+            .size_limit(1 << 20)
+            .dfa_size_limit(1 << 20)
+            .build()
+            .map(Some)
+            .map_err(|_| "invalid regular expression")
+    }
+
+    fn text_matches(
+        &self,
+        files: &[(String, String)],
+        re: &Regex,
+        limit: usize,
+    ) -> Result<Vec<SourceMatch>, &'static str> {
+        let mut matches = Vec::new();
+        let replacement = self.replacement.as_deref().ok_or(INVALID)?;
+        let mut expanded_bytes = 0;
+        let captures = if self.kind == Some(Kind::Regex) {
+            replacement.matches('$').count()
+        } else {
+            0
+        };
+        for (file, (_, source)) in files.iter().enumerate() {
+            for found in re.captures_iter(source) {
+                let range = found.get(0).ok_or(INVALID)?;
+                if replacement.len() + captures * range.len() > MAX_FILE as usize {
+                    return Err("replacement expansion exceeds the per-file size limit");
+                }
+                let mut expanded = String::new();
+                if captures == 0 {
+                    expanded.push_str(replacement)
+                } else {
+                    found.expand(replacement, &mut expanded)
+                }
+                expanded_bytes += expanded.len();
+                if expanded_bytes > MAX_FILE as usize {
+                    return Err("replacement preview exceeds the per-file size limit");
+                }
+                matches.push(SourceMatch {
+                    file,
+                    start: range.start(),
+                    end: range.end(),
+                    replacement: Some(expanded),
+                });
+                if matches.len() == limit {
+                    return Ok(matches);
+                }
+            }
+        }
+        Ok(matches)
+    }
+}
+
+pub(super) fn run(
+    workspace: &Workspace,
+    path: &str,
+    query: &Query,
+    cancel: &AtomicBool,
+) -> Result<String, &'static str> {
+    let directory = workspace.resolve(path)?;
+    if !directory.is_dir() {
+        return Err("not a directory");
+    }
+    let tree = walk::walk(workspace, &directory, path)?;
+    let glob = query.glob.as_deref().and_then(Glob::new);
+    let mut candidates = tree.files().filter(|file| {
+        glob.as_ref()
+            .is_none_or(|g| g.matches(walk::below(file, path)))
+            && query
+                .language
+                .as_ref()
+                .is_none_or(|l| language_matches(file, l))
+    });
+    let regex = query.text_regex()?;
+    let mut budget = SCAN_BUDGET;
+    let mut remaining = query.limit.unwrap_or(100);
+    let mut out = String::new();
+    let mut skipped = 0;
+    let mut truncated = false;
+    loop {
+        let mut files = Vec::new();
+        for name in candidates.by_ref() {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("search cancelled");
+            }
+            let Ok(open) = workspace.open_read(name) else {
+                skipped += 1;
+                continue;
+            };
+            if open.size > MAX_FILE {
+                skipped += 1;
+                continue;
+            }
+            if open.size > budget {
+                truncated = true;
+                break;
+            }
+            let mut bytes = Vec::new();
+            open.file
+                .take(MAX_FILE.min(budget) + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|_| "cannot read search input")?;
+            if bytes.len() as u64 > budget {
+                truncated = true;
+                break;
+            }
+            budget -= bytes.len() as u64;
+            if bytes.len() as u64 > MAX_FILE || bytes.contains(&0) {
+                skipped += 1;
+                continue;
+            }
+            let Ok(source) = String::from_utf8(bytes) else {
+                skipped += 1;
+                continue;
+            };
+            files.push((name.to_owned(), source));
+            if files.len() == BATCH {
+                break;
+            }
+        }
+        if files.is_empty() {
+            break;
+        }
+        let mut hits = if let Some(regex) = &regex {
+            query.text_matches(&files, regex, remaining + 1)?
+        } else if matches!(query.language.as_deref(), Some("verilog" | "systemverilog")) {
+            super::hdl::matches(
+                &files,
+                &query.pattern,
+                query.replacement.as_deref(),
+                remaining + 1,
+                cancel,
+            )?
+        } else {
+            super::structural_search::matches(
+                &files,
+                query.language.as_deref().ok_or(INVALID)?,
+                &query.pattern,
+                query.replacement.as_deref(),
+                remaining + 1,
+                workspace.root(),
+                cancel,
+            )?
+        };
+        if hits.len() > remaining {
+            hits.truncate(remaining);
+            truncated = true;
+        }
+        remaining -= hits.len();
+        'files: for group in hits.chunk_by(|a, b| a.file == b.file) {
+            let (name, source) = files
+                .get(group[0].file)
+                .ok_or("invalid search result file")?;
+            let space = OUTPUT_BUDGET.saturating_sub(160 + out.len());
+            if query.replacement.is_some() {
+                let mut after = String::new();
+                let mut offset = 0;
+                for hit in group {
+                    let unchanged = source
+                        .get(offset..hit.start)
+                        .ok_or("overlapping or invalid rewrite ranges")?;
+                    after.push_str(unchanged);
+                    after.push_str(
+                        hit.replacement
+                            .as_deref()
+                            .ok_or("missing replacement from parser")?,
+                    );
+                    offset = hit.end;
+                }
+                after.push_str(source.get(offset..).ok_or("invalid rewrite range")?);
+                if &after == source {
+                    continue;
+                }
+                let name = Some(Path::new(name));
+                let mut patch = git2::Patch::from_buffers(
+                    source.as_bytes(),
+                    name,
+                    after.as_bytes(),
+                    name,
+                    None,
+                )
+                .map_err(|_| "cannot generate diff")?;
+                if patch.size(true, true, true) > space {
+                    truncated = true;
+                    break;
+                }
+                let buffer = patch.to_buf().map_err(|_| "cannot render diff")?;
+                let diff = buffer.as_str().map_err(|_| "diff is not UTF-8")?;
+                if diff.len() > space {
+                    truncated = true;
+                    break;
+                }
+                out.push_str(diff);
+            } else {
+                let lines: Vec<_> = std::iter::once(0)
+                    .chain(source.match_indices('\n').map(|(i, _)| i + 1))
+                    .collect();
+                let position = |offset| {
+                    let line = lines.partition_point(|&n| n <= offset);
+                    [
+                        line,
+                        source[lines[line - 1]..offset].encode_utf16().count() + 1,
+                    ]
+                };
+                for hit in group {
+                    let matched = source
+                        .get(hit.start..hit.end)
+                        .ok_or("invalid match range")?;
+                    if matched.len() > OUTPUT_BUDGET {
+                        truncated = true;
+                        break 'files;
+                    }
+                    let row=json!({"path":name,"start":position(hit.start),"end":position(hit.end),"source":matched}).to_string();
+                    if out.len() + row.len() + 160 >= OUTPUT_BUDGET {
+                        truncated = true;
+                        break 'files;
+                    }
+                    out.push_str(&row);
+                    out.push('\n');
+                }
+            }
+        }
+        if truncated {
+            break;
+        }
+    }
+    if out.is_empty() && !truncated {
+        out.push_str(if query.replacement.is_some() {
+            "[no changes]\n"
+        } else {
+            "[no matches]\n"
+        });
+    }
+    if truncated {
+        out.push_str("[results truncated; narrow the path, glob, or pattern]\n");
+    }
+    if skipped > 0 {
+        out.push_str(&format!(
+            "[{skipped} unreadable, binary, or oversized files skipped]\n"
+        ));
+    }
+    Ok(out.trim_end_matches('\n').to_owned())
+}
