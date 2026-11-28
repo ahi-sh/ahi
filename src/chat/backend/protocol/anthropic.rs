@@ -777,7 +777,8 @@ mod tests {
             ..Default::default()
         };
         let messages = [ChatMessage::new(TranscriptRole::Operator, "q")];
-        let schemas = crate::tools::schemas(&["read_file".to_string()], &[], false);
+        let schemas =
+            crate::tools::schemas(&["read_file".to_string()], &[], &Default::default(), false);
         let context = RequestContext {
             instructions: crate::system_prompt::CORE,
             model: "claude-x",

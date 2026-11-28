@@ -110,7 +110,7 @@ impl ToolRuntime {
     /// the working-directory lookup and must exist. Rule paths and tool
     /// confinement stay relative to `directory` either way.
     pub(super) fn load(
-        directory: &Path,
+        paths: &crate::system_prompt::DiscoveryPaths<'_>,
         state: &crate::directories::Directories,
         gateway: &str,
         destination: &str,
@@ -121,25 +121,22 @@ impl ToolRuntime {
         let mode = turn.mode.clone();
         let policy = match turn.frozen.clone() {
             Some(policy) => policy,
-            None => ActionPolicy::resolve(directory, policy_file, &mode)?,
+            None => ActionPolicy::resolve(paths.directory, policy_file, &mode)?,
         };
         if policy.rules.is_empty() {
             return Ok(None);
         }
-        let mut workspace = Workspace::open(directory, state)?;
+        let mut workspace = Workspace::open(paths.directory, state)?;
         workspace.scratch = turn.scratch.clone();
         // Only the explicitly confirmed built-in mode unlocks host paths;
         // a workspace policy cannot name it and trust never implies it.
         if mode.host_paths() {
             workspace.allow_host_paths();
         }
-        // Skills are enumerated once per turn from the turn's canonical
-        // working directory (never a session header's `cwd`) and the
-        // operator root; only approved names that validate are offered.
         let catalog = if turn.caller.origin == "delegate" {
             crate::skills::Catalog::default()
         } else {
-            crate::skills::enumerate(workspace.root(), std::env::home_dir().as_deref())
+            crate::skills::enumerate(paths.repository, paths.operator_home)
         };
         let skills: Vec<crate::skills::Skill> = catalog
             .skills
@@ -172,21 +169,30 @@ impl ToolRuntime {
     }
 
     pub(super) fn model_capabilities(&self) -> (Vec<tools::ToolSchema>, String) {
-        let skills: Vec<_> = self
-            .skills
+        let visible = |skill: &crate::skills::Skill| {
+            !skill.disable_model_invocation || self.explicit_skills.contains(&skill.id())
+        };
+        let skills: Vec<_> = self.skills.iter().filter(|skill| visible(skill)).collect();
+        let commands = if self
+            .advertised
             .iter()
-            .filter(|skill| {
-                !skill.disable_model_invocation || self.explicit_skills.contains(&skill.id())
-            })
-            .cloned()
-            .collect();
+            .any(|name| name == tools::RUN_COMMAND)
+        {
+            self.policy
+                .command_catalog(self.catalog.skills.iter().filter(|skill| visible(skill)))
+        } else {
+            Default::default()
+        };
         let enabled: Vec<_> = self
             .advertised
             .iter()
             .filter(|tool| tool.as_str() != tools::LOAD_SKILL || !skills.is_empty())
+            .filter(|tool| {
+                tool.as_str() != tools::RUN_COMMAND || commands.argv || !commands.scripts.is_empty()
+            })
             .cloned()
             .collect();
-        let mut schemas = tools::schemas(&enabled, &skills, self.mode.host_paths());
+        let mut schemas = tools::schemas(&enabled, &skills, &commands, self.mode.host_paths());
         if self.turn.local.is_some() {
             if let Some(s) = schemas.iter_mut().find(|s| s.name == tools::DELEGATE) {
                 let local = crate::delegation::local::Task::schema();
@@ -199,10 +205,10 @@ impl ToolRuntime {
             }
         }
         let advertised: Vec<_> = schemas.iter().map(|schema| schema.name).collect();
-        let visible_skills: Vec<_> = skills.iter().map(crate::skills::Skill::id).collect();
-        let details = self
-            .policy
-            .capability_details(&self.mode, &advertised, &visible_skills);
+        let visible_skills: Vec<_> = skills.iter().map(|skill| skill.id()).collect();
+        let details =
+            self.policy
+                .capability_details(&self.mode, &advertised, &visible_skills, &commands);
         (schemas, details)
     }
 

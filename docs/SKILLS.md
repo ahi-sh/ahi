@@ -6,19 +6,26 @@ same discovery and loading implementation.
 
 ## Discovery and metadata
 
-ahi discovers `<workspace>/.agents/skills/<name>/SKILL.md` and
+ahi discovers `<worktree>/.agents/skills/<name>/SKILL.md` and
 `<user home>/.agents/skills/<name>/SKILL.md`. The OS resolves the home directory;
 ahi configuration/state overrides do not relocate it. Ahi keeps both definitions
 when names collide: `repo/review` and `operator/review` are distinct IDs. The
 picker puts repository skills first on an equal match. `ahi doctor` lists
-both roots. Discovery does not scan ancestors or recurse for skills. An
+both roots. The repository root is the same worktree that supplies `AGENTS.md`.
+For example, starting in `project/src` loads repository skills from
+`project/.agents/skills` when `project` is the Git worktree. Outside Git, the
+working directory supplies the repository root. The policy lookup and command
+working directory still start at the session's working directory. An
 operator-installed skill directory entry may link to a dotfiles checkout; ahi
 resolves the target before reading its files. Repository skill entries, skill
 files, and referenced paths cannot be symlinks.
 
-Discovery reads each bounded file locally to validate and extract frontmatter.
-It retains metadata, not the instruction body. The model does not receive the
-full file at startup.
+Each root contributes up to 64 valid skills in name order. Rejected entries
+leave room for later skills. Discovery validates the bounded instruction body
+and declared references once and keeps their text for that catalog. Loading
+one during the turn uses those validated bytes. The next turn discovers
+changes. Undeclared supporting files are checked and opened on demand.
+Only the catalog metadata is advertised before a load.
 
 ```yaml
 ---
@@ -53,8 +60,7 @@ Read `references/checklist.md` before reviewing the changes.
   fields, invalid names, symlinks, and oversized files are still rejected.
 
 The `load_skill` tool description advertises approved automatic skills with
-name, description, source, and `SKILL.md` location (plus legacy routing hints
-when present). Other metadata values and instruction bodies are not advertised.
+scoped ID, description, and optional routing hints and relative references.
 Manual-only skills are visible to the operator but omitted from this automatic
 catalog. A guessed automatic call cannot load a manual-only skill.
 
@@ -89,7 +95,7 @@ Before the first model request, the shared backend:
 3. Records the calls and results as a normal, replayable tool exchange. The
    original user prompt remains unchanged, including its digest in headless runs.
 4. Sends the resulting instructions to the model as tool results. Each result
-   identifies the skill source and base directory for supporting paths.
+   identifies the scoped skill and accepts supporting paths relative to it.
 
 This is deterministic loading, not an instruction asking the model to decide
 whether to load the skill. Duplicate references load the body only once per
@@ -163,10 +169,15 @@ For example, this checkout's `ahi.tools.yaml` approves both scopes:
   effect: approve
 ```
 
-The first selector matches valid installed skill IDs in that scope. The second
-matches executable scripts recursively under each skill's `scripts/` directory,
-not arbitrary programs elsewhere. For narrower authorization, use an exact
-scoped ID and script path, add an argument prefix (`match.argv`), or set
+On Unix, the first request's `run_command` description lists runnable scripts by
+scoped skill ID and exact relative path. The entry includes a working directory
+or argument prefix when the rule requires one. A script can run on the first
+tool call under its own `skill_command` rule. Reading the skill instructions
+requires its separate `skill` rule. Discovery skips non-executable files,
+files without a shebang, and symbolic links. Dispatch checks the selected
+file again. Other platforms omit bundled script execution from discovery.
+For narrower authorization, use an exact scoped ID and script path,
+add an argument prefix (`match.argv`), or set
 `ask: true`. The tool call supplies an exact target, never a wildcard:
 
 ```json

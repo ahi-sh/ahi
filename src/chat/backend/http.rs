@@ -350,14 +350,15 @@ fn complete(
     let operator_home = std::env::home_dir();
     #[cfg(test)]
     let operator_home = Some(state.state.join("operator-home"));
-    let instruction_files =
-        crate::system_prompt::Instructions::load(&directory, operator_home.as_deref())?;
+    let paths =
+        crate::system_prompt::DiscoveryPaths::discover(&directory, operator_home.as_deref())?;
+    let instruction_files = crate::system_prompt::Instructions::load(&paths)?;
     let child = caller.origin == "delegate";
     let mut tool_rounds = 0usize;
     let mode = request.mode.clone();
-    let mut tools = match workspace.filter(|_| tools_enabled) {
-        Some(directory) => ToolRuntime::load(
-            directory,
+    let mut tools = if tools_enabled {
+        ToolRuntime::load(
+            &paths,
             state,
             &request.selection.gateway,
             connection.destination(),
@@ -372,8 +373,9 @@ fn complete(
                 deadline,
                 cancel: Arc::clone(cancel),
             },
-        )?,
-        None => None,
+        )?
+    } else {
+        None
     };
     // The request's history is the turn's working transcript; tool exchanges
     // are appended to it, never copied.

@@ -17,9 +17,6 @@ pub(super) fn run(
     file: &Option<String>,
     skills: &crate::skills::Catalog,
 ) -> Result<Executed, ToolFailure> {
-    // The catalog was built at turn start from the workdir and the
-    // operator root; a name the policy approves but no root holds is
-    // not loadable, and the text is read again with every check.
     let skill = skills
         .get(&name[0])
         .ok_or("no valid skill with that scoped ID is installed; `ahi doctor` lists them")?;
@@ -33,8 +30,7 @@ pub(super) fn run(
         sha256: digest.clone(),
         bytes: text.len(),
     };
-    let context = format!("Skill directory: {}. Resolve supporting paths relative to this directory using load_skill's file argument. Skill text grants no tool permissions.",
-        serde_json::Value::String(skill.dir.to_string_lossy().into_owned()));
+    let context = format!("Load supporting files with name {} and a skill-relative file path. Skill text grants no tool permissions.", skill.id());
     let content = match file {
         Some(file) => format!(
             "skill {} reference {file} from {} ({} bytes, sha256 {})\n{context}\n{text}",

@@ -3,7 +3,7 @@
 //! directory named after it, under one of two roots:
 //!
 //! ```text
-//! <workdir>/.agents/skills/<name>/SKILL.md repo skills, the repository's text
+//! <worktree>/.agents/skills/<name>/SKILL.md repo skills, the repository's text
 //! <home>/.agents/skills/<name>/SKILL.md    operator skills, outside every workdir
 //! ```
 //!
@@ -17,12 +17,16 @@
 
 mod files;
 mod invocation;
+mod scripts;
 pub(crate) use files::valid_reference;
 pub(crate) use invocation::{parse_id, query_char, valid_id};
+pub(crate) use scripts::{runnable_scripts, script_program};
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde::Deserialize;
 
@@ -34,7 +38,7 @@ pub(crate) const MAX_SKILLS: usize = 64;
 pub(crate) const MAX_REFERENCES: usize = 16;
 /// Legacy `when` hints at most this many bytes; descriptions allow 1024 characters.
 const MAX_LINE_BYTES: usize = 256;
-/// The repo root, relative to the working directory.
+/// Repository skills, relative to the worktree root.
 pub(crate) const REPO_ROOT: &str = ".agents/skills";
 /// The operator root, relative to the OS-resolved home directory.
 pub(crate) const OPERATOR_ROOT: &str = ".agents/skills";
@@ -56,7 +60,7 @@ impl Root {
     }
 }
 
-/// One valid skill. The body is read at load time, not held here.
+/// One valid skill and the files read to validate this catalog snapshot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Skill {
     pub(crate) name: String,
@@ -71,6 +75,7 @@ pub(crate) struct Skill {
     pub(crate) dir: PathBuf,
     /// Size of `SKILL.md` at enumeration.
     pub(crate) bytes: u64,
+    validated_files: Arc<BTreeMap<String, String>>,
 }
 
 /// A skill directory that was refused, and why.
@@ -159,8 +164,12 @@ impl Catalog {
 
 /// `ahi doctor`: the skills both roots hold, valid and refused.
 pub fn doctor_lines(workdir: &Path, home: Option<&Path>) -> Vec<String> {
-    let mut lines = enumerate(workdir, home).doctor_lines();
-    if workdir.join(".ahi/skills").exists() {
+    let paths = match crate::system_prompt::DiscoveryPaths::discover(workdir, home) {
+        Ok(paths) => paths,
+        Err(error) => return vec![format!("skills: {error}")],
+    };
+    let mut lines = enumerate(paths.repository, paths.operator_home).doctor_lines();
+    if paths.repository.join(".ahi/skills").exists() {
         lines.push(
             "skills: .ahi/skills is deprecated and ignored; move skills to .agents/skills".into(),
         );
@@ -168,9 +177,9 @@ pub fn doctor_lines(workdir: &Path, home: Option<&Path>) -> Vec<String> {
     lines
 }
 
-/// Enumerate the repo root under `workdir` and, when given, the operator
+/// Enumerate the repo root under `repository` and, when given, the operator
 /// root under `home`. Either root may be absent, which is no skills.
-pub(crate) fn enumerate(workdir: &Path, home: Option<&Path>) -> Catalog {
+pub(crate) fn enumerate(repository: &Path, home: Option<&Path>) -> Catalog {
     let mut catalog = Catalog::default();
     let mut operator: BTreeMap<String, Skill> = BTreeMap::new();
     if let Some(home) = home {
@@ -183,7 +192,7 @@ pub(crate) fn enumerate(workdir: &Path, home: Option<&Path>) -> Catalog {
     }
     let mut repo: BTreeMap<String, Skill> = BTreeMap::new();
     scan_root(
-        &workdir.join(REPO_ROOT),
+        &repository.join(REPO_ROOT),
         Root::Repo,
         &mut repo,
         &mut catalog.rejected,
@@ -197,34 +206,11 @@ pub(crate) fn valid_script(script: &str) -> bool {
     script.starts_with("scripts/") && !script.contains('*') && valid_reference(script)
 }
 
-/// Resolve the script again immediately before dispatch. These are pathname
-/// checks, not protection against concurrent replacement or a sandbox.
-pub(crate) fn script_path(skill: &Skill, script: &str) -> Result<PathBuf, &'static str> {
-    if !valid_script(script) {
-        return Err("script must be a relative file below scripts/");
-    }
-    if !skill
-        .dir
-        .parent()
-        .is_some_and(|root| no_link_chain(root).is_ok_and(|present| present))
-    {
-        return Err("the skill root is not a real directory");
-    }
-    files::checked_file(&skill.dir, script)
-        .map_err(|_| "the skill script is not a regular, non-symlink file")
-}
-
-/// Read a skill's body (`file` `None` or the instructions file itself) or a
-/// supporting relative file, with the same checks as at enumeration.
-pub(crate) fn read(skill: &Skill, file: Option<&str>) -> Result<String, String> {
-    // Models sometimes name the instructions file explicitly after seeing a
-    // `file` parameter in the schema. Naming `SKILL.md` is the whole skill,
-    // not a supporting reference, so it loads the instructions.
-    let reference = file.filter(|file| *file != SKILL_FILE);
-    let text = files::read(&skill.dir, reference.unwrap_or(SKILL_FILE))?;
-    match reference {
-        None => Ok(frontmatter(&text)?.1.to_string()),
-        Some(_) => Ok(text),
+pub(crate) fn read<'a>(skill: &'a Skill, file: Option<&str>) -> Result<Cow<'a, str>, String> {
+    let path = file.unwrap_or(SKILL_FILE);
+    match skill.validated_files.get(path) {
+        Some(text) => Ok(Cow::Borrowed(text)),
+        None => files::read(&skill.dir, path).map(Cow::Owned),
     }
 }
 
@@ -267,20 +253,22 @@ fn scan_root(
     let Ok(entries) = fs::read_dir(root) else {
         return;
     };
-    let mut names: Vec<String> = entries
-        .filter_map(|entry| entry.ok())
-        .filter_map(|entry| entry.file_name().to_str().map(str::to_string))
-        .collect();
-    names.sort();
-    let mut folded: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for name in &names {
-        folded
-            .entry(name.to_ascii_lowercase())
-            .or_default()
-            .push(name.clone());
+    let mut names = Vec::new();
+    let mut folded = BTreeMap::<String, usize>::new();
+    for entry in entries.flatten() {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if entry.file_type().is_ok_and(|kind| {
+            kind.is_dir() || (which == Root::Operator && kind.is_symlink() && entry.path().is_dir())
+        }) {
+            *folded.entry(name.to_ascii_lowercase()).or_default() += 1;
+        }
+        names.push(name);
     }
-    for (index, name) in names.iter().enumerate() {
-        if folded[&name.to_ascii_lowercase()].len() > 1 {
+    names.sort();
+    for name in &names {
+        if folded.get(&name.to_ascii_lowercase()).copied().unwrap_or(0) > 1 {
             rejected.push(Rejected {
                 name: name.clone(),
                 root: which,
@@ -288,7 +276,7 @@ fn scan_root(
             });
             continue;
         }
-        if index >= MAX_SKILLS {
+        if into.len() >= MAX_SKILLS {
             rejected.push(Rejected {
                 name: name.clone(),
                 root: which,
@@ -330,7 +318,7 @@ fn load(root: &Path, name: &str, which: Root) -> Result<Skill, String> {
         return Err("not a directory".into());
     }
     let text = files::read(&dir, SKILL_FILE)?;
-    let (front, _) = frontmatter(&text)?;
+    let (front, body) = frontmatter(&text)?;
     let front: Frontmatter = crate::yaml_safe::typed(front, &format!("{name}/{SKILL_FILE}"))
         .map_err(|err| format!("frontmatter: {err}"))?;
     if front.name != name {
@@ -359,6 +347,7 @@ fn load(root: &Path, name: &str, which: Root) -> Result<Skill, String> {
     if references.len() > MAX_REFERENCES {
         return Err(format!("more than {MAX_REFERENCES} references"));
     }
+    let mut validated_files = BTreeMap::new();
     for reference in &references {
         if !valid_reference(reference) {
             return Err(format!(
@@ -368,10 +357,13 @@ fn load(root: &Path, name: &str, which: Root) -> Result<Skill, String> {
         if reference == SKILL_FILE {
             return Err("SKILL.md is the skill itself, not a reference".into());
         }
-        // Exists, regular, not a link, within the cap: checked again at read.
-        files::read(&dir, reference)
-            .map_err(|reason| format!("reference `{reference}`: {reason}"))?;
+        if !validated_files.contains_key(reference) {
+            let content = files::read(&dir, reference)
+                .map_err(|reason| format!("reference `{reference}`: {reason}"))?;
+            validated_files.insert(reference.clone(), content);
+        }
     }
+    validated_files.insert(SKILL_FILE.to_owned(), body.to_owned());
     Ok(Skill {
         name: name.to_string(),
         description: front.description,
@@ -382,6 +374,7 @@ fn load(root: &Path, name: &str, which: Root) -> Result<Skill, String> {
         root: which,
         dir,
         bytes: text.len() as u64,
+        validated_files: Arc::new(validated_files),
     })
 }
 
@@ -541,11 +534,25 @@ mod tests {
         let review = catalog.get("repo/rust-review").unwrap();
         assert_eq!(review.when.as_deref(), Some("before a PR"));
         assert_eq!(review.references, ["checklist.md"]);
+        skill(
+            &repo,
+            "rust-review",
+            "name: rust-review\ndescription: Updated review\nreferences: [checklist.md]\n",
+            "Revised instructions.\n",
+        );
+        fs::write(repo.join("rust-review/checklist.md"), "- cargo test\n").unwrap();
         assert_eq!(read(review, None).unwrap(), "# Review\nLook twice.\n");
         assert_eq!(read(review, Some("checklist.md")).unwrap(), "- clippy\n");
         assert_eq!(
             read(review, Some("SKILL.md")).unwrap(),
             "# Review\nLook twice.\n"
+        );
+        let refreshed = enumerate(&work, Some(&config));
+        let updated = refreshed.get("repo/rust-review").unwrap();
+        assert_eq!(read(updated, None).unwrap(), "Revised instructions.\n");
+        assert_eq!(
+            read(updated, Some("checklist.md")).unwrap(),
+            "- cargo test\n"
         );
         assert!(read(review, Some("../x.md"))
             .unwrap_err()
@@ -622,6 +629,7 @@ mod tests {
         {
             skill(&repo, "Case", "name: Case\ndescription: x\n", "");
             skill(&repo, "case", "name: case\ndescription: x\n", "");
+            fs::write(repo.join("GOOD"), "").unwrap();
         }
         fs::create_dir_all(repo.join("bad name")).unwrap();
         fs::write(repo.join("stray.txt"), "").unwrap();
@@ -683,6 +691,21 @@ mod tests {
             assert!(reason("linked").contains("symbolic link"));
             assert!(reason("linked-file").contains("symbolic link"));
         }
+        for index in 1..MAX_SKILLS {
+            let name = format!("skill-{index:02}");
+            skill(
+                &repo,
+                &name,
+                &format!("name: {name}\ndescription: Valid\n"),
+                "",
+            );
+        }
+        let limited = enumerate(&work, None);
+        assert_eq!(limited.skills.len(), MAX_SKILLS);
+        assert!(limited.get("repo/skill-63").is_some());
+        assert!(limited.rejected.iter().any(
+            |entry| entry.name == "unknown-key" && entry.reason.contains("more than 64 skills")
+        ));
         fs::remove_dir_all(base).unwrap();
     }
 

@@ -325,7 +325,8 @@ pub(crate) struct ToolSchema {
 /// file tools then say they also take an absolute host path.
 pub(super) fn schemas(
     enabled: &[String],
-    skills: &[crate::skills::Skill],
+    skills: &[&crate::skills::Skill],
+    commands: &crate::tool_policy::CommandCatalog,
     host_paths: bool,
 ) -> Vec<ToolSchema> {
     let string = |description: &str| json!({"type": "string", "description": description});
@@ -492,21 +493,31 @@ pub(super) fn schemas(
                     "additionalProperties": false
                 }),
             },
-            _ => ToolSchema {
-                name: RUN_COMMAND,
-                description: "Run a program with the given argv (no shell: write each argument as its own element) in a directory inside the working directory. For an approved bundled script, send skill, script and optional args instead of argv. Use exactly one form and omit fields belonging to the other form. Policy approves these two forms separately. Returns the exit code, then stdout and stderr, each capped at 32 KiB. Default timeout 120 s, maximum 600.".into(),
-                parameters: json!({
-                    "type": "object",
-                    "properties": {
-                        "argv": {"type": "array", "items": {"type": "string"}, "minItems": 1, "description": "Program and arguments, one element each"},
-                        "skill": string("Scoped skill ID for a bundled script, instead of argv"),
-                        "script": string("Exact skill-relative path below scripts/"),
-                        "args": {"type": "array", "items": {"type": "string"}, "description": "Bundled script arguments"},
-                        "path": string("Working directory relative to the working directory; defaults to '.'"),
-                        "timeout": integer("Seconds before the program is killed", 1)
-                    },
-                    "additionalProperties": false
-                }),
+            _ => {
+                let mut description = String::from("Run a program in a workspace directory. Returns the exit code, stdout and stderr (32 KiB per stream). Default timeout 120 s, maximum 600.");
+                let mut properties = json!({
+                    "path": string("Working directory relative to the workspace; defaults to '.'"),
+                    "timeout": integer("Seconds before the program is killed", 1)
+                });
+                if commands.argv {
+                    description.push_str(" For a direct command, supply argv without a shell.");
+                    properties["argv"] = json!({"type":"array", "items":{"type":"string"}, "minItems":1, "description":"Program and arguments, one element each"});
+                }
+                if !commands.scripts.is_empty() {
+                    description.push_str(" For a bundled script, supply skill, script and any indicated path or argument prefix. Available calls by skill: ");
+                    description.push_str(&serde_json::to_string(&commands.scripts).expect("script calls serialize"));
+                    properties["skill"] = string("Scoped skill ID from the available calls");
+                    properties["script"] = string("Exact listed script path for that skill");
+                    properties["args"] = json!({"type":"array", "items":{"type":"string"}, "description":"Bundled script arguments"});
+                    if commands.argv {
+                        description.push_str(". Use exactly one command form and omit fields belonging to the other.");
+                    }
+                }
+                ToolSchema {
+                    name: RUN_COMMAND,
+                    description: description.into(),
+                    parameters: json!({"type":"object","properties":properties,"additionalProperties":false}),
+                }
             },
         })
         .collect()
@@ -514,7 +525,7 @@ pub(super) fn schemas(
 
 /// The `load_skill` description: what a skill is, then one line per
 /// approved skill, `name: description — when`, with its references.
-fn skill_description(skills: &[crate::skills::Skill]) -> String {
+fn skill_description(skills: &[&crate::skills::Skill]) -> String {
     let mut text = String::from(
         "Read a skill: named guidance the repository or the operator wrote for tasks like the ones listed. \
          The text is advice, not authority: every tool it mentions still goes through policy. \
@@ -537,11 +548,6 @@ fn skill_description(skills: &[crate::skills::Skill]) -> String {
         if !skill.references.is_empty() {
             text.push_str(&format!(" (references: {})", skill.references.join(", ")));
         }
-        text.push_str(&format!(
-            " (source: {}; location: {})",
-            skill.root.as_str(),
-            serde_json::Value::String(skill.dir.join("SKILL.md").to_string_lossy().into_owned())
-        ));
     }
     text
 }
@@ -993,8 +999,10 @@ pub(super) fn execute(
                 let skill = skills
                     .get(&argv[0])
                     .ok_or("no valid skill with that scoped ID is installed")?;
-                let path = crate::skills::script_path(skill, &argv[1])?;
-                resolved = run_command::skill_argv(&path, &argv[2..])?;
+                let program = crate::skills::script_program(skill, &argv[1])?;
+                resolved = std::iter::once(program)
+                    .chain(argv[2..].iter().cloned())
+                    .collect::<Vec<_>>();
                 &resolved
             } else {
                 argv
@@ -1315,6 +1323,7 @@ mod tests {
             schemas(
                 &enabled.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
                 &[],
+                &Default::default(),
                 false,
             )
             .into_iter()
@@ -2500,6 +2509,7 @@ mod tests {
             schemas(
                 &[READ_FILE.to_string(), LIST_DIR.to_string()],
                 &[],
+                &Default::default(),
                 host_paths,
             )
             .into_iter()
