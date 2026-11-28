@@ -7,6 +7,7 @@ No external requests, real credentials, clipboard, or editor configuration is us
 """
 import argparse
 import base64
+from contextlib import ExitStack
 import errno
 import hashlib
 import http.client
@@ -267,6 +268,54 @@ def main() -> None:
         queue_release = threading.Event()
         redraw_release = threading.Event()
         turn_capabilities = {}
+        path_results = {}
+        path_prompts = ("initial paths", "expanded paths", "restored paths")
+
+        def path_calls(prompt):
+            parent = str(work.parent / "parent.txt")
+            sibling = work.parent / "sibling"
+            target = str(sibling / "notes.txt")
+            calls = [
+                ("relative-read", "read_file", {"path": "src/input.txt"}),
+                ("relative-write", "write_file", {"path": "src/result.txt", "content": prompt, "overwrite": True}),
+                ("parent-read", "read_file", {"path": parent}),
+                ("parent-write", "write_file", {"path": parent, "content": prompt, "overwrite": True}),
+                ("sibling-list", "list_dir", {"path": str(sibling)}),
+                ("sibling-find", "find_files", {"path": str(sibling), "pattern": "*.txt"}),
+                ("sibling-search", "search_files", {"path": str(sibling), "pattern": "original"}),
+                ("sibling-edit", "edit_file", {"path": target, "old": "original", "new": prompt}),
+                ("sibling-lines", "edit_lines", {"path": target, "edits": [{"start_line": 2, "new": prompt}]}),
+                ("parent-traversal", "read_file", {"path": "../parent.txt"}),
+            ]
+            return [
+                {"index": index, "id": call_id, "type": "function",
+                 "function": {"name": name, "arguments": json.dumps(arguments)}}
+                for index, (call_id, name, arguments) in enumerate(calls)
+            ]
+
+        def check_paths(prompt):
+            chat.send(prompt + "\r")
+            chat.expect(f"Completed {prompt}")
+            results = path_results[prompt]
+            assert results.keys() == {call["id"] for call in path_calls(prompt)}, (prompt, results)
+            assert "launch directory input" in results["relative-read"], results
+            assert (work / "src/result.txt").read_text() == prompt
+            assert (work.parent / "src/result.txt").read_text() == "repository root result"
+            refusal = "relative to the working directory"
+            assert refusal in results["parent-traversal"], results
+            sibling_notes = work.parent / "sibling/notes.txt"
+            if prompt == "expanded paths":
+                assert "parent directory input" in results["parent-read"], results
+                assert "notes.txt" in results["sibling-list"], results
+                assert str(sibling_notes) in results["sibling-find"], results
+                assert f"{sibling_notes}:1:original" in results["sibling-search"], results
+            else:
+                for call_id, content in results.items():
+                    if call_id.startswith(("parent-", "sibling-")):
+                        assert refusal in content, (prompt, call_id, content)
+            expanded = prompt != "initial paths"
+            assert (work.parent / "parent.txt").read_text() == ("expanded paths" if expanded else "parent directory input")
+            assert sibling_notes.read_text() == ("expanded paths\nexpanded paths\n" if expanded else "original\nsecond\n")
 
         class ModeGateway(BaseHTTPRequestHandler):
             def do_POST(self):
@@ -293,17 +342,24 @@ def main() -> None:
                     self.wfile.write(f"data: {json.dumps(prefix)}\n\n".encode())
                     self.wfile.flush()
                     queue_release.wait(10)
-                if prompt == "write outside":
-                    destination = str((work.parent / "external-marker").resolve())
-                    args = json.dumps({"path": destination, "content": "confirmed outside write"})
-                    delta = {"tool_calls": [{"index": 0, "id": "external", "type": "function", "function": {"name": "write_file", "arguments": args}}]}
+                if prompt in path_prompts:
+                    delta = {"tool_calls": path_calls(prompt)}
                     finish = "tool_calls"
                 elif prompt == "live-output":
                     argv = ["/bin/sh", "-c", "printf 'live-%s\\n' first; while [ ! -f release-output ]; do sleep 0.05; done; printf 'live-%s\\n' last"]
                     delta = {"tool_calls": [{"index": 0, "id": "live", "type": "function", "function": {"name": "run_command", "arguments": json.dumps({"argv": argv, "timeout": 12})}}]}
                     finish = "tool_calls"
                 elif body["messages"][-1]["role"] == "tool":
-                    delta = {"content": "<tool_call>not another call" if last_prompt == "draft-preserved" else "mode-fixture-complete"}
+                    if last_prompt in path_prompts:
+                        outcomes = {}
+                        for message in reversed(body["messages"]):
+                            if message["role"] != "tool":
+                                break
+                            outcomes[message["tool_call_id"]] = message["content"]
+                        path_results[last_prompt] = outcomes
+                        delta = {"content": f"Completed {last_prompt}"}
+                    else:
+                        delta = {"content": "<tool_call>not another call" if last_prompt == "draft-preserved" else "mode-fixture-complete"}
                     finish = "stop"
                 else:
                     delta = {"tool_calls": [{"index": 0, "id": "write-mode", "type": "function",
@@ -325,15 +381,23 @@ def main() -> None:
         worker.start()
         try:
             for engine in ("standalone", "service"):
-                with tempfile.TemporaryDirectory(prefix="ahi-modes-", dir="/tmp") as temp:
+                with tempfile.TemporaryDirectory(prefix="ahi-modes-", dir="/tmp") as temp, ExitStack() as cleanup:
                     state = Path(temp) / "state"
-                    work = Path(temp) / "work"
+                    repository = Path(temp).resolve() / "repository"
+                    work = repository / "component"
                     state.mkdir()
-                    work.mkdir()
+                    subprocess.run(["git", "init", "-q", str(repository)], check=True)
+                    for directory, label in ((repository, "repository root"), (work, "launch directory")):
+                        (directory / "src").mkdir(parents=True)
+                        (directory / "src/input.txt").write_text(f"{label} input")
+                        (directory / "src/result.txt").write_text(f"{label} result")
+                    (repository / "parent.txt").write_text("parent directory input")
+                    (repository / "sibling").mkdir()
+                    (repository / "sibling/notes.txt").write_text("original\nsecond\n")
                     sid = "0f1e2d3c-4b5a-4978-8765-43210fedcba9"
                     (state / "sessions").mkdir()
                     (state / "sessions" / f"{sid}.jsonl").write_text(json.dumps(dict(
-                        type="session", schema=1, id=sid, host="fixture", cwd=str(work),
+                        type="session", schema=1, id=sid, host="fixture", cwd=str(repository),
                         ahi_version="0.22.0", gateway="local", model="fixture", thinking="off",
                         started="2026-01-01T00:00:00Z")) + "\n")
                     (state / "models.json").write_text(json.dumps({"providers": {"local": {
@@ -349,10 +413,19 @@ def main() -> None:
                     installed.mkdir(parents=True)
                     (installed / "SKILL.md").write_text("---\nname: local-probe\ndescription: Probe metadata\n---\nHidden body\n")
                     (operator / "local-probe").symlink_to(installed, target_is_directory=True)
-                    repo = work / ".agents/skills/repo-probe"
+                    repo = repository / ".agents/skills/repo-probe"
                     repo.mkdir(parents=True)
                     (repo / "SKILL.md").write_text("---\nname: repo-probe\ndescription: Repository fixture\n---\nHidden body\n")
+                    if engine == "service":
+                        service = [binary, "--state-dir", state, "serve", "--socket", sock]
+                        subprocess.run(
+                            [*service, "start"],
+                            cwd=repository, env={"HOME": str(home), "PATH": "/nonexistent"},
+                            capture_output=True, timeout=10, check=True,
+                        )
+                        cleanup.callback(subprocess.run, [*service, "stop"], capture_output=True, timeout=10, check=True)
                     turn_capabilities.clear()
+                    path_results.clear()
                     command = ("tui", "--session", sid, *options)
                     chat = Session(state, cwd=work, columns=120, rows=70, command=command, environment={"HOME": str(home)})
                     try:
@@ -430,6 +503,7 @@ def main() -> None:
                         chat.expect("live-last")
                         assert chat.screen().count("live-first") == 1
                         chat.send("\x0f")
+                        check_paths("initial paths")
                         chat.send("/mode\r")
                         chat.expect("Enter select · Esc dismiss")
                         chat.send("full\r")
@@ -442,17 +516,12 @@ def main() -> None:
                         chat.expect("Full Access to this host?")
                         chat.send("f")
                         chat.expect(f"Full Access · {mode_shortcut} for Plan")
-                        chat.send("write outside\r")
-                        external = work.parent / "external-marker"
-                        deadline = time.monotonic() + 8
-                        while not external.exists() and time.monotonic() < deadline:
-                            chat.read()
-                            time.sleep(0.025)
-                        assert external.read_text() == "confirmed outside write"
-                        chat.send("\x1bm")
-                        chat.expect(f"Plan · {mode_shortcut} for Trusted")
-                        chat.send("\x1bm")
+                        check_paths("expanded paths")
+                        chat.send("/mode\r")
+                        chat.expect("Enter select · Esc dismiss")
+                        chat.send("trusted\r")
                         chat.expect(f"Trusted · {mode_shortcut} for Plan")
+                        check_paths("restored paths")
                         # Start another Trusted turn, queue Plan while
                         # streaming, and prove the already-admitted turn still writes.
                         chat.send("/mode\r")
@@ -473,6 +542,14 @@ def main() -> None:
                         chat.expect(f"Plan · {mode_shortcut} for Trusted")
                         assert (work / "marker").read_text() == "written"
                         assert (work / "command-marker").read_text() == "command-ok"
+                        chat.send("/mode\r")
+                        chat.expect("Enter select · Esc dismiss")
+                        chat.send("full\r")
+                        chat.expect("Full Access to this host?")
+                        chat.send("f")
+                        chat.expect(f"Full Access · {mode_shortcut} for Plan")
+                        chat.send("\x1bm")
+                        chat.expect(f"Plan · {mode_shortcut} for Trusted")
                         chat.send("/mode revoke\r")
                         chat.expect("Workspace trust revoked")
                         assert not list((state / "workspace-trust").iterdir())
@@ -481,7 +558,8 @@ def main() -> None:
                         assert "You: now write" in restored and "Assistant: mode-fixture-complete" in restored
                         assert f"Resume: ahi --session {sid}" in restored
                         for prompt, mode in (("draft-preserved", "Plan"), ("now write", "Trusted"),
-                                             ("write outside", "Full Access"), ("queue-turn", "Trusted")):
+                                             ("initial paths", "Trusted"), ("expanded paths", "Full Access"),
+                                             ("restored paths", "Trusted"), ("queue-turn", "Trusted")):
                             initial, continuation = turn_capabilities[prompt]
                             assert initial == continuation, (engine, prompt)
                             instructions, tools = initial
@@ -490,8 +568,10 @@ def main() -> None:
                             assert ("write_file" in definitions) == (mode != "Plan")
                             assert ("run_command" in definitions) == (mode != "Plan")
                             if mode != "Plan":
-                                file_path = definitions["write_file"]["parameters"]["properties"]["path"]
-                                assert ("absolute host path" in file_path["description"]) == (mode == "Full Access")
+                                for name in ("read_file", "write_file", "edit_file", "edit_lines",
+                                             "list_dir", "find_files", "search_files"):
+                                    path = definitions[name]["parameters"]["properties"]["path"]
+                                    assert ("absolute host path" in path["description"]) == (mode == "Full Access"), (name, mode, path)
                             catalog = definitions["load_skill"]["description"]
                             assert "operator/local-probe" in catalog and "repo/repo-probe" in catalog, catalog
                             assert "Hidden body" not in catalog
@@ -545,14 +625,11 @@ def main() -> None:
                         chat.finish()
                     finally:
                         chat.close()
-                        if engine == "service":
-                            subprocess.run([binary, "--state-dir", state, "serve", "--socket", sock, "stop"],
-                                           capture_output=True, timeout=10, check=True)
         finally:
             gateway.shutdown()
             gateway.server_close()
             worker.join()
-        print("PASS: trust, draft-preserving mode cycle, read-only enforcement, read-write effect, direct permissive policy cycling, placeholder-filled command execution and revocation in both engines")
+        print("PASS: nested launch, seven file-tool path schemas, parent and sibling access across Trusted → Full Access → Trusted, mode cycling, policy enforcement, commands and revocation in both engines")
         return
 
     if args.login_copy_only:

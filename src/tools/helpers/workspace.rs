@@ -12,6 +12,7 @@ pub(in crate::tools) struct OpenedRead {
 
 pub(crate) struct Workspace {
     pub(crate) scratch: crate::tools::Scratch,
+    pub(crate) parallelism: usize,
     root: PathBuf,
     host_paths: bool,
     #[cfg(unix)]
@@ -38,6 +39,7 @@ impl Workspace {
             .map_err(|_| Error::new("cannot open the working directory for tools"))?;
         Ok(Self {
             scratch: Default::default(),
+            parallelism: std::thread::available_parallelism().map_or(1, |count| count.get()),
             host_paths: false,
             #[cfg(unix)]
             volume: Default::default(),
@@ -87,6 +89,7 @@ impl Workspace {
                 host_paths: false,
                 excluded: self.excluded.clone(),
                 scratch: self.scratch.clone(),
+                parallelism: self.parallelism,
             }))
         };
         // Unix has one volume anchor. Keep its no-follow descriptor across the

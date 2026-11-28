@@ -41,6 +41,14 @@ For skill discovery, start in a subdirectory of the fixture worktree. Check the 
 
 Local listeners, Unix sockets, and pseudo-terminals must be permitted. Keep failure captures for diagnosis. The probe stops its own service and removes its disposable state; it does not restart a user service. After a failure, correct the implementation or fixture and rerun this focused workflow before considering live inference.
 
+## Search and mode verification
+
+Run `uv run --no-project --offline scripts/smoke-model-picker.py --binary target/debug/ahi --workspace-modes-only` for changes to mode or launch-directory handling. The nested fixture has different files at the same relative path under the Git root and the launch directory. It switches back from Full Access to Trusted and verifies the denial in both engines.
+
+For concurrent read batches, run the HTTP checks above. Run `cargo test --all-features --lib measure_parallel_read_batch -- --ignored --nocapture` to measure the same eight reads sequentially and together. A single-CPU host executes the calls serially.
+
+For structural and semantic search, run the ignored CLI acceptance tests individually with the operator analyzers on the test process's PATH. See [source search](../../../docs/SOURCE_SEARCH.md) for provider requirements. Inspect both the tool messages in the loopback request and the unchanged source after a preview. If a provider is unavailable, record which acceptance case could not run.
+
 ## Choose a probe
 
 For numbered reads, line edits, or search context, run `cargo test --all-features --lib tools::` and the HTTP checks above. Inspect the model-facing result separately from the local preview. A write-only line edit should send the affected ranges to the loopback provider and show the original text only in the local diff.

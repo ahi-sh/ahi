@@ -14,6 +14,16 @@ use std::time::{Duration, Instant};
 #[path = "support/fixture_directory.rs"]
 mod fixture_directory;
 
+#[path = "exec/code_search.rs"]
+mod code_search;
+#[path = "exec/hdl_search.rs"]
+mod hdl_search;
+
+#[path = "exec/python_symbols.rs"]
+mod python_symbols;
+#[path = "exec/symbol_lookup.rs"]
+mod symbol_lookup;
+
 const STREAM: &str = concat!(
     ": keepalive\r\n\r\n",
     "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hello \"}}]}\r\n\r\n",

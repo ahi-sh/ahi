@@ -1,6 +1,5 @@
 //! Builtin model tools. Tools are compiled into ahi; repository configuration
-//! may only select and bound them (see `crate::tool_policy`). Four read,
-//! three write, one runs a program the policy names by argv prefix.
+//! may only select and bound them (see `crate::tool_policy`).
 //! `read_file` and `edit_lines` are the line-addressed pair: numbered pages
 //! in, line-range hunks out, so the model never counts lines itself.
 //!
@@ -11,15 +10,25 @@
 //! directory; a few paths are protected from the model whatever the rules
 //! say, because a model that could edit its own policy would have none.
 //!
-//! Under the built-in Full Access mode alone, the seven file tools also accept
+//! Under the built-in Full Access mode alone, ordinary file tools and code searches accept
 //! an absolute host path. The same spelling, symlink, protected-name, state
 //! exclusion, and output rules apply there; only the anchor differs.
 
+mod code_search;
+mod compilation_database;
 pub(crate) mod delegate;
+mod hdl;
+
+mod native_symbols;
+
+mod python_symbols;
+
 mod edit_file;
 mod edit_lines;
 mod git_inspect;
 mod plan_scratch;
+mod structural_search;
+mod symbol_lookup;
 pub(crate) use plan_scratch::Scratch;
 mod find_files;
 mod helpers;
@@ -58,6 +67,9 @@ pub(crate) const READ_FILE: &str = "read_file";
 pub(crate) const LIST_DIR: &str = "list_dir";
 pub(crate) const FIND_FILES: &str = "find_files";
 pub(crate) const SEARCH_FILES: &str = "search_files";
+pub(crate) const SEARCH_CODE: &str = "search_code";
+pub(crate) const PREVIEW_REPLACEMENT: &str = "preview_replacement";
+pub(crate) const LOOKUP_SYMBOL: &str = "lookup_symbol";
 pub(crate) const EDIT_FILE: &str = "edit_file";
 /// Line-range hunks on one file, applied together or not at all.
 pub(crate) const EDIT_LINES: &str = "edit_lines";
@@ -68,13 +80,16 @@ pub(crate) const DELEGATE: &str = "delegate";
 /// rules matched on the skill's scoped ID. Text, never authority.
 pub(crate) const LOAD_SKILL: &str = crate::tool_policy::SKILL_TOOL;
 
-pub(crate) const BUILTIN: [&str; 12] = [
+pub(crate) const BUILTIN: [&str; 15] = [
     "git_inspect",
     "plan_scratch",
     READ_FILE,
     LIST_DIR,
     FIND_FILES,
     SEARCH_FILES,
+    SEARCH_CODE,
+    PREVIEW_REPLACEMENT,
+    LOOKUP_SYMBOL,
     EDIT_FILE,
     EDIT_LINES,
     WRITE_FILE,
@@ -144,6 +159,8 @@ fn host_skill_root(path: &str) -> bool {
 /// Arguments beyond the path, already validated.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Arguments {
+    CodeSearch(code_search::Query),
+    Symbol(symbol_lookup::Query),
     Inspect(git_inspect::Operation),
     Scratch(plan_scratch::Operation),
     Read {
@@ -353,6 +370,24 @@ pub(super) fn schemas(
         .map(|name| match *name {
             "git_inspect" => git_inspect::schema(),
             "plan_scratch" => plan_scratch::schema(),
+            SEARCH_CODE | PREVIEW_REPLACEMENT => code_search::schema(name, dir_path),
+            LOOKUP_SYMBOL => ToolSchema {
+                name: LOOKUP_SYMBOL,
+                description: "Resolve a source position to a declaration or its references with a language-specific analyzer. Scope C/C++ to a compilation database entry and HDL to a selected Verilator index.".into(),
+                parameters: json!({"type":"object","properties":{
+                    "language":{"type":"string","enum":["rust","python","c","cpp","verilog","systemverilog"]},
+                    "features":{"type":"array","items":{"type":"string"},"description":"Cargo feature roots. Omit for defaults or pass [] for none."},
+                    "target":string("Optional Rust compiler target triple"),
+                    "config":string("Scoped compile database or Verilator .tree.json with sibling .tree.meta.json"),
+                    "source":string("Translation unit relative to the scope"),
+                    "select":string("Compile database output selector"),
+                    "path":string("Analysis directory relative to the working directory; defaults to '.'"),
+                    "file":string("Source file relative to the analysis directory"),
+                    "line":integer("1-based source line",1),"column":integer("1-based UTF-16 column",1),
+                    "operation":{"type":"string","enum":["definition","references"]},
+                    "limit":{"type":"integer","minimum":1,"maximum":100}
+                },"required":["file","operation","line","column"],"additionalProperties":false}),
+            },
             LOAD_SKILL => ToolSchema {
                 name: LOAD_SKILL,
                 description: skill_description(skills).into(),
@@ -609,6 +644,12 @@ pub(super) fn prepare_scoped(
     }
     if tool == "plan_scratch" {
         return plan_scratch::prepare(call);
+    }
+    if matches!(tool, SEARCH_CODE | PREVIEW_REPLACEMENT) {
+        return code_search::prepare(call, tool, host_paths);
+    }
+    if tool == LOOKUP_SYMBOL {
+        return symbol_lookup::prepare(call);
     }
     if tool == DELEGATE && call.arguments.contains_key("local") {
         return Ok(PreparedCall {
@@ -959,6 +1000,14 @@ pub(super) fn execute(
     command_update: impl FnMut(CommandUpdate),
 ) -> Result<Executed, ToolFailure> {
     match &call.arguments {
+        Arguments::CodeSearch(query) => Ok(Executed {
+            content: code_search::run(workspace, &call.path, query, cancel)?,
+            ..Default::default()
+        }),
+        Arguments::Symbol(query) => Ok(Executed {
+            content: symbol_lookup::run(workspace, &call.path, query, cancel)?,
+            ..Default::default()
+        }),
         Arguments::Inspect(op) => Ok(Executed {
             content: git_inspect::run(workspace, &call.path, op, cancel)?,
             ..Default::default()

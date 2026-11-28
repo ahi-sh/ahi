@@ -32,6 +32,7 @@ crossterm = "=0.29.0"
 flate2 = "=1.1.11"
 getrandom = "=0.4.3"
 quick-xml = "=0.42.0"
+percent-encoding = "=2.3.2"
 # 0.30.0 is the release that no longer depends on the unmaintained paste crate.
 # The ratatui facade and widget set are not used: ahi depends on the core and
 # the crossterm backend, and draws with the six widgets forked into
@@ -45,6 +46,7 @@ regex = "=1.13.2"
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = { version = "=1.0.154", features = ["preserve_order"] }
 sha2 = "=0.11.1"
+shlex = "=2.0.1"
 tar = "=0.4.46"
 toml = "=1.2.1"
 unicode-segmentation = "=1.13.3"

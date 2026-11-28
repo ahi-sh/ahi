@@ -1,0 +1,53 @@
+# Search source code
+
+Use `search_files` to find text, including comments and strings. Use `search_code` to match syntax across formatting changes. Use `lookup_symbol` when two declarations have the same spelling or a caller uses an alias. Each operation runs on the host serving the turn.
+
+For example, use the following tool arguments to find calls in a Python script. A multiline call matches. A comment containing the same text is only a text-search hit.
+
+```json
+{"path":"scripts","language":"python","pattern":"emit($X)","glob":"*.py","limit":20}
+```
+
+Structural results are JSON lines ordered by file and source offset. Each contains the matched source, its path, and start and exclusive end positions. Line numbers and UTF-16 columns start at one. To look up the declaration, pass the identifier's position, the enclosing project directory as `path`, and the source filename relative to that directory. Rust lookup accepts a `features` list. Omit it to use the crate defaults or pass an empty list to disable defaults.
+
+## Preview a replacement
+
+`preview_replacement` accepts `kind` values `literal`, `regex`, and `structural`. A literal replacement copies each character. A regex replacement supports captures such as `$1`. Structural replacements reuse the metavariables bound by the search. The result is a unified diff. Use the existing edit tools and their write permissions to change a file.
+
+```json
+{"path":"scripts","kind":"structural","language":"python","pattern":"emit($X)","replacement":"record($X)"}
+```
+
+Search and preview use the harness file walk, including the selected directory's ignore rules, path checks, and sorted filenames. They skip binary, non-UTF-8, and oversized files. Each call reads up to 256 MiB with a 2 MiB limit per file. The default result limit is 100 and the maximum is 500. Output is bounded to 64 KiB. A truncation notice means more results or changes may exist. Narrow the directory or glob to inspect them.
+
+For Python, Rust, C, and C++, structural queries use operator-provided `ast-grep` on the execution host. ahi sends copies of the selected source files to a private temporary directory. The parser receives a fixed configuration and discards its temporary files when the request ends. Pattern grammar matters. For example, the C statement pattern `emit($X);` includes its semicolon. See the [ast-grep rewrite reference](https://ast-grep.github.io/guide/rewrite-code.html).
+
+## Semantic providers
+
+Each lookup operates inside the authorized directory. The analyzer reports unavailable input or unsupported configuration to the caller.
+
+| Language | Provider and scope |
+| --- | --- |
+| Python | An operator Python interpreter with Jedi installed. A source-only project resolves imports within the scope. An aliased use resolves to its underlying declaration. A local declaration with the same name has a different identity. |
+| Rust | An operator `rust-analyzer` with LSIF support and `rustc`. The selected crate’s edition, entry points, Cargo features, and native or explicit `target` determine the synthetic project. Build scripts and procedural macros do not run. External crate source and configuration produced by build scripts may be unavailable. |
+| C and C++ | Clang analyzes one selected translation unit. Set `config` to a compilation database, `source` to the translation unit, and `select` to its output if several entries match. The compiler reads a private view of authorized project source and headers. Unsupported compiler options or missing SDK headers can make analysis unavailable. |
+| Verilog and SystemVerilog | Use the selected build’s Verilator JSON tree. Pass its `.tree.json` as `config` and keep the corresponding `.tree.meta.json` beside it. Named port references use the compiler’s port identity. The source files and index must belong to the same checkout and build. |
+
+For example, a separately authorized build can produce the HDL evidence with `verilator --json-only --top-module Top -f target.f --json-only-output target.tree.json --json-only-meta-output target.tree.meta.json`. A lookup on a named port then reads the selected index. Regenerate both files after changing inputs, defines, or file lists.
+
+For HDL structural search, the built-in source matcher supports instance patterns with one named port constraint, such as `Child $INSTANCE(.clk($SIGNAL));`. It can match that port among several connections. An HDL replacement previews a complete matching instance. It skips instances with extra connections, parameters, or array dimensions to preserve details the template does not describe. General HDL ast-grep patterns require a grammar beyond the built-in matcher.
+
+## Text search backend
+
+The existing Rust search engine remains the backend for `search_files`. The table gives median warm latency in milliseconds for tracked source archives. The literal query was `fn main`. The regex was `pub\s+fn\s+\w+` in `*.rs`.
+
+| Source archive | Query | Matching lines | ahi | rg | rg sorted by path |
+| --- | --- | ---: | ---: | ---: | ---: |
+| ahi | Literal | 34 | 6.46 | 12.46 | 11.14 |
+| ahi | Regex | 250 | 5.23 | 12.96 | 11.43 |
+| ahi-desktop | Literal | 3 | 0.75 | 7.84 | 5.87 |
+| ahi-desktop | Regex | 3 | 0.70 | 9.20 | 6.68 |
+
+The comparison used nine observations after three warmups. ahi's optimized timing fixture measures the search and result rendering. The ripgrep 15.1 measurements include starting the executable and collecting its output. A separate loopback check compared the contents returned by ahi with ripgrep by filename and line number. All four queries returned the same source lines. Cold-cache and large-tree performance remain unmeasured.
+
+To repeat the comparison, point `AHI_TIMING_ROOT` at a tracked archive and run `cargo test --release --lib tools::timing -- --ignored --nocapture`. In the same archive, run `rg --no-config --hidden --no-require-git --max-filesize 2M --color never -n --no-heading -F 'fn main' .`. For the regex, replace the literal arguments with `-g '*.rs' 'pub\s+fn\s+\w+' .`. Add `--sort path` for the sorted comparison.

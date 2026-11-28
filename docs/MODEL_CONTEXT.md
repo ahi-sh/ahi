@@ -37,7 +37,7 @@ Allowed commands come from the effective policy. There is no second command allo
 
 - Plan supplies built-in read, Git inspection, skill-loading, and private scratch capabilities. It blocks workspace writes, program execution, and delegation.
 - Trusted supplies the built-in workspace policy, including program execution.
-- Full Access adds absolute host paths for the seven file tools. Command working directories remain inside the workspace.
+- Full Access adds absolute host paths for the ordinary file tools, structural search, and replacement previews. Semantic lookup takes a workspace-relative project scope. Command working directories remain inside the workspace.
 - Policy and named workspace modes use the applicable rules from `ahi.modes.yaml`, the legacy `ahi.tools.yaml`, or the explicit `--tools` file. Selecting Trusted bypasses workspace rules as described in [Workspace trust](WORKSPACE_TRUST.md).
 
 The provider’s tool schemas list the callable tools. The system instructions describe their effective policy.
@@ -67,6 +67,8 @@ Before the first send, ahi checks the serialized request size, including history
 ## Turn snapshots and provider requests
 
 Every mode starts with the same compiled core. The rest of the system prefix reflects the active mode, workspace, and instructions. Every tool continuation reuses the first request’s system prefix byte-for-byte. Changes to either `AGENTS.md` file take effect on the next turn.
+
+Within a batch, ahi resolves policy and operator approvals before running any tools. Consecutive approved `read_file`, `list_dir`, `find_files` and `search_files` calls can run concurrently. The scheduler divides available CPUs among those calls and their directory scans. It finishes those reads before starting a write, command or other operation. A read after a write therefore sees the updated file. Results keep their request order and call IDs, including errors and denials.
 
 After each tool batch, ahi records the results and serializes the next request, including the prefix, tool schemas, history, and the new results. The complete JSON body must fit the selected model’s `inputLimits.maxRequestBytes` when declared. All requests also have a 16 MiB ceiling. For example, five file reads can return 60 KiB each in one turn. If the request fits, the model receives all five results and can answer from the last one. If it exceeds either limit, ahi reports the size error before sending the continuation.
 
