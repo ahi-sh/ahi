@@ -17,7 +17,7 @@ impl ActionPolicy {
         let mut details = String::from("\n\nRuntime policy: matching rules apply in this order: deny, approve, ask. Unmatched calls are denied. Path prefixes match whole components. Argv prefixes match exact tokens. An omitted selector adds no restriction.");
         if advertised
             .iter()
-            .any(|name| matches!(*name, "write_file" | "edit_file"))
+            .any(|name| matches!(*name, "write_file" | "edit_file" | "edit_lines"))
         {
             details.push_str(&format!(
                 "\nFile writes exclude protected names {}, Git metadata, skill roots and ahi state.",

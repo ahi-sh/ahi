@@ -1,8 +1,8 @@
 # Tool policy examples
 
 Each file is a complete `ahi.tools.yaml` for the chat screen's builtin,
-tools: the read-only `read_file`, `list_dir`, `find_files`, and `search_files`
-(`action: tool_call`), the file-changing `edit_file` and `write_file`
+tools: the read-only `read_file`, `view_file`, `list_dir`, `find_files`, and `search_files`
+(`action: tool_call`), the file-changing `edit_file`, `edit_lines` and `write_file`
 (`action: file_write`), the program-running `run_command`
 (`action: command`, matched on an argv prefix), and the task-handing
 `delegate` (`action: delegate`, matched on a worker label), and the skill-reading
@@ -28,7 +28,7 @@ Rule paths and tool confinement are always relative to the directory where
 | `ask-every-read.yaml` | Every read, listing, find, and search asks in chat (`y` once, `s` for the session, `n` deny). |
 | `sources-only.yaml` | Listing anywhere; reads, finds, and searches only under `src` and `docs`, with the root `.env` and `target` denied. |
 | `list-only.yaml` | Listing only. The model can see the tree but reads are denied. |
-| `edit-sources.yaml` | Reads anywhere; `edit_file` under `src` and `tests` asks first; `write_file` may create files under `tests` without asking; `Cargo.lock` is never written. |
+| `edit-sources.yaml` | Reads anywhere; `edit_file` and `edit_lines` under `src` and `tests` ask first; `write_file` may create files under `tests` without asking; `Cargo.lock` is never written. |
 | `commands.yaml` | Reads anywhere except the root `.env`; `cargo check` and `cargo test` run without a prompt, other `cargo` subcommands ask, `cargo publish` and `cargo install` are denied, any `sh` command run from `scripts` asks. |
 | `delegate.yaml` | Reads anywhere; tasks may be handed to the workers labeled `rust-ci` (asks first) and `docs`; `prod` is denied. A label names an operator-routed worker, reached through an explicitly configured `AHI_DELEGATE_VIA` connector speaking ahi's session protocol, never a host. There is no default connector. |
 | `skills.yaml` | Reads anywhere; the skills `repo/rust-review` and `repo/release` (asks first) may be loaded, `repo/deploy` is denied. A skill is text under `.agents/skills/<name>/SKILL.md` or `~/.agents/skills/<name>/SKILL.md`, advice to the model and never authority; nothing is advertised without an approving rule. |

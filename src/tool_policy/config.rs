@@ -340,8 +340,8 @@ fn compile_rules(raw: RawPolicy, origin: &str, builtin_tools: &[&str]) -> Result
                     Some(tool) if WRITE_TOOLS.contains(&tool.as_str()) => vec![tool],
                     Some(tool) => {
                         return Err(fail(format!(
-                            "`{tool}` is not a file-writing tool (expected {}, or omit match.tool for both)",
-                            WRITE_TOOLS.join(" or ")
+                            "`{tool}` is not a file-writing tool (expected {}, or omit match.tool for all of them)",
+                            WRITE_TOOLS.join(", ")
                         )));
                     }
                 };

@@ -1,6 +1,8 @@
 //! Builtin model tools. Tools are compiled into ahi; repository configuration
-//! may only select and bound them (see `crate::tool_policy`). Four read, two
-//! write, one runs a program the policy names by argv prefix.
+//! may only select and bound them (see `crate::tool_policy`). Five read,
+//! three write, one runs a program the policy names by argv prefix.
+//! `view_file` and `edit_lines` are the line-addressed pair: numbered pages
+//! in, line-range hunks out, so the model never counts lines itself.
 //!
 //! Preparation is lexical and touches no file, so an unapproved call learns
 //! nothing about the workspace. Execution re-checks containment on disk.
@@ -9,12 +11,13 @@
 //! directory; a few paths are protected from the model whatever the rules
 //! say, because a model that could edit its own policy would have none.
 //!
-//! Under the built-in Full Access mode alone, the six file tools also accept
+//! Under the built-in Full Access mode alone, the eight file tools also accept
 //! an absolute host path. The same spelling, symlink, protected-name, state
 //! exclusion, and output rules apply there; only the anchor differs.
 
 pub(crate) mod delegate;
 mod edit_file;
+mod edit_lines;
 mod git_inspect;
 mod plan_scratch;
 pub(crate) use plan_scratch::Scratch;
@@ -27,6 +30,7 @@ pub(crate) use load_skill::SkillReport;
 mod read_file;
 mod run_command;
 mod search_files;
+pub(crate) mod view_file;
 mod write_file;
 
 use serde::Deserialize;
@@ -51,10 +55,14 @@ use ahi_durable::ToolDetail;
 use std::path::Path;
 
 pub(crate) const READ_FILE: &str = "read_file";
+/// `read_file`'s numbered sibling: `N | text` pages that `edit_lines` addresses.
+pub(crate) const VIEW_FILE: &str = "view_file";
 pub(crate) const LIST_DIR: &str = "list_dir";
 pub(crate) const FIND_FILES: &str = "find_files";
 pub(crate) const SEARCH_FILES: &str = "search_files";
 pub(crate) const EDIT_FILE: &str = "edit_file";
+/// Line-range hunks on one file, applied together or not at all.
+pub(crate) const EDIT_LINES: &str = "edit_lines";
 pub(crate) const WRITE_FILE: &str = "write_file";
 pub(crate) const RUN_COMMAND: &str = "run_command";
 pub(crate) const DELEGATE: &str = "delegate";
@@ -62,14 +70,16 @@ pub(crate) const DELEGATE: &str = "delegate";
 /// rules matched on the skill's scoped ID. Text, never authority.
 pub(crate) const LOAD_SKILL: &str = crate::tool_policy::SKILL_TOOL;
 
-pub(crate) const BUILTIN: [&str; 11] = [
+pub(crate) const BUILTIN: [&str; 13] = [
     "git_inspect",
     "plan_scratch",
     READ_FILE,
+    VIEW_FILE,
     LIST_DIR,
     FIND_FILES,
     SEARCH_FILES,
     EDIT_FILE,
+    EDIT_LINES,
     WRITE_FILE,
     RUN_COMMAND,
     DELEGATE,
@@ -94,12 +104,14 @@ pub(crate) const PROTECTED: [&str; 9] = [
 /// The file tools that accept an absolute host path under Full Access.
 /// Commands keep a workspace working directory; Git inspection and the
 /// scratch draft take no host path at all.
-const FILE_TOOLS: [&str; 6] = [
+const FILE_TOOLS: [&str; 8] = [
     READ_FILE,
+    VIEW_FILE,
     LIST_DIR,
     FIND_FILES,
     SEARCH_FILES,
     EDIT_FILE,
+    EDIT_LINES,
     WRITE_FILE,
 ];
 
@@ -147,17 +159,28 @@ pub(super) enum Arguments {
         pattern: String,
         limit: usize,
     },
+    /// `view_file`: the same window as `Read`, returned numbered.
+    View {
+        offset: Option<usize>,
+        limit: Option<usize>,
+    },
     Search {
         pattern: String,
         literal: bool,
         ignore_case: bool,
         glob: Option<String>,
         limit: usize,
+        /// Lines shown around each match, 0 to `search_files::MAX_CONTEXT`.
+        context: usize,
     },
     Edit {
         old: String,
         new: String,
         replace_all: bool,
+    },
+    /// `edit_lines`: validated, non-overlapping hunks in ascending order.
+    EditLines {
+        hunks: Vec<edit_lines::Hunk>,
     },
     Write {
         content: String,
@@ -260,6 +283,14 @@ impl PreparedCall {
                 write_file::line_count(new),
                 write_file::line_count(old)
             ),
+            Arguments::EditLines { hunks } => {
+                let (added, removed) = edit_lines::counts(hunks);
+                format!(
+                    "{} hunk{}, +{added} -{removed} lines",
+                    hunks.len(),
+                    if hunks.len() == 1 { "" } else { "s" }
+                )
+            }
             Arguments::Write { content, overwrite } => format!(
                 "{} {} lines",
                 if *overwrite {
@@ -277,7 +308,7 @@ impl PreparedCall {
     /// directory of a file, or the directory listed or searched.
     pub(super) fn grant_prefix(&self) -> String {
         match self.tool {
-            READ_FILE | EDIT_FILE | WRITE_FILE => self
+            READ_FILE | VIEW_FILE | EDIT_FILE | EDIT_LINES | WRITE_FILE => self
                 .path
                 .rsplit_once('/')
                 .map(|(parent, _)| parent.to_string())
@@ -309,6 +340,13 @@ pub(super) fn schemas(
     let string = |description: &str| json!({"type": "string", "description": description});
     let integer = |description: &str, minimum: usize| json!({"type": "integer", "minimum": minimum, "description": description});
     // Where a file tool may point, for the descriptions below.
+    // Where edit_lines' numbers come from: the numbered view when a policy
+    // enables it, otherwise the line numbers search results carry.
+    let numbered_by = if enabled.iter().any(|tool| tool == VIEW_FILE) {
+        "as view_file numbers them"
+    } else {
+        "counting the file's lines from 1 (view_file, which numbers them for you, is not enabled here)"
+    };
     let inside = if host_paths {
         "inside the working directory or at an absolute host path"
     } else {
@@ -357,6 +395,20 @@ pub(super) fn schemas(
                     "additionalProperties": false
                 }),
             },
+            VIEW_FILE => ToolSchema {
+                name: VIEW_FILE,
+                description: format!("View a UTF-8 text file {inside} as numbered lines, 'N | text', one page at a time; the numbers are what edit_lines addresses. Each page holds at most 250 lines (limit raises that to 1000) within 64 KiB and ends with the offset of the next page. Prefer this over read_file for code; read_file returns the same bytes unnumbered. Give a directory to list_dir instead.").into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "path": string(file_path),
+                        "offset": integer("First line to show, 1-based", 1),
+                        "limit": integer("Maximum number of lines on this page; default 250, maximum 1000", 1)
+                    },
+                    "required": ["path"],
+                    "additionalProperties": false
+                }),
+            },
             LIST_DIR => ToolSchema {
                 name: LIST_DIR,
                 description: format!("List a directory {inside}. Directories end with '/', symbolic links with '@'. At most 500 entries.").into(),
@@ -382,7 +434,7 @@ pub(super) fn schemas(
             },
             SEARCH_FILES => ToolSchema {
                 name: SEARCH_FILES,
-                description: "Search text files under a directory for a regular expression (Rust syntax) or a literal string. Returns 'path:line:text' with files sorted and lines ascending. Paths containing colons, quotes or control characters are JSON-quoted; use the decoded path with other tools. Binary files and .gitignore'd paths are skipped. Default 100 matches, maximum 500, output capped at 64 KiB.".into(),
+                description: "Search text files under a directory for a regular expression (Rust syntax) or a literal string. Returns 'path:line:text' with files sorted and lines ascending; with context_lines, surrounding lines follow as 'path:line-text' and '--' separates distant groups. Paths containing colons, quotes or control characters are JSON-quoted; use the decoded path with other tools. Binary files and .gitignore'd paths are skipped. Default 100 matches, maximum 500, output capped at 64 KiB.".into(),
                 parameters: json!({
                     "type": "object",
                     "properties": {
@@ -391,7 +443,8 @@ pub(super) fn schemas(
                         "glob": string("Only files matching this glob, e.g. '*.rs'"),
                         "literal": {"type": "boolean", "description": "Treat pattern as exact text"},
                         "ignore_case": {"type": "boolean", "description": "Case-insensitive match"},
-                        "limit": integer("Maximum matching lines", 1)
+                        "limit": integer("Maximum matching lines", 1),
+                        "context_lines": {"type": "integer", "minimum": 0, "maximum": 5, "description": "Lines to show before and after each match; default 0"}
                     },
                     "required": ["pattern"],
                     "additionalProperties": false
@@ -409,6 +462,34 @@ pub(super) fn schemas(
                         "replace_all": {"type": "boolean", "description": "Replace every occurrence instead of requiring exactly one"}
                     },
                     "required": ["path", "old", "new"],
+                    "additionalProperties": false
+                }),
+            },
+            EDIT_LINES => ToolSchema {
+                name: EDIT_LINES,
+                description: format!("Replace whole lines of a UTF-8 file {inside} by line number, {numbered_by}, in one to 64 non-overlapping hunks applied together: all of them or none. Each hunk replaces lines start_line through end_line (inclusive; end_line defaults to start_line) with new, whose lines may be fewer, more, or none (an empty new deletes the range). To insert, replace a neighbouring line with itself plus the new lines. Line numbers address the file as it is now, so take them from a fresh result and do not reuse numbers after another edit. Returns a unified diff with the post-edit line numbers. The file's line ending and final newline are preserved. For a change anchored on text rather than position, use edit_file.").into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "path": string(file_path),
+                        "edits": {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": edit_lines::MAX_HUNKS,
+                            "description": "Hunks in any order; each line belongs to at most one",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "start_line": integer("First line to replace, 1-based", 1),
+                                    "end_line": integer("Last line to replace, inclusive; defaults to start_line", 1),
+                                    "new": string("Replacement lines; empty deletes the range")
+                                },
+                                "required": ["start_line", "new"],
+                                "additionalProperties": false
+                            }
+                        }
+                    },
+                    "required": ["path", "edits"],
                     "additionalProperties": false
                 }),
             },
@@ -511,9 +592,11 @@ struct RawArguments {
     glob: Option<String>,
     literal: Option<bool>,
     ignore_case: Option<bool>,
+    context_lines: Option<u64>,
     old: Option<String>,
     new: Option<String>,
     replace_all: Option<bool>,
+    edits: Option<Vec<edit_lines::RawHunk>>,
     content: Option<String>,
     overwrite: Option<bool>,
     argv: Option<Vec<String>>,
@@ -565,7 +648,7 @@ pub(super) fn prepare_scoped(
     // The empty-placeholder filter below rebuilds `raw`, so the path is
     // matched on a copy; the clone is one short string per tool call.
     let path = match (tool, raw.path.clone()) {
-        (READ_FILE, None) => return Err(INVALID),
+        (READ_FILE | VIEW_FILE, None) => return Err(INVALID),
         (_, None) => String::new(),
         (_, Some(path))
             if host_paths && FILE_TOOLS.contains(&tool) && Path::new(&path).is_absolute() =>
@@ -599,12 +682,14 @@ pub(super) fn prepare_scoped(
     let no_search = raw.pattern.is_none()
         && raw.glob.is_none()
         && raw.literal.is_none()
-        && raw.ignore_case.is_none();
+        && raw.ignore_case.is_none()
+        && raw.context_lines.is_none();
     let no_skill = raw.name.is_none() && raw.file.is_none();
     let no_write = no_skill
         && raw.old.is_none()
         && raw.new.is_none()
         && raw.replace_all.is_none()
+        && raw.edits.is_none()
         && raw.content.is_none()
         && raw.overwrite.is_none();
     let no_paging = raw.offset.is_none() && raw.limit.is_none();
@@ -739,6 +824,16 @@ pub(super) fn prepare_scoped(
                 limit: small(raw.limit)?,
             }
         }
+        VIEW_FILE => {
+            if path.is_empty() {
+                return Err("view_file needs a file path");
+            }
+            only(no_search && no_write)?;
+            Arguments::View {
+                offset: small(raw.offset)?,
+                limit: small(raw.limit)?,
+            }
+        }
         LIST_DIR => {
             only(no_paging && no_search && no_write)?;
             Arguments::List
@@ -749,6 +844,7 @@ pub(super) fn prepare_scoped(
                     && raw.glob.is_none()
                     && raw.literal.is_none()
                     && raw.ignore_case.is_none()
+                    && raw.context_lines.is_none()
                     && no_write,
             )?;
             let pattern = raw.pattern.ok_or(INVALID)?;
@@ -758,7 +854,7 @@ pub(super) fn prepare_scoped(
                 limit: small(raw.limit)?.unwrap_or(find_files::DEFAULT_LIMIT),
             }
         }
-        EDIT_FILE | WRITE_FILE => {
+        EDIT_FILE | EDIT_LINES | WRITE_FILE => {
             if path.is_empty() {
                 return Err("a file path is required");
             }
@@ -766,8 +862,18 @@ pub(super) fn prepare_scoped(
                 return Err("path is protected: AGENTS.md, ahi policy files, hook configuration, .gitignore, .git, .agents/skills, and .ahi/skills are never written by file tools");
             }
             only(no_paging && no_search)?;
-            if tool == EDIT_FILE {
-                only(raw.content.is_none() && raw.overwrite.is_none())?;
+            if tool == EDIT_LINES {
+                only(
+                    raw.old.is_none()
+                        && raw.new.is_none()
+                        && raw.replace_all.is_none()
+                        && raw.content.is_none()
+                        && raw.overwrite.is_none(),
+                )?;
+                let hunks = edit_lines::validate(raw.edits.ok_or(INVALID)?)?;
+                Arguments::EditLines { hunks }
+            } else if tool == EDIT_FILE {
+                only(raw.edits.is_none() && raw.content.is_none() && raw.overwrite.is_none())?;
                 let old = raw.old.ok_or(INVALID)?;
                 let new = raw.new.ok_or(INVALID)?;
                 if old.is_empty() {
@@ -784,7 +890,12 @@ pub(super) fn prepare_scoped(
                     replace_all: raw.replace_all.unwrap_or(false),
                 }
             } else {
-                only(raw.old.is_none() && raw.new.is_none() && raw.replace_all.is_none())?;
+                only(
+                    raw.old.is_none()
+                        && raw.new.is_none()
+                        && raw.replace_all.is_none()
+                        && raw.edits.is_none(),
+                )?;
                 let content = raw.content.ok_or(INVALID)?;
                 if content.len() > write_file::MAX_WRITE_BYTES {
                     return Err("text is larger than 8 MiB");
@@ -807,12 +918,18 @@ pub(super) fn prepare_scoped(
             if let Some(glob) = &raw.glob {
                 glob::Glob::new(glob).ok_or("invalid glob pattern")?;
             }
+            let context = match raw.context_lines {
+                None => 0,
+                Some(n) if n <= search_files::MAX_CONTEXT as u64 => n as usize,
+                Some(_) => return Err("context_lines must be 0 to 5"),
+            };
             Arguments::Search {
                 pattern,
                 literal: raw.literal.unwrap_or(false),
                 ignore_case: raw.ignore_case.unwrap_or(false),
                 glob: raw.glob,
                 limit: small(raw.limit)?.unwrap_or(search_files::DEFAULT_LIMIT),
+                context,
             }
         }
     };
@@ -968,6 +1085,24 @@ pub(super) fn execute(
                 }),
             })
         }
+        Arguments::EditLines { hunks } => {
+            let (path, exists) = workspace.resolve_for_write(&call.path)?;
+            if !exists {
+                return Err("path does not exist or cannot be read".into());
+            }
+            let (content, report, texts) = edit_lines::run(&path, hunks)?;
+            Ok(Executed {
+                content,
+                write: Some(report),
+                command: None,
+                delegation: None,
+                skill: None,
+                detail: Some(ToolDetail::Write {
+                    before: texts.before,
+                    after: texts.after,
+                }),
+            })
+        }
         Arguments::Write { content, overwrite } => {
             let (path, exists) = workspace.resolve_for_write(&call.path)?;
             let (content, report, texts) = write_file::run(&path, content, *overwrite, exists)?;
@@ -985,6 +1120,21 @@ pub(super) fn execute(
         }
         Arguments::Read { offset, limit } => {
             let (content, lines) = read_file::run(workspace, &call.path, *offset, *limit)?;
+            Ok(Executed {
+                detail: Some(ToolDetail::Read {
+                    offset: *offset,
+                    limit: *limit,
+                    lines,
+                }),
+                content,
+                write: None,
+                command: None,
+                delegation: None,
+                skill: None,
+            })
+        }
+        Arguments::View { offset, limit } => {
+            let (content, lines) = view_file::run(workspace, &call.path, *offset, *limit)?;
             Ok(Executed {
                 detail: Some(ToolDetail::Read {
                     offset: *offset,
@@ -1032,6 +1182,7 @@ pub(super) fn execute(
             ignore_case,
             glob,
             limit,
+            context,
         } => {
             let path = workspace.resolve(&call.path)?;
             let (content, matches) = search_files::run(
@@ -1044,6 +1195,7 @@ pub(super) fn execute(
                     ignore_case: *ignore_case,
                     glob: glob.as_deref(),
                     limit: *limit,
+                    context: *context,
                 },
             )?;
             Ok(Executed {
@@ -1127,7 +1279,8 @@ mod tests {
                 literal: true,
                 ignore_case: false,
                 glob: None,
-                limit: 100
+                limit: 100,
+                context: 0
             }
         );
         // Empty placeholder strings select nothing, as run_command already
@@ -1139,7 +1292,8 @@ mod tests {
                 literal: false,
                 ignore_case: false,
                 glob: None,
-                limit: 100
+                limit: 100,
+                context: 0
             }
         );
         assert_eq!(
@@ -1226,6 +1380,24 @@ mod tests {
             names(&[SEARCH_FILES, LIST_DIR, READ_FILE]),
             [READ_FILE, LIST_DIR, SEARCH_FILES]
         );
+        assert_eq!(
+            names(&[EDIT_LINES, VIEW_FILE, READ_FILE]),
+            [READ_FILE, VIEW_FILE, EDIT_LINES]
+        );
+        // edit_lines points at whichever numbering the policy left enabled.
+        let description = |enabled: &[&str]| {
+            schemas(
+                &enabled.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+                &[],
+                false,
+            )
+            .into_iter()
+            .find(|schema| schema.name == EDIT_LINES)
+            .map(|schema| schema.description.into_owned())
+            .unwrap()
+        };
+        assert!(description(&[VIEW_FILE, EDIT_LINES]).contains("as view_file numbers them"));
+        assert!(description(&[EDIT_LINES]).contains("is not enabled here"));
         assert_eq!(names(&[LIST_DIR]), [LIST_DIR]);
         assert!(names(&[]).is_empty());
     }
@@ -1630,6 +1802,7 @@ mod tests {
                             ignore_case,
                             glob: glob.map(str::to_string),
                             limit,
+                            context: 0,
                         },
                     },
                     &workspace,
@@ -1666,6 +1839,370 @@ mod tests {
         assert_eq!(
             search("src/main.rs", "x", true, false, None, 1),
             Err("not a directory".into())
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn viewing_numbers_lines_pages_and_names_the_next_offset() {
+        let (root, workspace) = fixture("tools-view");
+        let lines: Vec<String> = (1..=12).map(|n| format!("line {n}")).collect();
+        fs::write(root.join("twelve.txt"), lines.join("\n") + "\n").unwrap();
+        fs::write(root.join("crlf.txt"), "a\r\nb\r\n").unwrap();
+        fs::write(root.join("blank.txt"), "a\n\nb\n").unwrap();
+        fs::write(root.join("no-newline.txt"), "a\nb").unwrap();
+        fs::write(root.join("empty.txt"), "").unwrap();
+        fs::create_dir(root.join("dir")).unwrap();
+        let view = |path: &str, offset, limit| {
+            run_text(
+                &PreparedCall {
+                    tool: VIEW_FILE,
+                    path: path.into(),
+                    arguments: Arguments::View { offset, limit },
+                },
+                &workspace,
+            )
+        };
+        let numbered: String = (1..=12).map(|n| format!("{n:>2} | line {n}\n")).collect();
+        assert_eq!(
+            view("twelve.txt", None, None).unwrap(),
+            format!("[lines 1-12 of 12]\n{numbered}"),
+            "every page is framed and numbered, the whole file included"
+        );
+        assert_eq!(
+            view("twelve.txt", Some(9), Some(2)).unwrap(),
+            "[lines 9-10 of 12]\n 9 | line 9\n10 | line 10\n[2 more lines; continue with offset=11]"
+        );
+        assert_eq!(
+            view("crlf.txt", None, None).unwrap(),
+            "[lines 1-2 of 2]\n1 | a\n2 | b\n",
+            "line endings are the file's business, not the page's"
+        );
+        assert_eq!(
+            view("no-newline.txt", None, None).unwrap(),
+            "[lines 1-2 of 2]\n1 | a\n2 | b\n"
+        );
+        assert_eq!(
+            view("blank.txt", None, None).unwrap(),
+            "[lines 1-3 of 3]\n1 | a\n2 | \n3 | b\n",
+            "a blank line keeps its prefix, trailing space included"
+        );
+        assert_eq!(view("empty.txt", None, None).unwrap(), "[empty file]\n");
+        assert_eq!(
+            view("dir", None, None),
+            Err("not a regular file; a directory is listed with list_dir".into()),
+            "no routing: a listing needs its own approval"
+        );
+        assert_eq!(
+            view("empty.txt", Some(2), None),
+            Err("offset is past the end of the file".into())
+        );
+        assert_eq!(
+            view("twelve.txt", Some(13), None),
+            Err("offset is past the end of the file".into())
+        );
+        // The default page is 250 lines; limit raises it to 1000 at most.
+        let many: String = (1..=3000).map(|n| format!("{n:0>30}\n")).collect();
+        fs::write(root.join("many.txt"), &many).unwrap();
+        let first = view("many.txt", None, None).unwrap();
+        assert!(
+            first.starts_with("[lines 1-250 of 3000]\n  1 | 0000"),
+            "{}",
+            &first[..60]
+        );
+        assert!(first.ends_with("[2750 more lines; continue with offset=251]"));
+        let big = view("many.txt", None, Some(5000)).unwrap();
+        assert!(
+            big.starts_with("[lines 1-1000 of 3000]\n"),
+            "{}",
+            &big[..40]
+        );
+        assert!(big.ends_with("[2000 more lines; continue with offset=1001]"));
+        // The byte cap, prefixes included, still bounds a page of long lines.
+        let long: String = (1..=1000).map(|n| format!("{n:0>100}\n")).collect();
+        fs::write(root.join("long.txt"), &long).unwrap();
+        let capped = view("long.txt", None, Some(1000)).unwrap();
+        let shown = capped.lines().count() - 2;
+        assert!(shown < 1000, "{shown}");
+        assert!(capped.starts_with(&format!("[lines 1-{shown} of 1000]\n")));
+        assert!(capped.ends_with(&format!(
+            "[{} more lines; continue with offset={}]",
+            1000 - shown,
+            shown + 1
+        )));
+        assert!(capped.len() <= view_file::MAX_BYTES + 128);
+        // The detail counts file lines, not framing, like read_file's.
+        let prepared = prepare(&call(
+            "v",
+            VIEW_FILE,
+            json!({"path": "twelve.txt", "offset": 2, "limit": 3}),
+        ))
+        .unwrap();
+        let executed = execute(
+            &prepared,
+            &workspace,
+            &crate::skills::Catalog::default(),
+            &[],
+            &NEVER,
+            |_| {},
+        )
+        .unwrap();
+        assert!(matches!(
+            executed.detail,
+            Some(ToolDetail::Read {
+                offset: Some(2),
+                limit: Some(3),
+                lines: 3
+            })
+        ));
+        assert_eq!(
+            prepare(&call("v", VIEW_FILE, json!({}))),
+            Err(INVALID),
+            "a path is required"
+        );
+        assert_eq!(
+            prepare(&call(
+                "v",
+                VIEW_FILE,
+                json!({"path": "twelve.txt", "pattern": "x"})
+            )),
+            Err(INVALID)
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn line_edits_apply_hunks_together_bottom_up_and_report_new_numbers() {
+        let (root, workspace) = fixture("tools-edit-lines");
+        fs::write(root.join("a.txt"), "one\ntwo\nthree\nfour\nfive\n").unwrap();
+        fs::write(root.join("crlf.txt"), "one\r\ntwo\r\nthree").unwrap();
+        fs::write(root.join("ahi.tools.yaml"), "version: 1\n").unwrap();
+        let edit = |path: &str, edits: Value| -> Result<String, String> {
+            let prepared = prepare(&call(
+                "e",
+                EDIT_LINES,
+                json!({"path": path, "edits": edits}),
+            ))
+            .map_err(String::from)?;
+            execute(
+                &prepared,
+                &workspace,
+                &crate::skills::Catalog::default(),
+                &[],
+                &NEVER,
+                |_| {},
+            )
+            .map(|executed| executed.content)
+            .map_err(|failure| failure.message)
+        };
+        // Hunks arrive in any order and address the file as it was: the
+        // first shrinks, the second grows, and the diff numbers the result.
+        let done = edit(
+            "a.txt",
+            json!([
+                {"start_line": 4, "end_line": 5, "new": "FOUR\nFIVE\nSIX\n"},
+                {"start_line": 1, "end_line": 2, "new": "ONE"}
+            ]),
+        )
+        .unwrap();
+        assert_eq!(
+            done,
+            "edited a.txt: 2 hunks, +4 -4 lines\n\
+             @@ -1,2 +1,1 @@\n-one\n-two\n+ONE\n\
+             @@ -4,2 +3,3 @@\n-four\n-five\n+FOUR\n+FIVE\n+SIX\n"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("a.txt")).unwrap(),
+            "ONE\nthree\nFOUR\nFIVE\nSIX\n"
+        );
+        // The approval prompt sees counts, never text.
+        let prepared = ok(
+            EDIT_LINES,
+            json!({"path": "a.txt", "edits": [{"start_line": 2, "new": ""}]}),
+        );
+        assert_eq!(prepared.detail(), "1 hunk, +0 -1 lines");
+        assert_eq!(prepared.target(), "a.txt");
+        assert_eq!(prepared.grant_prefix(), "");
+        let deleted = edit("a.txt", json!([{"start_line": 2, "new": ""}])).unwrap();
+        assert_eq!(
+            deleted,
+            "edited a.txt: 1 hunk, +0 -1 lines\n@@ -2,1 +2,0 @@\n-three\n"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("a.txt")).unwrap(),
+            "ONE\nFOUR\nFIVE\nSIX\n"
+        );
+        // CRLF and a missing final newline are the file's and stay so; the
+        // model's \n and \r\n both mean a line break.
+        edit(
+            "crlf.txt",
+            json!([
+                {"start_line": 2, "new": "TWO\r\n2b"},
+                {"start_line": 3, "new": "THREE\n"}
+            ]),
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(root.join("crlf.txt")).unwrap(),
+            "one\r\nTWO\r\n2b\r\nTHREE"
+        );
+        edit("crlf.txt", json!([{"start_line": 4, "new": ""}])).unwrap();
+        assert_eq!(
+            fs::read_to_string(root.join("crlf.txt")).unwrap(),
+            "one\r\nTWO\r\n2b"
+        );
+        // A range past the end writes nothing and says what to do.
+        let before = fs::read_to_string(root.join("a.txt")).unwrap();
+        assert_eq!(
+            edit("a.txt", json!([{"start_line": 4, "end_line": 9, "new": "x"}])),
+            Err("lines 4-9 are past the end of the file (4 lines); view the file again before editing".into())
+        );
+        assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), before);
+        // Lexical rejections, before any file is read.
+        for (edits, expected) in [
+            (json!([]), "edits must list 1 to 64 hunks"),
+            (
+                json!([{"start_line": 0, "new": "x"}]),
+                "start_line is a 1-based line number",
+            ),
+            (
+                json!([{"start_line": 3, "end_line": 2, "new": "x"}]),
+                "end_line must not be before start_line",
+            ),
+            (
+                json!([{"start_line": 1, "end_line": 3, "new": "x"}, {"start_line": 3, "new": "y"}]),
+                "hunks overlap; give each line to one hunk only",
+            ),
+            (
+                json!([{"start_line": 1, "new": "a\u{0}b"}]),
+                "new must be text without NUL",
+            ),
+            (json!([{"start_line": 1, "new": "x", "old": "y"}]), INVALID),
+            (json!([{"start_line": 1}]), INVALID),
+        ] {
+            assert_eq!(
+                prepare(&call(
+                    "e",
+                    EDIT_LINES,
+                    json!({"path": "a.txt", "edits": edits})
+                ))
+                .err(),
+                Some(expected),
+                "{edits}"
+            );
+        }
+        // Keys of the sibling tools are rejected both ways.
+        assert_eq!(
+            prepare(&call(
+                "e",
+                EDIT_LINES,
+                json!({"path": "a.txt", "edits": [{"start_line": 1, "new": "x"}], "old": "y", "new": "z"})
+            ))
+            .err(),
+            Some(INVALID)
+        );
+        assert_eq!(
+            prepare(&call(
+                "e",
+                EDIT_FILE,
+                json!({"path": "a.txt", "old": "y", "new": "z", "edits": []})
+            ))
+            .err(),
+            Some(INVALID)
+        );
+        assert!(prepare(&call(
+            "e",
+            EDIT_LINES,
+            json!({"path": "ahi.tools.yaml", "edits": [{"start_line": 1, "new": "x"}]})
+        ))
+        .unwrap_err()
+        .starts_with("path is protected"));
+        assert_eq!(
+            edit("missing.txt", json!([{"start_line": 1, "new": "x"}])),
+            Err("path does not exist or cannot be read".into())
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn search_context_frames_matches_without_counting_toward_the_limit() {
+        let (root, workspace) = fixture("tools-context");
+        fs::write(
+            root.join("a.txt"),
+            "l1\nl2\nneedle 3\nl4\nl5\nl6\nl7\nneedle 8\nneedle 9\nl10\n",
+        )
+        .unwrap();
+        let search = |context, limit| {
+            run_text(
+                &PreparedCall {
+                    tool: SEARCH_FILES,
+                    path: String::new(),
+                    arguments: Arguments::Search {
+                        pattern: "needle".into(),
+                        literal: true,
+                        ignore_case: false,
+                        glob: None,
+                        limit,
+                        context,
+                    },
+                },
+                &workspace,
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            search(1, 100),
+            "a.txt:2-l2\na.txt:3:needle 3\na.txt:4-l4\n--\na.txt:7-l7\na.txt:8:needle 8\na.txt:9:needle 9\na.txt:10-l10"
+        );
+        // Adjacent groups join without a separator; no line appears twice.
+        assert_eq!(
+            search(2, 100),
+            "a.txt:1-l1\na.txt:2-l2\na.txt:3:needle 3\na.txt:4-l4\na.txt:5-l5\na.txt:6-l6\na.txt:7-l7\na.txt:8:needle 8\na.txt:9:needle 9\na.txt:10-l10"
+        );
+        // The limit counts matches: the context after the last shown match
+        // prints, the lead-in to an unshown one does not.
+        assert_eq!(
+            search(1, 1),
+            "a.txt:2-l2\na.txt:3:needle 3\na.txt:4-l4\n[2 more matches not shown; raise limit or narrow the path, glob, or pattern]"
+        );
+        assert_eq!(
+            search(0, 100),
+            "a.txt:3:needle 3\na.txt:8:needle 8\na.txt:9:needle 9"
+        );
+        let prepared = prepare(&call(
+            "s",
+            SEARCH_FILES,
+            json!({"pattern": "needle", "context_lines": 1}),
+        ))
+        .unwrap();
+        let executed = execute(
+            &prepared,
+            &workspace,
+            &crate::skills::Catalog::default(),
+            &[],
+            &NEVER,
+            |_| {},
+        )
+        .unwrap();
+        assert!(matches!(
+            executed.detail,
+            Some(ToolDetail::Search { matches: 3, .. })
+        ));
+        assert_eq!(
+            prepare(&call(
+                "s",
+                SEARCH_FILES,
+                json!({"pattern": "needle", "context_lines": 6}),
+            )),
+            Err("context_lines must be 0 to 5")
+        );
+        assert_eq!(
+            prepare(&call(
+                "f",
+                FIND_FILES,
+                json!({"pattern": "*.txt", "context_lines": 1}),
+            )),
+            Err(INVALID)
         );
         fs::remove_dir_all(root).unwrap();
     }
@@ -1969,6 +2506,7 @@ mod tests {
                     ignore_case: false,
                     glob: None,
                     limit: 100,
+                    context: 0,
                 },
             },
             &workspace,
@@ -2414,6 +2952,7 @@ mod timing {
                 ignore_case: false,
                 glob: None,
                 limit: 500,
+                context: 0,
             };
             let (_, hits) = search_files::run(&workspace, &root, "", &query).unwrap();
             println!(
@@ -2428,6 +2967,7 @@ mod timing {
                 ignore_case: false,
                 glob: Some("*.rs"),
                 limit: 500,
+                context: 0,
             };
             let (_, hits) = search_files::run(&workspace, &root, "", &query).unwrap();
             println!(

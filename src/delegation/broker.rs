@@ -159,11 +159,13 @@ pub(super) fn restrict(
             matches!(
                 t.as_str(),
                 "read_file"
+                    | "view_file"
                     | "list_dir"
                     | "find_files"
                     | "search_files"
                     | "write_file"
                     | "edit_file"
+                    | "edit_lines"
                     | "plan_scratch"
             ) && child.allows(t)
                 && parent.allows(t)

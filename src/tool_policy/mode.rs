@@ -41,6 +41,7 @@ impl ExecutionMode {
             || matches!(
                 tool,
                 "read_file"
+                    | "view_file"
                     | "list_dir"
                     | "find_files"
                     | "search_files"
@@ -70,7 +71,7 @@ impl ActionPolicy {
             let action = match tool {
                 "run_command" => ActionKind::Command,
                 "delegate" => ActionKind::Delegate,
-                "edit_file" | "write_file" => ActionKind::FileWrite,
+                "edit_file" | "edit_lines" | "write_file" => ActionKind::FileWrite,
                 _ => ActionKind::ToolCall,
             };
             rules.push(ToolRule {
@@ -128,6 +129,17 @@ mod tests {
         assert_eq!(mode.label(), "Full Access");
         assert!(mode.host_paths());
         assert!(mode.allows("write_file") && mode.allows("run_command"));
+        // Plan views files but never edits them by line, like its siblings.
+        assert!(ExecutionMode::ReadOnly.allows("view_file"));
+        assert!(!ExecutionMode::ReadOnly.allows("edit_lines"));
+        assert!(ActionPolicy::plan()
+            .rules
+            .iter()
+            .all(|rule| !rule.tools.iter().any(|t| t == "edit_lines")));
+        assert!(ActionPolicy::trusted()
+            .rules
+            .iter()
+            .any(|rule| rule.tools == ["edit_lines"] && rule.action == ActionKind::FileWrite));
         for other in [
             ExecutionMode::Policy,
             ExecutionMode::ReadOnly,

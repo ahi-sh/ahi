@@ -37,7 +37,7 @@ Allowed commands come from the effective policy. There is no second command allo
 
 - Plan supplies built-in read, Git inspection, skill-loading, and private scratch capabilities. It blocks workspace writes, program execution, and delegation.
 - Trusted supplies the built-in workspace policy, including program execution.
-- Full Access adds absolute host paths for the six file tools. Command working directories remain inside the workspace.
+- Full Access adds absolute host paths for the eight file tools. Command working directories remain inside the workspace.
 - Policy and named workspace modes use the applicable rules from `ahi.modes.yaml`, the legacy `ahi.tools.yaml`, or the explicit `--tools` file. Selecting Trusted bypasses workspace rules as described in [Workspace trust](WORKSPACE_TRUST.md).
 
 The provider’s tool schemas list the callable tools. The system instructions describe their effective policy.

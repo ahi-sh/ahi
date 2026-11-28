@@ -9,9 +9,17 @@ rules:
     action: tool_call
     match: {tool: read_file, path: .env}
     effect: deny
+  - id: no-env-view
+    action: tool_call
+    match: {tool: view_file, path: .env}
+    effect: deny
   - id: read-tree
     action: tool_call
     match: {tool: read_file}
+    effect: approve
+  - id: read-tree-view
+    action: tool_call
+    match: {tool: view_file}
     effect: approve
   - id: list-tree
     action: tool_call
@@ -30,9 +38,19 @@ rules:
     match: {tool: edit_file, path: src}
     effect: approve
     ask: true
+  - id: edit-sources-lines
+    action: file_write
+    match: {tool: edit_lines, path: src}
+    effect: approve
+    ask: true
   - id: edit-tests
     action: file_write
     match: {tool: edit_file, path: tests}
+    effect: approve
+    ask: true
+  - id: edit-tests-lines
+    action: file_write
+    match: {tool: edit_lines, path: tests}
     effect: approve
     ask: true
   - id: new-tests

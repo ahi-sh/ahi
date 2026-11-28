@@ -24,7 +24,7 @@ fn discovered_names_cannot_be_replaced_by_file_or_ancestor_symlinks() {
         .unwrap();
     let regex = Regex::new("needle").unwrap();
     let budget = AtomicU64::new(SCAN_BUDGET);
-    let mut scanner = Scanner::new(&workspace, &regex, &budget);
+    let mut scanner = Scanner::new(&workspace, &regex, &budget, 0);
     match scanner.scan(candidate) {
         FileResult::Hits(hits) => assert_eq!(hits.rendered, "nested/data.txt:1:needle inside"),
         _ => panic!("ordinary descendant must be readable"),

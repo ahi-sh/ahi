@@ -635,7 +635,10 @@ impl ToolRuntime {
             }
             Err(failure) => {
                 let mut record = None;
-                if matches!(prepared.tool, tools::EDIT_FILE | tools::WRITE_FILE) {
+                if matches!(
+                    prepared.tool,
+                    tools::EDIT_FILE | tools::EDIT_LINES | tools::WRITE_FILE
+                ) {
                     let none = tools::WriteReport {
                         before: None,
                         after: String::new(),

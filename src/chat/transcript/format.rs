@@ -593,6 +593,38 @@ fn tool_result(message: &ChatMessage, exit_code: i32, options: &Options) -> Vec<
                 // Can't infer byte paging from a truncated payload. Display
                 // the local preview without inventing source positions.
                 out.extend(lines.map(Styled::plain));
+            } else if name == tools::VIEW_FILE {
+                // The model saw `N | text`; the gutter shows the same N, so
+                // the prefix the tool added is taken off, nothing else.
+                let first = offset.unwrap_or(1);
+                let width = first
+                    .saturating_add(count.saturating_sub(1))
+                    .to_string()
+                    .len();
+                let stripped: Vec<String> = lines
+                    .enumerate()
+                    .map(|(index, line)| {
+                        let prefix =
+                            (index > 0).then(|| tools::view_file::prefix(first + index - 1, width));
+                        match prefix {
+                            Some(prefix) if line.starts_with(prefix.as_str()) => {
+                                line[prefix.len()..].to_string()
+                            }
+                            // A blank source line, should a copy have lost the
+                            // prefix's trailing space.
+                            Some(prefix) if line == prefix.trim_end() => String::new(),
+                            _ => line.to_string(),
+                        }
+                    })
+                    .collect();
+                read_rows(
+                    stripped.iter().map(String::as_str),
+                    first,
+                    *count,
+                    true,
+                    language,
+                    &mut out,
+                );
             } else {
                 read_rows(
                     lines,
@@ -679,21 +711,28 @@ fn search_row(line: &str, options: &Options) -> Styled {
             let (path, suffix) = line.split_once(':')?;
             // Old transcripts may have unquoted colons in paths. Never link
             // to a shorter, unrelated path if another line number fits.
-            let (before_last_colon, _) = suffix.rsplit_once(':')?;
-            if before_last_colon
-                .split(':')
-                .skip(1)
-                .any(|field| field.parse::<usize>().is_ok())
-            {
-                return None;
+            if let Some((before_last_colon, _)) = suffix.rsplit_once(':') {
+                if before_last_colon
+                    .split(':')
+                    .skip(1)
+                    .any(|field| field.parse::<usize>().is_ok())
+                {
+                    return None;
+                }
             }
             (path.to_string(), suffix)
         };
-        let (number, text) = suffix.split_once(':')?;
+        // `line:text` is a match; `line-text` a context line around one.
+        let digits = suffix
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(suffix.len());
+        let (number, rest) = suffix.split_at(digits);
+        let separator = rest.chars().next().filter(|c| matches!(c, ':' | '-'))?;
+        let text = &rest[1..];
         let number = number.parse().ok()?;
-        (number > 0 && (options.exists)(&path)).then_some((path, number, text))
+        (number > 0 && (options.exists)(&path)).then_some((path, number, separator, text))
     };
-    if let Some((path, number, text)) = location() {
+    if let Some((path, number, separator, text)) = location() {
         styled.push_target(
             &line[..line.len() - text.len() - 1],
             theme::file_ref(),
@@ -703,12 +742,19 @@ fn search_row(line: &str, options: &Options) -> Styled {
                 column: None,
             },
         );
-        styled.push(":", theme::dim());
-        styled.push(&clip(text), Style::default());
+        styled.push(&separator.to_string(), theme::dim());
+        styled.push(
+            &clip(text),
+            if separator == ':' {
+                Style::default()
+            } else {
+                theme::dim()
+            },
+        );
     } else {
         styled.push(
             &clip(line),
-            if line.starts_with('[') {
+            if line.starts_with('[') || line == "--" {
                 theme::dim()
             } else {
                 Style::default()
@@ -1065,6 +1111,51 @@ mod tests {
             &texts(&paragraphs(&read, &options(), 80))[1..],
             ["1 [lines 1-1 of 7]", "2 ordinary", "3 … 2 more lines"]
         );
+    }
+
+    #[test]
+    fn viewed_pages_lose_the_tools_numbering_and_keep_the_gutter() {
+        let text = "[lines 9-11 of 12]\n 9 | fn main() {}\n10 |\n11 | // 12 | looks numbered\n[1 more line; continue with offset=12]";
+        let view = tool(
+            "view_file",
+            &format!("view_file src/main.rs\n{text}"),
+            0,
+            Some(ToolDetail::Read {
+                offset: Some(9),
+                limit: Some(3),
+                lines: 3,
+            }),
+        );
+        assert_eq!(
+            texts(&paragraphs(&view, &options(), 80)),
+            [
+                "✓ view_file src/main.rs · lines 9–11 · 3.8s",
+                "[lines 9-11 of 12]",
+                " 9 fn main() {}",
+                "10 ",
+                "11 // 12 | looks numbered",
+                "[1 more line; continue with offset=12]"
+            ]
+        );
+    }
+
+    #[test]
+    fn search_context_rows_link_like_matches_and_read_dim() {
+        let opts = Options {
+            exists: &|path| path == "notes.txt",
+            ..options()
+        };
+        let context = search_row("notes.txt:8-fn ctx(): yes", &opts);
+        assert_eq!(
+            targets(&context),
+            [&Target::File {
+                path: "notes.txt".into(),
+                line: Some(8),
+                column: None
+            }]
+        );
+        assert_eq!(context.text, "notes.txt:8-fn ctx(): yes");
+        assert!(targets(&search_row("--", &opts)).is_empty());
     }
 
     #[test]

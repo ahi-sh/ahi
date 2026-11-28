@@ -6,6 +6,10 @@ rules:
     action: tool_call
     match: {tool: read_file}
     effect: deny
+  - id: no-reads-view
+    action: tool_call
+    match: {tool: view_file}
+    effect: deny
   - id: no-lists
     action: tool_call
     match: {tool: list_dir}

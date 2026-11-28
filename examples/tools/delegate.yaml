@@ -11,6 +11,10 @@ rules:
     action: tool_call
     match: {tool: read_file}
     effect: approve
+  - id: read-tree-view
+    action: tool_call
+    match: {tool: view_file}
+    effect: approve
   - id: list-tree
     action: tool_call
     match: {tool: list_dir}

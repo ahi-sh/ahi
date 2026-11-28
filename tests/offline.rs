@@ -627,7 +627,7 @@ fn tools_init_prints_a_policy_and_writes_only_with_write() {
     let doctor = run(&dir, &["doctor"]);
     let report = String::from_utf8(doctor.stdout).unwrap();
     assert!(
-        report.contains("tool rules: 0 approve, 0 ask, 2 deny"),
+        report.contains("tool rules: 0 approve, 0 ask, 3 deny"),
         "{report}"
     );
     assert!(report.contains("tools advertised: none"), "{report}");

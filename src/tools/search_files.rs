@@ -34,6 +34,8 @@ const MAX_LINE_CHARS: usize = 240;
 const SNIFF: usize = 8 * 1024;
 /// Files per thread below which one thread is used.
 const CHUNK: usize = 64;
+/// Most lines of context shown on each side of a match.
+pub(super) const MAX_CONTEXT: usize = 5;
 
 pub(super) struct Query<'a> {
     pub(super) pattern: &'a str,
@@ -41,6 +43,10 @@ pub(super) struct Query<'a> {
     pub(super) ignore_case: bool,
     pub(super) glob: Option<&'a str>,
     pub(super) limit: usize,
+    /// Lines shown before and after each match, `path:line-text`, with
+    /// `--` between groups that are not adjacent. Zero keeps the output to
+    /// matches alone. Context never counts toward `limit`.
+    pub(super) context: usize,
 }
 
 pub(super) fn run(
@@ -84,9 +90,10 @@ pub(super) fn run(
         })
         .collect();
 
+    let context = query.context.min(MAX_CONTEXT);
     let budget = AtomicU64::new(SCAN_BUDGET);
     let scanned: Vec<FileResult> = if files.len() <= CHUNK {
-        let mut scanner = Scanner::new(workspace, &regex, &budget);
+        let mut scanner = Scanner::new(workspace, &regex, &budget, context);
         files.iter().map(|path| scanner.scan(path)).collect()
     } else {
         let threads = thread::available_parallelism()
@@ -101,7 +108,7 @@ pub(super) fn run(
                     let regex = &regex;
                     let budget = &budget;
                     scope.spawn(move || {
-                        let mut scanner = Scanner::new(workspace, regex, budget);
+                        let mut scanner = Scanner::new(workspace, regex, budget, context);
                         chunk
                             .iter()
                             .map(|path| scanner.scan(path))
@@ -134,14 +141,27 @@ pub(super) fn run(
             FileResult::Clean => continue,
             FileResult::Hits(hits) => hits,
         };
-        matches += hits.ends.len();
+        matches += hits.matches();
         let mut start = 0usize;
-        for end in hits.ends {
+        // Once the limit is reached, the context after the last shown match
+        // still prints; the rows leading to an unshown match do not.
+        let mut trailing = false;
+        for (end, kind) in hits.rows {
             let end = end as usize;
             let line = &hits.rendered[start..end];
             start = end;
-            if shown >= limit {
-                continue;
+            match kind {
+                Row::Match if shown >= limit => {
+                    trailing = false;
+                    continue;
+                }
+                Row::Match => {}
+                Row::Separator if shown >= limit => {
+                    trailing = false;
+                    continue;
+                }
+                Row::Context if shown >= limit && !trailing => continue,
+                Row::Separator | Row::Context => {}
             }
             if out.len() + line.len() + 1 > MAX_OUTPUT_BYTES {
                 exhausted = true;
@@ -151,7 +171,10 @@ pub(super) fn run(
                 out.push('\n');
             }
             out.push_str(line);
-            shown += 1;
+            if kind == Row::Match {
+                shown += 1;
+                trailing = true;
+            }
         }
     }
     if matches == 0 && !exhausted {
@@ -176,13 +199,75 @@ pub(super) fn run(
     Ok((out, shown))
 }
 
-/// A file's matching lines, pre-rendered as `path:line:text` runs in one
-/// buffer, with the end offset of each run. Structure of arrays: no
-/// per-hit allocation.
+/// What one output row is, so the limit counts matches alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Row {
+    /// `path:line:text`
+    Match,
+    /// `path:line-text`, a line near a match.
+    Context,
+    /// `--`, between two groups of a file that are not adjacent.
+    Separator,
+}
+
+/// A file's rows, pre-rendered in one buffer, with the end offset and kind
+/// of each. Structure of arrays: no per-hit allocation.
 #[derive(Default)]
 struct Hits {
     rendered: String,
-    ends: Vec<u32>,
+    rows: Vec<(u32, Row)>,
+}
+
+impl Hits {
+    fn matches(&self) -> usize {
+        self.rows
+            .iter()
+            .filter(|(_, kind)| *kind == Row::Match)
+            .count()
+    }
+
+    fn push(&mut self, path: &str, number: usize, line: &[u8], kind: Row) {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        let text = String::from_utf8_lossy(line);
+        let text = text.trim_end();
+        self.rendered.push_str(path);
+        self.rendered.push(':');
+        self.rendered.push_str(&number.to_string());
+        self.rendered
+            .push(if kind == Row::Match { ':' } else { '-' });
+        if text.chars().count() > MAX_LINE_CHARS {
+            self.rendered.extend(text.chars().take(MAX_LINE_CHARS));
+            self.rendered.push_str("...");
+        } else {
+            self.rendered.push_str(text);
+        }
+        self.rows.push((self.rendered.len() as u32, kind));
+    }
+
+    fn separate(&mut self) {
+        self.rendered.push_str("--");
+        self.rows.push((self.rendered.len() as u32, Row::Separator));
+    }
+}
+
+/// The start of the line before the one starting at `start`, if any.
+fn previous_line_start(buffer: &[u8], start: usize) -> Option<usize> {
+    let end = start.checked_sub(1)?;
+    Some(
+        buffer[..end]
+            .iter()
+            .rposition(|b| *b == b'\n')
+            .map_or(0, |i| i + 1),
+    )
+}
+
+/// The end (exclusive, at the newline or the buffer's end) of the line
+/// starting at `start`.
+fn line_end(buffer: &[u8], start: usize) -> usize {
+    buffer[start..]
+        .iter()
+        .position(|b| *b == b'\n')
+        .map_or(buffer.len(), |i| start + i)
 }
 
 enum FileResult {
@@ -199,15 +284,22 @@ struct Scanner<'a> {
     workspace: &'a Workspace,
     regex: &'a Regex,
     budget: &'a AtomicU64,
+    context: usize,
     buffer: Vec<u8>,
 }
 
 impl<'a> Scanner<'a> {
-    fn new(workspace: &'a Workspace, regex: &'a Regex, budget: &'a AtomicU64) -> Self {
+    fn new(
+        workspace: &'a Workspace,
+        regex: &'a Regex,
+        budget: &'a AtomicU64,
+        context: usize,
+    ) -> Self {
         Self {
             workspace,
             regex,
             budget,
+            context,
             buffer: Vec::new(),
         }
     }
@@ -250,7 +342,9 @@ impl<'a> Scanner<'a> {
         } else {
             relative
         };
-        let mut hits = Hits::default();
+        // First the matching lines, as (number, start, end); then the rows,
+        // so the context after one match never swallows the next match.
+        let mut found_lines: Vec<(usize, usize, usize)> = Vec::new();
         let mut line_number = 1usize;
         let mut counted_to = 0usize;
         let mut last_line_start = usize::MAX;
@@ -273,31 +367,64 @@ impl<'a> Scanner<'a> {
                 continue; // a second match on the same line
             }
             last_line_start = line_start;
-            let line_end = buffer[start..]
-                .iter()
-                .position(|b| *b == b'\n')
-                .map_or(buffer.len(), |i| start + i);
-            let line = &buffer[line_start..line_end];
-            let line = line.strip_suffix(b"\r").unwrap_or(line);
-            let text = String::from_utf8_lossy(line);
-            let text = text.trim_end();
-            hits.rendered.push_str(path);
-            hits.rendered.push(':');
-            hits.rendered.push_str(&line_number.to_string());
-            hits.rendered.push(':');
-            if text.chars().count() > MAX_LINE_CHARS {
-                hits.rendered.extend(text.chars().take(MAX_LINE_CHARS));
-                hits.rendered.push_str("...");
-            } else {
-                hits.rendered.push_str(text);
+            found_lines.push((line_number, line_start, line_end(buffer, start)));
+        }
+        if found_lines.is_empty() {
+            return FileResult::Clean;
+        }
+        let mut hits = Hits::default();
+        // The last line number rendered, so no line appears twice and a gap
+        // between groups is marked.
+        let mut rendered_to: Option<usize> = None;
+        for (index, &(number, start, end)) in found_lines.iter().enumerate() {
+            // Context before: walk back up to `context` lines, nearest first,
+            // then render the ones not already shown, farthest first.
+            let mut before = Vec::with_capacity(self.context);
+            let mut cursor = start;
+            for _ in 0..self.context {
+                let Some(previous) = previous_line_start(buffer, cursor) else {
+                    break;
+                };
+                before.push(previous);
+                cursor = previous;
             }
-            hits.ends.push(hits.rendered.len() as u32);
+            let first_shown = number - before.len();
+            if self.context > 0 && rendered_to.is_some_and(|last| first_shown > last + 1) {
+                hits.separate();
+            }
+            for (back, &line_start) in before.iter().enumerate().rev() {
+                let line_number = number - back - 1;
+                if rendered_to.is_some_and(|last| line_number <= last) {
+                    continue;
+                }
+                hits.push(
+                    path,
+                    line_number,
+                    &buffer[line_start..line_end(buffer, line_start)],
+                    Row::Context,
+                );
+            }
+            hits.push(path, number, &buffer[start..end], Row::Match);
+            rendered_to = Some(number);
+            // Context after, stopping short of the next match's own line.
+            let next_match = found_lines.get(index + 1).map(|(n, _, _)| *n);
+            let mut cursor = end;
+            for ahead in 1..=self.context {
+                let line_number = number + ahead;
+                if next_match.is_some_and(|next| line_number >= next) {
+                    break;
+                }
+                let line_start = cursor + 1;
+                if line_start >= buffer.len() {
+                    break;
+                }
+                let end = line_end(buffer, line_start);
+                hits.push(path, line_number, &buffer[line_start..end], Row::Context);
+                rendered_to = Some(line_number);
+                cursor = end;
+            }
         }
-        if hits.ends.is_empty() {
-            FileResult::Clean
-        } else {
-            FileResult::Hits(hits)
-        }
+        FileResult::Hits(hits)
     }
 }
 
