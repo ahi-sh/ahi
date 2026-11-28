@@ -22,8 +22,6 @@ use crate::tool_policy::{path_within, ActionPolicy, Verdict};
 use crate::tools::{self, Arguments, PreparedCall, Workspace};
 use ahi_durable::{ToolDetail, ToolRecord};
 
-/// Tool content returned to the model within one operator turn.
-pub(super) const MAX_TURN_OUTPUT_BYTES: usize = 256 * 1024;
 pub(crate) const PREVIEW_LINES: usize = 8;
 const PREVIEW_LINE_CHARS: usize = 200;
 
@@ -85,7 +83,6 @@ pub(super) struct ToolRuntime {
     gateway: String,
     destination: String,
     grants: SessionGrants,
-    output_bytes: usize,
 }
 
 struct Outcome {
@@ -171,7 +168,6 @@ impl ToolRuntime {
             gateway: gateway.to_string(),
             destination: destination.to_string(),
             grants,
-            output_bytes: 0,
         }))
     }
 
@@ -210,9 +206,8 @@ impl ToolRuntime {
         (schemas, details)
     }
 
-    /// Explicit user requests are real, audited local loads before inference,
-    /// not a request that the model might choose to ignore. Use the same approval
-    /// channel, output budget, recording events, and replay as model tool calls.
+    /// Explicit skills load before inference through the same approval and
+    /// recording path as model-requested tool calls.
     pub(super) fn load_explicit(
         &mut self,
         names: Vec<String>,
@@ -267,9 +262,6 @@ impl ToolRuntime {
                 "an explicitly requested skill could not be loaded; no model request was sent",
             ));
         }
-        if self.output_bytes > MAX_TURN_OUTPUT_BYTES {
-            return Err(Error::policy("explicit skill instructions exceed the turn output budget; no model request was sent"));
-        }
         Ok(())
     }
 
@@ -293,7 +285,7 @@ impl ToolRuntime {
         let cancelled = self.ask(calls, &mut plans, sender)?;
         let mut messages = Vec::with_capacity(calls.len());
         for (call, plan) in calls.iter().zip(plans) {
-            let mut outcome = match plan {
+            let outcome = match plan {
                 Plan::Done(outcome) => *outcome,
                 // A cancelled batch runs nothing further, including calls that
                 // rules alone had approved: the operator walked away from it.
@@ -311,7 +303,6 @@ impl ToolRuntime {
                     });
                 }),
             };
-            self.account(&mut outcome);
             let mut message = ChatMessage::new(
                 TranscriptRole::Tool {
                     exit_code: outcome.exit_code,
@@ -544,13 +535,6 @@ impl ToolRuntime {
         // the flag can be set between two of them.
         if self.turn.cancel.load(Ordering::Relaxed) {
             return denied(prepared, "turn cancelled before this call started");
-        }
-        if self.output_bytes >= MAX_TURN_OUTPUT_BYTES {
-            return error(
-                prepared.tool,
-                Some(prepared.target()),
-                "tool output budget for this turn is exhausted",
-            );
         }
         let toolchain_env = self.toolchain_env(rule_id);
         let started = Instant::now();
@@ -863,28 +847,6 @@ impl ToolRuntime {
                 },
             ),
         };
-    }
-
-    /// Charge every result's model-facing content, including denials and
-    /// errors, against the turn budget. Content past the budget is cut and
-    /// replaced by a fixed notice, so a turn returns at most
-    /// `MAX_TURN_OUTPUT_BYTES` of tool content plus one short notice per call.
-    fn account(&mut self, outcome: &mut Outcome) {
-        const NOTICE: &str = "\n[truncated: tool output budget for this turn is exhausted]";
-        let remaining = MAX_TURN_OUTPUT_BYTES.saturating_sub(self.output_bytes);
-        if outcome.content.len() > remaining {
-            let mut cut = remaining;
-            while cut > 0 && !outcome.content.is_char_boundary(cut) {
-                cut -= 1;
-            }
-            outcome.content.truncate(cut);
-            outcome.content.push_str(NOTICE);
-            // The local preview/capture is not a copy of the provider request.
-            outcome
-                .output
-                .insert_str(0, crate::chat::transcript::MODEL_CUT_PREFIX);
-        }
-        self.output_bytes = self.output_bytes.saturating_add(outcome.content.len());
     }
 }
 
