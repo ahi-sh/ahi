@@ -760,7 +760,7 @@ mod tests {
         let dir = crate::fixture_directory::create_unique_fixture_directory("service-backend");
         fs::create_dir_all(dir.join("work/src")).unwrap();
         fs::create_dir_all(dir.join("state")).unwrap();
-        fs::write(dir.join("work/src/a.rs"), "fn a() {}\n").unwrap();
+        fs::write(dir.join("work/src/a.rs"), "1 | source text\n").unwrap();
         fs::write(
             dir.join("work/ahi.tools.yaml"),
             "version: 1\nrules:\n- {id: reads, action: tool_call, match: {tool: read_file}, effect: approve, ask: true}\n",
@@ -810,16 +810,25 @@ mod tests {
                 offset: None,
                 limit: None,
                 lines: 1,
-                numbered: true
             })
         );
+        let replayed = tool.to_chat(None);
         assert_eq!(
-            tool.to_chat(None).elapsed,
+            replayed.text,
+            "read_file src/a.rs\n[lines 1-1 of 1]\n1 | source text"
+        );
+        assert!(matches!(
+            &replayed.tool,
+            Some(crate::chat::transcript::ToolPayload::Result { content, .. })
+                if content == "[lines 1-1 of 1]\n1 | 1 | source text\n"
+        ));
+        assert_eq!(
+            replayed.elapsed,
             Some(tool.presentation.as_ref().unwrap().elapsed)
         );
         assert_eq!(
             fs::read_to_string(dir.join("work/src/a.rs")).unwrap(),
-            "fn a() {}\n"
+            "1 | source text\n"
         );
 
         // /clear: the next turn is a new session; a changed model is a setting.

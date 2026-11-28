@@ -70,6 +70,8 @@ Every mode starts with the same compiled core. The rest of the system prefix ref
 
 After each tool batch, ahi records the results and serializes the next request, including the prefix, tool schemas, history, and the new results. The complete JSON body must fit the selected model’s `inputLimits.maxRequestBytes` when declared. All requests also have a 16 MiB ceiling. For example, five file reads can return 60 KiB each in one turn. If the request fits, the model receives all five results and can answer from the last one. If it exceeds either limit, ahi reports the size error before sending the continuation.
 
+The model and the operator see different parts of a line edit. For example, deleting line 3 returns the line counts and the range `@@ -3,1 +2,0 @@` to the provider. The operator can inspect the deleted text in the local diff. A mode can therefore grant `edit_lines` on a path and require a separate approval to read its contents. For reads, the model receives numbered pages. The local transcript draws its own line numbers and retains the v0.34.0 read-record format.
+
 For example, select Trusted while a Plan turn is running. The running turn keeps its Plan prefix and tools. Submit the next prompt in the same chat to use the Trusted prefix and tools. Selecting and confirming Full Access follows the same rule. See [workspace trust and execution modes](WORKSPACE_TRUST.md).
 
 Chat Completions receives the combined text as its first system message. Responses receives it in `instructions`. Anthropic receives it in `system`. The core instructions occur once in each request. The provider request is rebuilt for each tool continuation with the same snapshot and the accumulated tool results.

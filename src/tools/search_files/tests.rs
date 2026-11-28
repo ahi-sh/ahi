@@ -35,7 +35,7 @@ fn discovered_names_cannot_be_replaced_by_file_or_ancestor_symlinks() {
     );
     assert_eq!(
         crate::tools::read_file::run(&workspace, "nested", None, None),
-        Err("not a regular file; a directory is listed with list_dir")
+        Err("not a regular file")
     );
     assert_eq!(
         crate::tools::read_file::run(&workspace, "state/secret.txt", None, None),

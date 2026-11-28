@@ -609,7 +609,7 @@ impl ToolRuntime {
                         "{} {}\n{}",
                         prepared.tool,
                         prepared.target(),
-                        preview(&content)
+                        preview(&content, detail.as_ref())
                     ),
                     content,
                     detail,
@@ -885,11 +885,20 @@ fn denied(prepared: &PreparedCall, reason: &str) -> Outcome {
     }
 }
 
-fn preview(content: &str) -> String {
+fn preview(content: &str, detail: Option<&ToolDetail>) -> String {
     let mut lines: Vec<String> = content
         .lines()
         .take(PREVIEW_LINES)
-        .map(|line| {
+        .enumerate()
+        .map(|(index, line)| {
+            // Service protocol 1 stores source text in the local preview. The
+            // numbered result is kept separately for provider replay.
+            let line = match detail {
+                Some(ToolDetail::Read { lines, .. }) if (1..=*lines).contains(&index) => {
+                    line.split_once(" | ").map_or(line, |(_, text)| text)
+                }
+                _ => line,
+            };
             let mut short: String = line.chars().take(PREVIEW_LINE_CHARS).collect();
             if short.len() < line.len() {
                 short.push('…');

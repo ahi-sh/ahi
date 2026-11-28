@@ -367,7 +367,7 @@ pub(super) fn schemas(
             },
             READ_FILE => ToolSchema {
                 name: READ_FILE,
-                description: format!("Read a UTF-8 text file {inside} as numbered lines, 'N | text', one page at a time; the text after ' | ' is the line's exact content, and the numbers are what edit_lines addresses. Each page holds at most 250 lines (limit raises that to 1000) within 64 KiB and ends with the offset of the next page. A single line larger than 64 KiB cannot be returned; use search_files for a bounded excerpt or skip the line. Give a directory to list_dir instead.").into(),
+                description: format!("Read a regular UTF-8 file {inside} as numbered lines ('N | text'). Each 64 KiB page includes its header and, when more lines remain, the next offset. The default is 250 lines per page, with a maximum of 1000. If a single line cannot fit, skip it with a later offset.").into(),
                 parameters: json!({
                     "type": "object",
                     "properties": {
@@ -437,7 +437,7 @@ pub(super) fn schemas(
             },
             EDIT_LINES => ToolSchema {
                 name: EDIT_LINES,
-                description: format!("Replace whole lines of a UTF-8 file {inside} by line number, as read_file numbers them, in one to 64 non-overlapping hunks applied together: all of them or none. Each hunk replaces lines start_line through end_line (inclusive; end_line defaults to start_line) with new, whose lines may be fewer, more, or none (an empty new deletes the range). To insert, replace a neighbouring line with itself plus the new lines. Line numbers address the file as it is now, so take them from a fresh result and do not reuse numbers after another edit. Returns a unified diff with the post-edit line numbers. The file's line ending and final newline are preserved. For a change anchored on text rather than position, use edit_file.").into(),
+                description: format!("Replace whole lines of a UTF-8 file {inside} by 1-based line number in one atomic edit of 1 to 64 non-overlapping hunks. Each hunk replaces lines start_line through end_line (inclusive; end_line defaults to start_line) with new, whose lines may be fewer, more, or none (an empty new deletes the range). To insert, replace a neighbouring line with itself plus the new lines. Line numbers address the file as it is now, so take them from a fresh result and do not reuse numbers after another edit. Returns counts and old and new line ranges. A deletion's empty new range is anchored at the preceding line. Existing line endings and the file's final newline state are preserved.").into(),
                 parameters: json!({
                     "type": "object",
                     "properties": {
@@ -1085,7 +1085,6 @@ pub(super) fn execute(
                     offset: *offset,
                     limit: *limit,
                     lines,
-                    numbered: true,
                 }),
                 content,
                 write: None,
@@ -1497,10 +1496,10 @@ mod tests {
         );
         assert!(read(&workspace, "big")
             .unwrap_err()
-            .contains("requested line exceeds 64 KiB"));
+            .contains("requested line exceeds the 64 KiB page limit"));
         assert_eq!(
             read(&workspace, "src"),
-            Err("not a regular file; a directory is listed with list_dir".into()),
+            Err("not a regular file".into()),
             "no routing: a listing needs its own approval"
         );
         let state = Err("path is inside ahi's own directories, which tools cannot read".into());
@@ -1718,7 +1717,7 @@ mod tests {
         fs::write(root.join("twelve.txt"), lines.join("\n") + "\n").unwrap();
         fs::write(root.join("crlf.txt"), "a\r\nb\r\n").unwrap();
         fs::write(root.join("blank.txt"), "a\n\nb\n").unwrap();
-        fs::write(root.join("no-newline.txt"), "a\nb").unwrap();
+        fs::write(root.join("no-newline.txt"), "a\nb\r").unwrap();
         fs::write(root.join("empty.txt"), "").unwrap();
         fs::create_dir(root.join("dir")).unwrap();
         let view = |path: &str, offset, limit| {
@@ -1748,7 +1747,7 @@ mod tests {
         );
         assert_eq!(
             view("no-newline.txt", None, None).unwrap(),
-            "[lines 1-2 of 2]\n1 | a\n2 | b\n"
+            "[lines 1-2 of 2]\n1 | a\n2 | b\r\n"
         );
         assert_eq!(
             view("blank.txt", None, None).unwrap(),
@@ -1758,7 +1757,7 @@ mod tests {
         assert_eq!(view("empty.txt", None, None).unwrap(), "[empty file]\n");
         assert_eq!(
             view("dir", None, None),
-            Err("not a regular file; a directory is listed with list_dir".into()),
+            Err("not a regular file".into()),
             "no routing: a listing needs its own approval"
         );
         assert_eq!(
@@ -1798,9 +1797,19 @@ mod tests {
             1000 - shown,
             shown + 1
         )));
-        assert!(capped.len() <= read_file::MAX_BYTES + 128);
-        // The detail counts file lines, not framing, and says the body is
-        // numbered so the transcript takes the prefixes off again.
+        assert!(capped.len() <= read_file::MAX_BYTES);
+        let framing = "[lines 1-1 of 2]\n1 | \n[1 more line; continue with offset=2]";
+        let maximum = "x".repeat(read_file::MAX_BYTES - framing.len());
+        fs::write(root.join("boundary.txt"), format!("{maximum}\nnext\n")).unwrap();
+        let exact = view("boundary.txt", None, Some(1)).unwrap();
+        assert_eq!(exact.len(), read_file::MAX_BYTES);
+        assert!(exact.ends_with("[1 more line; continue with offset=2]"));
+        fs::write(root.join("boundary.txt"), format!("{maximum}x\nnext\n")).unwrap();
+        assert!(view("boundary.txt", None, Some(1)).is_err());
+        assert_eq!(
+            view("boundary.txt", Some(2), None).unwrap(),
+            "[lines 2-2 of 2]\n2 | next\n"
+        );
         let prepared = prepare(&call(
             "v",
             READ_FILE,
@@ -1822,7 +1831,6 @@ mod tests {
                 offset: Some(2),
                 limit: Some(3),
                 lines: 3,
-                numbered: true
             })
         ));
         assert_eq!(
@@ -1842,7 +1850,7 @@ mod tests {
     }
 
     #[test]
-    fn line_edits_apply_hunks_together_bottom_up_and_report_new_numbers() {
+    fn line_edits_apply_original_ranges_and_report_only_coordinates() {
         let (root, workspace) = fixture("tools-edit-lines");
         fs::write(root.join("a.txt"), "one\ntwo\nthree\nfour\nfive\n").unwrap();
         fs::write(root.join("crlf.txt"), "one\r\ntwo\r\nthree").unwrap();
@@ -1878,8 +1886,8 @@ mod tests {
         assert_eq!(
             done,
             "edited a.txt: 2 hunks, +4 -4 lines\n\
-             @@ -1,2 +1,1 @@\n-one\n-two\n+ONE\n\
-             @@ -4,2 +3,3 @@\n-four\n-five\n+FOUR\n+FIVE\n+SIX\n"
+             @@ -1,2 +1,1 @@\n\
+             @@ -4,2 +3,3 @@\n"
         );
         assert_eq!(
             fs::read_to_string(root.join("a.txt")).unwrap(),
@@ -1896,7 +1904,7 @@ mod tests {
         let deleted = edit("a.txt", json!([{"start_line": 2, "new": ""}])).unwrap();
         assert_eq!(
             deleted,
-            "edited a.txt: 1 hunk, +0 -1 lines\n@@ -2,1 +2,0 @@\n-three\n"
+            "edited a.txt: 1 hunk, +0 -1 lines\n@@ -2,1 +1,0 @@\n"
         );
         assert_eq!(
             fs::read_to_string(root.join("a.txt")).unwrap(),
@@ -1921,6 +1929,21 @@ mod tests {
             fs::read_to_string(root.join("crlf.txt")).unwrap(),
             "one\r\nTWO\r\n2b"
         );
+        for (source, expected) in [
+            ("one\r\ntwo\nthree", "one\r\ntwo"),
+            ("one\ntwo\r\nthree", "one\ntwo"),
+        ] {
+            fs::write(root.join("mixed.txt"), source).unwrap();
+            edit("mixed.txt", json!([{"start_line": 3, "new": ""}])).unwrap();
+            assert_eq!(
+                fs::read_to_string(root.join("mixed.txt")).unwrap(),
+                expected
+            );
+            edit("mixed.txt", json!([{"start_line": 2, "new": "last\r"}])).unwrap();
+            assert!(fs::read_to_string(root.join("mixed.txt"))
+                .unwrap()
+                .ends_with("last\r"));
+        }
         // A range past the end writes nothing and says what to do.
         let before = fs::read_to_string(root.join("a.txt")).unwrap();
         assert_eq!(
@@ -2034,6 +2057,14 @@ mod tests {
         assert_eq!(
             search(1, 1),
             "a.txt:2-l2\na.txt:3:needle 3\na.txt:4-l4\n[2 more matches not shown; raise limit or narrow the path, glob, or pattern]"
+        );
+        assert_eq!(
+            search(2, 1),
+            "a.txt:1-l1\na.txt:2-l2\na.txt:3:needle 3\na.txt:4-l4\na.txt:5-l5\n[2 more matches not shown; raise limit or narrow the path, glob, or pattern]"
+        );
+        assert_eq!(
+            search(1, 2),
+            "a.txt:2-l2\na.txt:3:needle 3\na.txt:4-l4\n--\na.txt:7-l7\na.txt:8:needle 8\na.txt:9-needle 9\n[1 more match not shown; raise limit or narrow the path, glob, or pattern]"
         );
         assert_eq!(
             search(0, 100),
@@ -2343,7 +2374,7 @@ mod tests {
         );
         assert_eq!(
             read_abs(&workspace, &abs("sub")),
-            Err("not a regular file; a directory is listed with list_dir".into())
+            Err("not a regular file".into())
         );
         assert_eq!(
             read_abs(&workspace, &abs("sub/missing")),

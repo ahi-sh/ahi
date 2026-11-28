@@ -1857,14 +1857,13 @@ fn an_approve_rule_runs_the_call_and_resubmits_the_exchange() {
             ResponseEvent::ToolResult {
                 call_id: "call_a".into(),
                 tool: "read_file".into(),
-                output: "read_file src/a.rs\n[lines 1-1 of 1]\n1 | fn a() {}".into(),
+                output: "read_file src/a.rs\n[lines 1-1 of 1]\nfn a() {}".into(),
                 content: "[lines 1-1 of 1]\n1 | fn a() {}\n".into(),
                 exit_code: 0,
                 detail: Some(ahi_durable::ToolDetail::Read {
                     offset: None,
                     limit: None,
                     lines: 1,
-                    numbered: true,
                 }),
                 elapsed: std::time::Duration::ZERO,
                 record: None,
@@ -2040,12 +2039,18 @@ fn file_write_rules_edit_and_create_with_line_counts_and_an_audit_line() {
                 "edit_file",
                 json!({"path": "secret", "old": "secret", "new": "x"}),
             ),
+            (
+                "c5",
+                "edit_lines",
+                json!({"path": "src/b.rs", "edits": [{"start_line": 1, "new": ""}]}),
+            ),
         ]),
         text_stream("done"),
     ]);
     let policy = "version: 1\nrules:\n\
         - {id: edit-src, action: file_write, match: {tool: edit_file, path: src}, effect: approve, ask: true}\n\
-        - {id: new-src, action: file_write, match: {tool: write_file, path: src}, effect: approve}\n";
+        - {id: new-src, action: file_write, match: {tool: write_file, path: src}, effect: approve}\n\
+        - {id: line-edit, action: file_write, match: {tool: edit_lines, path: src}, effect: approve}\n";
     let fixture = ToolFixture::new(&url, policy, json!({"id": "vendor/model"}));
     let (events, approvals) = collect_answering(
         &mut fixture.backend(),
@@ -2082,6 +2087,11 @@ fn file_write_rules_edit_and_create_with_line_counts_and_an_audit_line() {
                 126,
                 "denied: no policy rule allows this call".into()
             ),
+            (
+                "c5".into(),
+                0,
+                "edited b.rs: 1 hunk, +0 -1 lines\n@@ -1,1 +0,0 @@\n".into()
+            ),
         ]
     );
     assert_eq!(
@@ -2102,7 +2112,7 @@ fn file_write_rules_edit_and_create_with_line_counts_and_an_audit_line() {
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    assert_eq!(lines.len(), 2, "{audit}");
+    assert_eq!(lines.len(), 3, "{audit}");
     assert_eq!(lines[0]["tool"], "edit_file");
     assert_eq!(lines[0]["path"], "src/a.rs");
     assert_eq!(lines[0]["outcome"], "ok");
@@ -2117,7 +2127,12 @@ fn file_write_rules_edit_and_create_with_line_counts_and_an_audit_line() {
         "no file contents in the audit log"
     );
     assert_eq!(events.last(), Some(&ResponseEvent::Completed));
-    server.join().unwrap();
+    let requests = server.join().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(!requests[1].contains("fn b()"));
+    assert!(fs::read(fixture.workspace.join("src/b.rs"))
+        .unwrap()
+        .is_empty());
 }
 
 #[cfg(unix)]

@@ -6,6 +6,7 @@
 //! tail names the next `offset` so the model can continue without
 //! rereading.
 
+use std::fmt::Write;
 use std::io::{BufRead, BufReader};
 
 use super::helpers::Workspace;
@@ -17,13 +18,6 @@ pub(super) const MAX_BYTES: usize = 64 * 1024;
 /// Bound the scan needed to count lines and validate UTF-8.
 const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
 
-/// The prefix of line `number` in a page whose widest number has `width`
-/// digits. One function, used by the renderer too, so the transcript strips
-/// exactly what the model saw.
-pub(crate) fn prefix(number: usize, width: usize) -> String {
-    format!("{number:>width$} | ")
-}
-
 /// `offset` is a 1-based first line; `limit` a number of lines, clamped to
 /// `MAX_LIMIT` and defaulting to `DEFAULT_LIMIT`. Returns the page and the
 /// number of file lines it holds.
@@ -33,13 +27,7 @@ pub(super) fn run(
     offset: Option<usize>,
     limit: Option<usize>,
 ) -> Result<(String, usize), &'static str> {
-    // A directory is never routed to a listing: that needs its own approval.
-    let opened = workspace
-        .open_read(relative)
-        .map_err(|message| match message {
-            "not a regular file" => "not a regular file; a directory is listed with list_dir",
-            other => other,
-        })?;
+    let opened = workspace.open_read(relative)?;
     if opened.size > MAX_FILE_BYTES {
         return Err("file is larger than 64 MiB");
     }
@@ -47,8 +35,6 @@ pub(super) fn run(
     let wanted = limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
 
     let mut reader = BufReader::with_capacity(64 * 1024, opened.file);
-    // The page's lines without their terminators, then the count of lines
-    // in the file. Lines past the window are only counted.
     let mut page: Vec<String> = Vec::new();
     let mut raw = Vec::new();
     let mut line_number = 0usize;
@@ -70,19 +56,17 @@ pub(super) fn run(
         if line_number < first || line_number - first >= wanted || stopped_by_cap {
             continue;
         }
-        let text = text.strip_suffix('\n').unwrap_or(text);
-        let text = text.strip_suffix('\r').unwrap_or(text);
-        // Reserve the widest prefix this page could need, so the cap only
-        // ever drops whole trailing lines.
-        let reserve = prefix(first + wanted - 1, 0).len() + 1;
-        if body_bytes + text.len() + reserve > MAX_BYTES {
-            if page.is_empty() {
-                return Err("requested line exceeds 64 KiB; skip it with a later offset or narrow the search with search_files");
-            }
+        let text = text
+            .strip_suffix("\r\n")
+            .or_else(|| text.strip_suffix('\n'))
+            .unwrap_or(text);
+        let width = line_number.ilog10() as usize + 1;
+        let row_bytes = body_bytes + text.len() + (page.len() + 1) * (width + " | \n".len());
+        if row_bytes > MAX_BYTES {
             stopped_by_cap = true;
             continue;
         }
-        body_bytes += text.len() + reserve;
+        body_bytes += text.len();
         page.push(text.to_string());
     }
     let total = line_number;
@@ -92,23 +76,31 @@ pub(super) fn run(
     if total == 0 {
         return Ok(("[empty file]\n".into(), 0));
     }
-    let shown = page.len();
-    let last = first + shown - 1;
-    let width = last.to_string().len();
-    let mut out = String::with_capacity(body_bytes + 128);
-    out.push_str(&format!("[lines {first}-{last} of {total}]\n"));
-    for (index, text) in page.iter().enumerate() {
-        out.push_str(&prefix(first + index, width));
-        out.push_str(text);
-        out.push('\n');
+    while !page.is_empty() {
+        let shown = page.len();
+        let last = first + shown - 1;
+        let width = last.ilog10() as usize + 1;
+        let header = format!("[lines {first}-{last} of {total}]\n");
+        let remaining = total - last;
+        let footer = match remaining {
+            0 => String::new(),
+            1 => format!("[1 more line; continue with offset={}]", last + 1),
+            _ => format!(
+                "[{remaining} more lines; continue with offset={}]",
+                last + 1
+            ),
+        };
+        let size = header.len() + body_bytes + shown * (width + " | \n".len()) + footer.len();
+        if size <= MAX_BYTES {
+            let mut out = String::with_capacity(size);
+            out.push_str(&header);
+            for (number, text) in (first..=last).zip(&page) {
+                writeln!(out, "{number:>width$} | {text}").expect("writing to String");
+            }
+            out.push_str(&footer);
+            return Ok((out, shown));
+        }
+        body_bytes -= page.pop().unwrap().len();
     }
-    if last < total {
-        out.push_str(&format!(
-            "[{} more {}; continue with offset={}]",
-            total - last,
-            if total - last == 1 { "line" } else { "lines" },
-            last + 1
-        ));
-    }
-    Ok((out, shown))
+    Err("requested line exceeds the 64 KiB page limit with framing; skip it with a later offset")
 }

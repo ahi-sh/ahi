@@ -1,23 +1,13 @@
-//! `edit_lines`: replace whole lines of a UTF-8 file by line number, in one
-//! or more hunks applied together. Line numbers address the file as it is on
-//! disk when the call runs, the way `read_file` numbered it; the hunks are
-//! checked for overlap before anything is read, applied bottom-to-top so no
-//! hunk shifts another, and written atomically or not at all. The result is
-//! a unified diff carrying the post-edit line numbers, so the model can keep
-//! editing without viewing the file again.
-//!
-//! The file's line terminator and its final-newline state are preserved:
-//! replacement lines take the file's own ending, and a file that did not
-//! end with a newline still does not.
+//! Atomic line edits address the original file. Only hunk coordinates are
+//! returned to the model. The local transcript receives both file versions.
 
+use std::fmt::Write;
 use std::path::Path;
 
 use super::write_file::{read_text, WriteReport, WriteTexts};
 use super::ToolFailure;
 
 pub(super) const MAX_HUNKS: usize = 64;
-/// Diff text returned to the model is cut here; the file is written whole.
-const MAX_DIFF_BYTES: usize = 64 * 1024;
 
 /// One hunk as the model sends it.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
@@ -28,29 +18,25 @@ pub(super) struct RawHunk {
     new: String,
 }
 
-/// A validated hunk: an inclusive 1-based line range and the lines that
-/// replace it, without terminators. Empty `lines` deletes the range.
+/// A validated inclusive 1-based line range and its replacement text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Hunk {
-    pub(super) start: usize,
-    pub(super) end: usize,
-    pub(super) lines: Vec<String>,
+    start: usize,
+    end: usize,
+    replacement: String,
+    added: usize,
 }
 
 impl Hunk {
-    pub(super) fn removed(&self) -> usize {
+    fn removed(&self) -> usize {
         self.end - self.start + 1
-    }
-
-    pub(super) fn added(&self) -> usize {
-        self.lines.len()
     }
 }
 
 /// Lines added and removed across every hunk, for the approval prompt.
 pub(super) fn counts(hunks: &[Hunk]) -> (usize, usize) {
     hunks.iter().fold((0, 0), |(added, removed), hunk| {
-        (added + hunk.added(), removed + hunk.removed())
+        (added + hunk.added, removed + hunk.removed())
     })
 }
 
@@ -89,7 +75,8 @@ pub(super) fn validate(raw: Vec<RawHunk>) -> Result<Vec<Hunk>, &'static str> {
         hunks.push(Hunk {
             start,
             end,
-            lines: split_lines(&hunk.new),
+            added: hunk.new.lines().count(),
+            replacement: hunk.new,
         });
     }
     hunks.sort_by_key(|hunk| (hunk.start, hunk.end));
@@ -99,27 +86,12 @@ pub(super) fn validate(raw: Vec<RawHunk>) -> Result<Vec<Hunk>, &'static str> {
     Ok(hunks)
 }
 
-/// The lines of a replacement text, without terminators. `"a\nb\n"` and
-/// `"a\nb"` are both two lines; `""` is none. A CR before a newline is the
-/// model's line ending, not content, and is dropped.
-fn split_lines(text: &str) -> Vec<String> {
-    if text.is_empty() {
-        return Vec::new();
-    }
-    text.strip_suffix('\n')
-        .unwrap_or(text)
-        .split('\n')
-        .map(|line| line.strip_suffix('\r').unwrap_or(line).to_string())
-        .collect()
-}
-
 pub(super) fn run(
     path: &Path,
     hunks: &[Hunk],
 ) -> Result<(String, WriteReport, WriteTexts), ToolFailure> {
     let (text, before) = read_text(path)?;
-    let lines: Vec<&str> = text.split_inclusive('\n').collect();
-    let total = lines.len();
+    let total = text.lines().count();
     if let Some(hunk) = hunks.iter().find(|hunk| hunk.end > total) {
         return Err(ToolFailure {
             message: format!(
@@ -131,26 +103,6 @@ pub(super) fn run(
             ran: None,
         });
     }
-    let eol = if lines.first().is_some_and(|line| line.ends_with("\r\n")) {
-        "\r\n"
-    } else {
-        "\n"
-    };
-    let final_newline = text.is_empty() || text.ends_with('\n');
-
-    // Bottom-to-top, so an earlier hunk's growth never moves a later one.
-    let mut replaced: Vec<String> = lines.iter().map(|line| line.to_string()).collect();
-    for hunk in hunks.iter().rev() {
-        let fresh = hunk.lines.iter().map(|line| format!("{line}{eol}"));
-        replaced.splice(hunk.start - 1..hunk.end, fresh);
-    }
-    let mut after = replaced.concat();
-    if !final_newline {
-        if let Some(trimmed) = after.strip_suffix(eol) {
-            after.truncate(trimmed.len());
-        }
-    }
-
     let (added, removed) = counts(hunks);
     let name = path
         .file_name()
@@ -161,7 +113,48 @@ pub(super) fn run(
         hunks.len(),
         if hunks.len() == 1 { "" } else { "s" }
     );
-    content.push_str(&diff(&lines, hunks));
+    let mut after = String::with_capacity(text.len());
+    let mut remaining = text.as_str();
+    let mut old_line = 1;
+    let mut new_line = 1;
+    let mut ending = "\n";
+    let mut last_ending_bytes = 0;
+    for hunk in hunks {
+        let unchanged_count = hunk.start - old_line;
+        let unchanged = take_lines(&mut remaining, unchanged_count);
+        if !unchanged.is_empty() {
+            after.push_str(unchanged);
+            ending = line_ending(unchanged).unwrap_or(ending);
+            last_ending_bytes = ending.len();
+        }
+        let removed = take_lines(&mut remaining, hunk.removed());
+        let mut original_lines = removed.split_inclusive('\n');
+        for line in hunk.replacement.lines() {
+            if let Some(separator) = original_lines.next().and_then(line_ending) {
+                ending = separator;
+            }
+            after.push_str(line);
+            after.push_str(ending);
+            last_ending_bytes = ending.len();
+        }
+        new_line += unchanged_count;
+        let anchor = new_line - usize::from(hunk.added == 0);
+        writeln!(
+            content,
+            "@@ -{},{} +{},{} @@",
+            hunk.start,
+            hunk.removed(),
+            anchor,
+            hunk.added
+        )
+        .expect("writing to a String is infallible");
+        old_line = hunk.end + 1;
+        new_line += hunk.added;
+    }
+    after.push_str(remaining);
+    if remaining.is_empty() && !text.ends_with('\n') {
+        after.truncate(after.len() - last_ending_bytes);
+    }
     let report = WriteReport::replace(path, &before, after.as_bytes(), added, removed)?;
     Ok((
         content,
@@ -173,41 +166,23 @@ pub(super) fn run(
     ))
 }
 
-/// A unified diff of the hunks, headers with the old range and the range
-/// the same lines occupy after every hunk applied, cut at `MAX_DIFF_BYTES`.
-fn diff(lines: &[&str], hunks: &[Hunk]) -> String {
-    let mut out = String::new();
-    let mut shift = 0isize;
-    for hunk in hunks {
-        let new_start = (hunk.start as isize + shift) as usize;
-        let mut text = format!(
-            "@@ -{},{} +{},{} @@\n",
-            hunk.start,
-            hunk.removed(),
-            new_start,
-            hunk.added()
-        );
-        for line in &lines[hunk.start - 1..hunk.end] {
-            text.push('-');
-            text.push_str(trim_eol(line));
-            text.push('\n');
-        }
-        for line in &hunk.lines {
-            text.push('+');
-            text.push_str(line);
-            text.push('\n');
-        }
-        if out.len() + text.len() > MAX_DIFF_BYTES {
-            out.push_str("[diff truncated; view the file for the result]\n");
-            break;
-        }
-        out.push_str(&text);
-        shift += hunk.added() as isize - hunk.removed() as isize;
-    }
-    out
+fn take_lines<'a>(remaining: &mut &'a str, count: usize) -> &'a str {
+    let bytes = remaining
+        .split_inclusive('\n')
+        .take(count)
+        .map(str::len)
+        .sum();
+    let (lines, rest) = remaining.split_at(bytes);
+    *remaining = rest;
+    lines
 }
 
-fn trim_eol(line: &str) -> &str {
-    let line = line.strip_suffix('\n').unwrap_or(line);
-    line.strip_suffix('\r').unwrap_or(line)
+fn line_ending(text: &str) -> Option<&'static str> {
+    if text.ends_with("\r\n") {
+        Some("\r\n")
+    } else if text.ends_with('\n') {
+        Some("\n")
+    } else {
+        None
+    }
 }

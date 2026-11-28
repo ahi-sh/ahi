@@ -41,6 +41,8 @@ Local listeners, Unix sockets, and pseudo-terminals must be permitted. Keep fail
 
 ## Choose a probe
 
+For numbered reads, line edits, or search context, run `cargo test --all-features --lib tools::` and the HTTP checks above. Inspect the model-facing result separately from the local preview. A write-only line edit should send the affected ranges to the loopback provider and show the original text only in the local diff.
+
 | Change under test | Ask or do in the UI | Independent evidence |
 |---|---|---|
 | `read_file` | Seed a file with a fresh marker **not in the prompt**; ask what the file says. | Recorded path and tool content contain the expected file name and marker respectively. |

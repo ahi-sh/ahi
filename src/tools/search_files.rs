@@ -143,25 +143,16 @@ pub(super) fn run(
         };
         matches += hits.matches();
         let mut start = 0usize;
-        // Once the limit is reached, the context after the last shown match
-        // still prints; the rows leading to an unshown match do not.
-        let mut trailing = false;
+        let mut remaining_context = 0;
         for (end, kind) in hits.rows {
             let end = end as usize;
             let line = &hits.rendered[start..end];
             start = end;
-            match kind {
-                Row::Match if shown >= limit => {
-                    trailing = false;
-                    continue;
+            if shown == limit {
+                if remaining_context == 0 || kind == Row::Separator {
+                    break;
                 }
-                Row::Match => {}
-                Row::Separator if shown >= limit => {
-                    trailing = false;
-                    continue;
-                }
-                Row::Context if shown >= limit && !trailing => continue,
-                Row::Separator | Row::Context => {}
+                remaining_context -= 1;
             }
             if out.len() + line.len() + 1 > MAX_OUTPUT_BYTES {
                 exhausted = true;
@@ -170,11 +161,18 @@ pub(super) fn run(
             if !out.is_empty() {
                 out.push('\n');
             }
-            out.push_str(line);
-            if kind == Row::Match {
+            if let Row::Match { delimiter } = kind {
+                if shown == limit {
+                    let (prefix, rest) = line.split_at(delimiter as usize);
+                    out.push_str(prefix);
+                    out.push('-');
+                    out.push_str(&rest[1..]);
+                    continue;
+                }
                 shown += 1;
-                trailing = true;
+                remaining_context = context;
             }
+            out.push_str(line);
         }
     }
     if matches == 0 && !exhausted {
@@ -203,7 +201,7 @@ pub(super) fn run(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Row {
     /// `path:line:text`
-    Match,
+    Match { delimiter: u32 },
     /// `path:line-text`, a line near a match.
     Context,
     /// `--`, between two groups of a file that are not adjacent.
@@ -222,19 +220,26 @@ impl Hits {
     fn matches(&self) -> usize {
         self.rows
             .iter()
-            .filter(|(_, kind)| *kind == Row::Match)
+            .filter(|(_, kind)| matches!(kind, Row::Match { .. }))
             .count()
     }
 
-    fn push(&mut self, path: &str, number: usize, line: &[u8], kind: Row) {
+    fn push(&mut self, path: &str, number: usize, line: &[u8], is_match: bool) {
         let line = line.strip_suffix(b"\r").unwrap_or(line);
         let text = String::from_utf8_lossy(line);
         let text = text.trim_end();
+        let start = self.rendered.len();
         self.rendered.push_str(path);
         self.rendered.push(':');
         self.rendered.push_str(&number.to_string());
-        self.rendered
-            .push(if kind == Row::Match { ':' } else { '-' });
+        let kind = if is_match {
+            let delimiter = (self.rendered.len() - start) as u32;
+            self.rendered.push(':');
+            Row::Match { delimiter }
+        } else {
+            self.rendered.push('-');
+            Row::Context
+        };
         if text.chars().count() > MAX_LINE_CHARS {
             self.rendered.extend(text.chars().take(MAX_LINE_CHARS));
             self.rendered.push_str("...");
@@ -401,10 +406,10 @@ impl<'a> Scanner<'a> {
                     path,
                     line_number,
                     &buffer[line_start..line_end(buffer, line_start)],
-                    Row::Context,
+                    false,
                 );
             }
-            hits.push(path, number, &buffer[start..end], Row::Match);
+            hits.push(path, number, &buffer[start..end], true);
             rendered_to = Some(number);
             // Context after, stopping short of the next match's own line.
             let next_match = found_lines.get(index + 1).map(|(n, _, _)| *n);
@@ -419,7 +424,7 @@ impl<'a> Scanner<'a> {
                     break;
                 }
                 let end = line_end(buffer, line_start);
-                hits.push(path, line_number, &buffer[line_start..end], Row::Context);
+                hits.push(path, line_number, &buffer[line_start..end], false);
                 rendered_to = Some(line_number);
                 cursor = end;
             }

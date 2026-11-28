@@ -757,16 +757,21 @@ fn the_server_runs_a_turn_over_the_socket_and_connect_bridges_stdio() {
     assert_eq!(health["result"]["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(health["result"]["protocol_version"], 1);
     assert_eq!(health["result"]["open_turns"], 0);
-    let subscribed: serde_json::Value =
-        serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
-    assert_eq!(subscribed["id"], 8);
     let mut kinds = Vec::new();
-    for _ in 0..3 {
-        let event: serde_json::Value =
+    let mut acknowledgments = 0;
+    for _ in 0..4 {
+        let message: serde_json::Value =
             serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
-        assert_eq!(event["event"], "entry");
-        kinds.push(event["entry"]["type"].as_str().unwrap().to_string());
+        if message.get("id").is_some() {
+            assert_eq!(message["id"], 8);
+            assert_eq!(message["result"], serde_json::json!({}));
+            acknowledgments += 1;
+        } else {
+            assert_eq!(message["event"], "entry");
+            kinds.push(message["entry"]["type"].as_str().unwrap().to_string());
+        }
     }
+    assert_eq!(acknowledgments, 1);
     assert_eq!(kinds, ["message", "message", "turn"]);
     drop(stdin);
     assert!(bridge.wait().unwrap().success());
