@@ -28,6 +28,7 @@ pub(super) fn run(
         query.config.as_deref().unwrap_or("compile_commands.json"),
         query.source.as_deref().unwrap_or(&query.file),
         query.select.as_deref(),
+        None,
     )?;
     let clang = analysis_program(workspace.root(), "clang")
         .ok_or("C/C++ analysis unavailable: clang is required on the operator PATH")?;

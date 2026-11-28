@@ -16,6 +16,8 @@ pub(super) struct CompilationUnit {
     pub(super) directory: PathBuf,
     pub(super) source: PathBuf,
     pub(super) argv: Vec<String>,
+    pub(super) entry: usize,
+    pub(super) output: Option<PathBuf>,
 }
 
 pub(super) fn input_path(directory: &Path, path: &Path) -> PathBuf {
@@ -73,6 +75,22 @@ pub(super) fn select_unit(
     database: &str,
     source: &str,
     output: Option<&str>,
+    entry: Option<usize>,
+) -> Result<CompilationUnit, &'static str> {
+    let mut unit = find_entry(workspace, scope, database, source, output, entry)?;
+    let directory = workspace.resolve(scope)?;
+    unit.directory = scoped_path(workspace, &directory, &unit.directory)?;
+    unit.source = scoped_path(workspace, &directory, &unit.source)?;
+    Ok(unit)
+}
+
+pub(super) fn find_entry(
+    workspace: &Workspace,
+    scope: &str,
+    database: &str,
+    source: &str,
+    output: Option<&str>,
+    entry: Option<usize>,
 ) -> Result<CompilationUnit, &'static str> {
     let directory = workspace.resolve(scope)?;
     let name = normalize_relative_path(database)
@@ -101,7 +119,10 @@ pub(super) fn select_unit(
         serde_json::from_slice(&bytes).map_err(|_| "invalid JSON compilation database")?;
     let source = input_path(&directory, Path::new(source));
     let mut selected = None;
-    for record in records {
+    for (index, record) in records.into_iter().enumerate() {
+        if entry.is_some_and(|selected| selected != index) {
+            continue;
+        }
         if !record.directory.is_absolute() {
             return Err("compilation database requires an absolute working directory");
         }
@@ -124,26 +145,30 @@ pub(super) fn select_unit(
         if argv.is_empty() {
             return Err("empty compilation command");
         }
-        if let Some(wanted) = output {
-            let selected_output = record.output.as_deref().or_else(|| {
+        let destination = record
+            .output
+            .as_deref()
+            .or_else(|| {
                 argv.windows(2)
                     .rev()
                     .find(|pair| pair[0] == "-o")
                     .map(|p| p[1].as_str())
-            });
-            if selected_output.map(|p| input_path(&record.directory, Path::new(p)))
-                != Some(input_path(&record.directory, Path::new(wanted)))
-            {
-                continue;
-            }
+            })
+            .map(|path| input_path(&record.directory, Path::new(path)));
+        if output.is_some_and(|wanted| {
+            destination != Some(input_path(&record.directory, Path::new(wanted)))
+        }) {
+            continue;
         }
         if selected.is_some() {
             return Err("multiple compilation database entries match; select an exact output");
         }
         selected = Some(CompilationUnit {
-            directory: scoped_path(workspace, &directory, &record.directory)?,
-            source: scoped_path(workspace, &directory, &source)?,
+            directory: input_path(&record.directory, Path::new("")),
+            source: source.clone(),
             argv,
+            entry: index,
+            output: destination,
         });
     }
     selected.ok_or("no compilation database entry matches this source and selection")

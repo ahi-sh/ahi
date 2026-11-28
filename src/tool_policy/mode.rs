@@ -47,6 +47,7 @@ impl ExecutionMode {
                     | "search_code"
                     | "preview_replacement"
                     | "lookup_symbol"
+                    | "inspect_build_context"
                     | "load_skill"
                     | "git_inspect"
                     | "plan_scratch"

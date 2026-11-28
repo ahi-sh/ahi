@@ -14,6 +14,8 @@ use std::time::{Duration, Instant};
 #[path = "support/fixture_directory.rs"]
 mod fixture_directory;
 
+#[path = "exec/build_context.rs"]
+mod build_context;
 #[path = "exec/code_search.rs"]
 mod code_search;
 #[path = "exec/hdl_search.rs"]

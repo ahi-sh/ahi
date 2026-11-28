@@ -15,6 +15,7 @@
 //! exclusion, and output rules apply there; only the anchor differs.
 
 mod code_search;
+pub(crate) mod build_context;
 mod compilation_database;
 pub(crate) mod delegate;
 mod hdl;
@@ -80,7 +81,8 @@ pub(crate) const DELEGATE: &str = "delegate";
 /// rules matched on the skill's scoped ID. Text, never authority.
 pub(crate) const LOAD_SKILL: &str = crate::tool_policy::SKILL_TOOL;
 
-pub(crate) const BUILTIN: [&str; 15] = [
+pub(crate) const BUILTIN: [&str; 16] = [
+    "inspect_build_context",
     "git_inspect",
     "plan_scratch",
     READ_FILE,
@@ -159,6 +161,7 @@ fn host_skill_root(path: &str) -> bool {
 /// Arguments beyond the path, already validated.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Arguments {
+    BuildContext(Box<build_context::Query>),
     CodeSearch(code_search::Query),
     Symbol(symbol_lookup::Query),
     Inspect(git_inspect::Operation),
@@ -368,6 +371,7 @@ pub(super) fn schemas(
         .iter()
         .filter(|name| enabled.iter().any(|tool| tool == *name))
         .map(|name| match *name {
+            "inspect_build_context" => build_context::schema(),
             "git_inspect" => git_inspect::schema(),
             "plan_scratch" => plan_scratch::schema(),
             SEARCH_CODE | PREVIEW_REPLACEMENT => code_search::schema(name, dir_path),
@@ -647,6 +651,9 @@ pub(super) fn prepare_scoped(
     }
     if matches!(tool, SEARCH_CODE | PREVIEW_REPLACEMENT) {
         return code_search::prepare(call, tool, host_paths);
+    }
+    if tool == "inspect_build_context" {
+        return build_context::prepare(call);
     }
     if tool == LOOKUP_SYMBOL {
         return symbol_lookup::prepare(call);
@@ -1000,6 +1007,10 @@ pub(super) fn execute(
     command_update: impl FnMut(CommandUpdate),
 ) -> Result<Executed, ToolFailure> {
     match &call.arguments {
+        Arguments::BuildContext(query) => Ok(Executed {
+            content: build_context::run(workspace, &call.path, query)?,
+            ..Default::default()
+        }),
         Arguments::CodeSearch(query) => Ok(Executed {
             content: code_search::run(workspace, &call.path, query, cancel)?,
             ..Default::default()

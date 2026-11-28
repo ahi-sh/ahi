@@ -55,7 +55,7 @@ ureq = { version = "=3.5.2", default-features = false, features = ["rustls"] }
 yaml-rust2 = "=0.13.1"
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "=1.1.6", features = ["fs"] }
+rustix = { version = "=1.1.6", features = ["fs", "system"] }
 
 # In-repo Win32 clipboard; with ahi-unix, the only unsafe code in the workspace.
 [target.'cfg(windows)'.dependencies]

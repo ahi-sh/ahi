@@ -436,6 +436,12 @@ enum HooksCommand {
 
 #[derive(Subcommand)]
 enum ToolsCommand {
+    /// Print build context as JSON from scoped evidence in the current checkout.
+    InspectBuildContext {
+        /// JSON query accepted by the inspect_build_context tool.
+        #[arg(value_name = "QUERY_JSON")]
+        query: String,
+    },
     /// Print a shipped policy for the working directory; write it with --write (see `ahi tools examples list`).
     ///
     /// In a terminal each rule is painted with the chat's colors for its
@@ -588,6 +594,14 @@ pub fn run() -> ExitCode {
             crate::serve::connect(&state, socket.as_deref())
         }),
         Command::Tools { command } => match command {
+            ToolsCommand::InspectBuildContext { query } => with_directories(&cli, |state| {
+                let directory = env::current_dir()
+                    .map_err(|_| crate::Error::new("cannot resolve inspection directory"))?;
+                let result =
+                    crate::tools::build_context::inspect_operator(&directory, &state, query)?;
+                println!("{result}");
+                Ok(0)
+            }),
             ToolsCommand::Init {
                 example,
                 interactive,
