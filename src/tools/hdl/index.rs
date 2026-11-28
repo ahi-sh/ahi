@@ -36,9 +36,9 @@ fn read(work: &Workspace, path: &str, budget: &mut u64) -> Result<String, &'stat
 }
 type Position = (u32, u32);
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct Location {
-    file: String,
-    start: Position,
+pub(in crate::tools) struct Location {
+    pub(in crate::tools) file: String,
+    pub(in crate::tools) start: Position,
     end: Position,
 }
 impl Location {
@@ -57,15 +57,67 @@ struct Port {
     location: Location,
     declaration: bool,
 }
-struct Sources<'a> {
+pub(in crate::tools) struct Sources<'a> {
     work: &'a Workspace,
     allowed: HashSet<String>,
     files: HashMap<String, String>,
     sources: HashMap<String, (String, Vec<usize>)>,
     budget: u64,
 }
+impl<'a> Sources<'a> {
+    pub(in crate::tools) fn open(
+        work: &'a Workspace,
+        scope: &str,
+        config: Option<&str>,
+    ) -> Result<(Value, Self), &'static str> {
+        let config = config.ok_or(INDEX_REQUIRED)?;
+        let meta = format!(
+            "{}.tree.meta.json",
+            config.strip_suffix(".tree.json").ok_or(INDEX_REQUIRED)?
+        );
+        let mut budget = LIMIT;
+        let metadata: Value =
+            serde_json::from_str(&read(work, &scoped(scope, &meta), &mut budget)?)
+                .map_err(|_| BAD_INDEX)?;
+        let tree: Value = serde_json::from_str(&read(work, &scoped(scope, config), &mut budget)?)
+            .map_err(|_| BAD_INDEX)?;
+        if tree["type"] != "NETLIST" {
+            return Err(BAD_INDEX);
+        }
+        let root = work.resolve(scope)?;
+        let paths = walk::walk(work, &root, scope)?;
+        let mut sources = Sources {
+            work,
+            allowed: paths.files().map(str::to_owned).collect(),
+            files: HashMap::new(),
+            sources: HashMap::new(),
+            budget,
+        };
+        for (key, record) in metadata["files"].as_object().ok_or(BAD_INDEX)? {
+            let Some(real) = record["realpath"].as_str() else {
+                continue;
+            };
+            if let Some(path) = Path::new(real)
+                .strip_prefix(&root)
+                .ok()
+                .and_then(Path::to_str)
+            {
+                let portable = path.replace(std::path::MAIN_SEPARATOR, "/");
+                if let Some(relative) = crate::tool_policy::normalize_relative_path(&portable) {
+                    sources.files.insert(key.clone(), scoped(scope, &relative));
+                }
+            }
+        }
+        Ok((tree, sources))
+    }
+}
+
 impl Sources<'_> {
-    fn location(&mut self, raw: &str, name: &str) -> Result<Option<Location>, &'static str> {
+    pub(in crate::tools) fn location(
+        &mut self,
+        raw: &str,
+        name: &str,
+    ) -> Result<Option<Location>, &'static str> {
         let mut fields = raw.split(',');
         let Some(path) = fields.next().and_then(|key| self.files.get(key)) else {
             return Ok(None);
@@ -123,44 +175,7 @@ impl Index {
         config: Option<&str>,
         cancel: &AtomicBool,
     ) -> Result<Self, &'static str> {
-        let config = config.ok_or(INDEX_REQUIRED)?;
-        let meta = format!(
-            "{}.tree.meta.json",
-            config.strip_suffix(".tree.json").ok_or(INDEX_REQUIRED)?
-        );
-        let mut budget = LIMIT;
-        let metadata: Value =
-            serde_json::from_str(&read(work, &scoped(scope, &meta), &mut budget)?)
-                .map_err(|_| BAD_INDEX)?;
-        let tree: Value = serde_json::from_str(&read(work, &scoped(scope, config), &mut budget)?)
-            .map_err(|_| BAD_INDEX)?;
-        if tree["type"] != "NETLIST" {
-            return Err(BAD_INDEX);
-        }
-        let root = work.resolve(scope)?;
-        let paths = walk::walk(work, &root, scope)?;
-        let mut sources = Sources {
-            work,
-            allowed: paths.files().map(str::to_owned).collect(),
-            files: HashMap::new(),
-            sources: HashMap::new(),
-            budget,
-        };
-        for (key, record) in metadata["files"].as_object().ok_or(BAD_INDEX)? {
-            let Some(real) = record["realpath"].as_str() else {
-                continue;
-            };
-            if let Some(path) = Path::new(real)
-                .strip_prefix(&root)
-                .ok()
-                .and_then(Path::to_str)
-            {
-                let portable = path.replace(std::path::MAIN_SEPARATOR, "/");
-                if let Some(relative) = crate::tool_policy::normalize_relative_path(&portable) {
-                    sources.files.insert(key.clone(), scoped(scope, &relative));
-                }
-            }
-        }
+        let (tree, mut sources) = Sources::open(work, scope, config)?;
         let mut index = Index { ports: Vec::new() };
         let mut pending = vec![&tree];
         while let Some(node) = pending.pop() {

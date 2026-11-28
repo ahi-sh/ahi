@@ -12,25 +12,25 @@ static TOKENS: LazyLock<Regex> = LazyLock::new(|| {
 });
 static VARIABLE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\$[A-Z][A-Z0-9_]*").unwrap());
 
-struct Token<'a> {
-    text: &'a str,
-    start: usize,
+pub(in crate::tools) struct Token<'a> {
+    pub(in crate::tools) text: &'a str,
+    pub(in crate::tools) start: usize,
     end: usize,
-    close: Option<usize>,
+    pub(in crate::tools) close: Option<usize>,
 }
-struct Source<'a> {
+pub(in crate::tools) struct Source<'a> {
     text: &'a str,
-    tokens: Vec<Token<'a>>,
+    pub(in crate::tools) tokens: Vec<Token<'a>>,
 }
-struct Instance<'a> {
-    module: &'a str,
-    name: &'a str,
+pub(in crate::tools) struct Instance<'a> {
+    pub(in crate::tools) module: &'a str,
+    pub(in crate::tools) name: &'a str,
     port_start: usize,
-    end: usize,
+    pub(in crate::tools) end: usize,
 }
 
 impl<'a> Source<'a> {
-    fn parse(text: &'a str) -> Result<Self, &'static str> {
+    pub(in crate::tools) fn parse(text: &'a str) -> Result<Self, &'static str> {
         let mut tokens: Vec<Token> = Vec::new();
         let mut pending = Vec::new();
         for token in TOKENS.find_iter(text) {
@@ -61,14 +61,14 @@ impl<'a> Source<'a> {
         }
         Ok(Self { text, tokens })
     }
-    fn at(&self, i: usize) -> &'a str {
+    pub(in crate::tools) fn at(&self, i: usize) -> &'a str {
         self.tokens.get(i).map_or("", |t| t.text)
     }
-    fn identifier(&self, i: usize) -> bool {
+    pub(in crate::tools) fn identifier(&self, i: usize) -> bool {
         self.at(i)
             .starts_with(|c: char| c.is_ascii_alphabetic() || matches!(c, '_' | '$' | '\\'))
     }
-    fn instance(&self, i: usize) -> Option<Instance<'a>> {
+    pub(in crate::tools) fn instance(&self, i: usize) -> Option<Instance<'a>> {
         if !self.identifier(i)
             || matches!(
                 self.at(i),
