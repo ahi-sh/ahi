@@ -2852,53 +2852,66 @@ fn a_cancelled_approval_runs_no_call_in_a_mixed_batch() {
 }
 
 #[test]
-fn the_turn_output_bound_is_a_cap_including_diagnostics() {
-    let (url, server) = server_sequence(vec![
-        calls_stream(&[("c1", "read_file", json!({"path": "src/big.txt"}))]),
-        calls_stream(&[("c2", "read_file", json!({"path": "src/big.txt"}))]),
-        calls_stream(&[("c3", "read_file", json!({"path": "src/big.txt"}))]),
-        calls_stream(&[("c4", "read_file", json!({"path": "src/big.txt"}))]),
-        calls_stream(&[("c5", "read_file", json!({"path": "src/markers.txt"}))]),
-        calls_stream(&[("c6", "read_file", json!({"path": "src/a.rs"}))]),
-        text_stream("done"),
-    ]);
-    let fixture = ToolFixture::new(&url, APPROVE_READS, json!({"id": "vendor/model"}));
-    fs::write(fixture.workspace.join("src/big.txt"), "y".repeat(60 * 1024)).unwrap();
-    let markers = format!(
-        "BEGIN\n{}\nMIDDLE\n{}\nLOCAL_END",
-        "x".repeat(8192),
-        "界".repeat(6000)
-    );
-    fs::write(fixture.workspace.join("src/markers.txt"), markers).unwrap();
-    let events = collect(&mut fixture.backend(), request());
-    let results = results(&events);
-    assert_eq!(results.len(), 6);
-    assert_eq!(results[5].1, super::super::tool_loop::EXIT_ERROR);
-    assert!(results[5].2.contains("budget") && results[5].2.len() <= 64);
-    let total: usize = results.iter().map(|(_, _, content)| content.len()).sum();
-    // Content is capped; each call may add one fixed truncation notice.
-    assert!(
-        total <= super::super::tool_loop::MAX_TURN_OUTPUT_BYTES + results.len() * 64,
-        "{total}"
-    );
-    assert!(results[3].2.len() <= 64 * 1024 + 64);
-    let requests = server.join().unwrap();
-    let final_request = request_body(requests.last().unwrap());
-    let markers = final_request["messages"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|m| m["tool_call_id"] == "c5")
-        .unwrap();
-    let model = markers["content"].as_str().unwrap();
-    assert_eq!(model, results[4].2);
-    assert!(model.starts_with("BEGIN\n") && model.contains("\nMIDDLE\n"));
-    assert!(
-        model.ends_with("[truncated: tool output budget for this turn is exhausted]")
-            && !model.contains("LOCAL_END")
-    );
-    assert!(events.iter().any(|e| matches!(e, ResponseEvent::ToolResult { call_id, output, .. } if call_id == "c5" && output.starts_with(crate::chat::transcript::MODEL_CUT_PREFIX) && output.ends_with("LOCAL_END"))));
-    assert_eq!(events.last(), Some(&ResponseEvent::Completed));
+fn large_tool_batches_continue_within_the_selected_models_request_limit() {
+    let initial_file = "x".repeat(60 * 1024);
+    let final_file = format!("{}{}\nEND", "\"".repeat(12 * 1024), "界".repeat(4096));
+    let initial_calls =
+        ["c1", "c2", "c3", "c4"].map(|id| (id, "read_file", json!({"path": "src/big.txt"})));
+    let final_calls = [
+        ("c5", "read_file", json!({"path": "src/markers.txt"})),
+        ("c6", "read_file", json!({"path": "src/a.rs"})),
+    ];
+    for (request_limit, fits) in [(320 * 1024, true), (270 * 1024, false)] {
+        let mut responses = vec![calls_stream(&initial_calls), calls_stream(&final_calls)];
+        if fits {
+            responses.push(text_stream("done"));
+        }
+        let (url, server) = server_sequence(responses);
+        let fixture = ToolFixture::new(
+            &url,
+            APPROVE_READS,
+            json!({"id": "vendor/model", "inputLimits": {"maxRequestBytes": request_limit}}),
+        );
+        fs::write(fixture.workspace.join("src/big.txt"), &initial_file).unwrap();
+        fs::write(fixture.workspace.join("src/markers.txt"), &final_file).unwrap();
+        let events = collect(&mut fixture.backend(), request());
+        let outcomes = results(&events);
+        assert_eq!(outcomes.len(), 6);
+        assert!(outcomes.iter().all(|(_, code, _)| *code == 0));
+        assert!(outcomes[..4]
+            .iter()
+            .all(|(_, _, content)| content == &initial_file));
+        assert!(outcomes[4].2 == final_file);
+        assert_eq!(outcomes[5].2, "fn a() {}\n");
+
+        let requests = server.join().unwrap();
+        if fits {
+            assert_eq!(requests.len(), 3);
+            let continuation = request_body(&requests[2]);
+            let tool_results: Vec<_> = continuation["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|message| message["role"] == "tool")
+                .collect();
+            assert_eq!(tool_results.len(), outcomes.len());
+            for (message, (id, _, content)) in tool_results.iter().zip(&outcomes) {
+                assert_eq!(message["tool_call_id"].as_str(), Some(id.as_str()));
+                assert!(
+                    message["content"].as_str() == Some(content.as_str()),
+                    "{id}"
+                );
+            }
+            assert!(events.contains(&ResponseEvent::TextDelta("done".into())));
+            assert_eq!(events.last(), Some(&ResponseEvent::Completed));
+        } else {
+            assert_eq!(requests.len(), 2);
+            assert!(
+                matches!(events.last(), Some(ResponseEvent::Failed { kind: ErrorKind::Limit, message })
+                if message.contains(&format!("over inputLimits.maxRequestBytes ({request_limit})")))
+            );
+        }
+    }
 }
 
 /// Live `gpt-6.1-sol` streams (observed 2026-11-05) finish with
@@ -3272,8 +3285,8 @@ fn manual_only_skill_is_hidden_and_cannot_be_auto_loaded() {
 }
 
 #[test]
-fn explicit_skills_over_the_output_budget_are_not_sent_partially() {
-    let (url, server) = server_sequence(vec![]);
+fn large_explicit_skill_batch_reaches_the_model_in_the_first_request() {
+    let (url, server) = server_sequence(vec![text_stream("done")]);
     let names: Vec<_> = (0..9).map(|index| format!("large-{index}")).collect();
     let mut policy = String::from("version: 1\nrules:\n");
     for name in &names {
@@ -3281,15 +3294,19 @@ fn explicit_skills_over_the_output_budget_are_not_sent_partially() {
             "- {{id: {name}, action: skill, match: {{skill: repo/{name}}}, effect: approve}}\n"
         ));
     }
-    let fixture = ToolFixture::new(&url, &policy, json!({"id": "vendor/model"}));
+    let fixture = ToolFixture::new(
+        &url,
+        &policy,
+        json!({"id": "vendor/model", "inputLimits": {"maxRequestBytes": 320 * 1024}}),
+    );
+    let instructions = "x".repeat(30 * 1024);
     for name in &names {
         let directory = fixture.workspace.join(".agents/skills").join(name);
         fs::create_dir_all(&directory).unwrap();
         fs::write(
             directory.join("SKILL.md"),
             format!(
-                "---\nname: {name}\ndescription: Large instructions\n---\n{}",
-                "x".repeat(32 * 1024 - 128)
+                "---\nname: {name}\ndescription: Large instructions\n---\n{instructions}\nEND {name}"
             ),
         )
         .unwrap();
@@ -3298,14 +3315,23 @@ fn explicit_skills_over_the_output_budget_are_not_sent_partially() {
     input.skills = names.iter().map(|name| format!("repo/{name}")).collect();
     let (events, approvals) = collect_answering(&mut fixture.backend(), input, vec![]);
     assert!(approvals.is_empty());
-    assert!(matches!(
-        events.last(),
-        Some(ResponseEvent::Failed {
-            kind: ErrorKind::Policy,
-            ..
-        })
-    ));
-    assert!(server.join().unwrap().is_empty());
+    assert_eq!(events.last(), Some(&ResponseEvent::Completed));
+    let requests = server.join().unwrap();
+    assert_eq!(requests.len(), 1);
+    let first = request_body(&requests[0]);
+    let loaded: Vec<_> = first["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["role"] == "tool")
+        .collect();
+    assert_eq!(loaded.len(), names.len());
+    for (message, name) in loaded.iter().zip(names) {
+        assert!(message["content"]
+            .as_str()
+            .unwrap()
+            .ends_with(&format!("{instructions}\nEND {name}")));
+    }
 }
 
 #[test]
