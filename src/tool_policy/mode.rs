@@ -41,7 +41,6 @@ impl ExecutionMode {
             || matches!(
                 tool,
                 "read_file"
-                    | "view_file"
                     | "list_dir"
                     | "find_files"
                     | "search_files"
@@ -129,8 +128,8 @@ mod tests {
         assert_eq!(mode.label(), "Full Access");
         assert!(mode.host_paths());
         assert!(mode.allows("write_file") && mode.allows("run_command"));
-        // Plan views files but never edits them by line, like its siblings.
-        assert!(ExecutionMode::ReadOnly.allows("view_file"));
+        // Plan reads files but never edits them by line, like its siblings.
+        assert!(ExecutionMode::ReadOnly.allows("read_file"));
         assert!(!ExecutionMode::ReadOnly.allows("edit_lines"));
         assert!(ActionPolicy::plan()
             .rules

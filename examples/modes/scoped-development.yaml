@@ -7,7 +7,6 @@ modes:
       files:
         - tools:
             - read_file
-            - view_file
           paths:
             - README.md
             - src

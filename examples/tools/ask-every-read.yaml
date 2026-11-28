@@ -12,11 +12,6 @@ rules:
     match: {tool: read_file}
     effect: approve
     ask: true
-  - id: ask-read-view
-    action: tool_call
-    match: {tool: view_file}
-    effect: approve
-    ask: true
   - id: ask-find
     action: tool_call
     match: {tool: find_files}

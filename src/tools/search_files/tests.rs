@@ -31,11 +31,11 @@ fn discovered_names_cannot_be_replaced_by_file_or_ancestor_symlinks() {
     }
     assert_eq!(
         crate::tools::read_file::run(&workspace, candidate, None, None),
-        Ok(("needle inside\n".into(), 1))
+        Ok(("[lines 1-1 of 1]\n1 | needle inside\n".into(), 1))
     );
     assert_eq!(
         crate::tools::read_file::run(&workspace, "nested", None, None),
-        Err("not a regular file")
+        Err("not a regular file; a directory is listed with list_dir")
     );
     assert_eq!(
         crate::tools::read_file::run(&workspace, "state/secret.txt", None, None),
@@ -66,7 +66,7 @@ fn discovered_names_cannot_be_replaced_by_file_or_ancestor_symlinks() {
     }
     assert_eq!(
         crate::tools::read_file::run(&workspace, candidate, None, None),
-        Ok(("needle restored\n".into(), 1))
+        Ok(("[lines 1-1 of 1]\n1 | needle restored\n".into(), 1))
     );
     fs::remove_dir_all(root).unwrap();
     fs::remove_dir_all(outside).unwrap();

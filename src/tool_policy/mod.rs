@@ -257,9 +257,8 @@ mod tests {
     use super::*;
     use std::fs;
 
-    const TOOLS: [&str; 9] = [
+    const TOOLS: [&str; 8] = [
         "read_file",
-        "view_file",
         "list_dir",
         "find_files",
         "search_files",

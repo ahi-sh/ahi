@@ -159,7 +159,6 @@ pub(super) fn restrict(
             matches!(
                 t.as_str(),
                 "read_file"
-                    | "view_file"
                     | "list_dir"
                     | "find_files"
                     | "search_files"

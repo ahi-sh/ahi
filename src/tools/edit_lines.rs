@@ -1,6 +1,6 @@
 //! `edit_lines`: replace whole lines of a UTF-8 file by line number, in one
 //! or more hunks applied together. Line numbers address the file as it is on
-//! disk when the call runs, the way `view_file` showed it; the hunks are
+//! disk when the call runs, the way `read_file` numbered it; the hunks are
 //! checked for overlap before anything is read, applied bottom-to-top so no
 //! hunk shifts another, and written atomically or not at all. The result is
 //! a unified diff carrying the post-edit line numbers, so the model can keep

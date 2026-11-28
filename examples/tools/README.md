@@ -1,7 +1,7 @@
 # Tool policy examples
 
 Each file is a complete `ahi.tools.yaml` for the chat screen's builtin,
-tools: the read-only `read_file`, `view_file`, `list_dir`, `find_files`, and `search_files`
+tools: the read-only `read_file`, `list_dir`, `find_files`, and `search_files`
 (`action: tool_call`), the file-changing `edit_file`, `edit_lines` and `write_file`
 (`action: file_write`), the program-running `run_command`
 (`action: command`, matched on an argv prefix), and the task-handing

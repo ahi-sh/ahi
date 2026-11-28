@@ -75,6 +75,10 @@ pub enum ToolDetail {
         offset: Option<usize>,
         limit: Option<usize>,
         lines: usize,
+        /// The body carries `N | text` prefixes the renderer removes. Absent
+        /// in records written before 0.1.2, whose bodies were verbatim.
+        #[serde(default)]
+        numbered: bool,
     },
     Omitted {
         reason: ToolOmissionReason,

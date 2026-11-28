@@ -490,6 +490,7 @@ fn tool_result(message: &ChatMessage, exit_code: i32, options: &Options) -> Vec<
             offset,
             limit,
             lines,
+            ..
         }) => {
             let start = offset.unwrap_or(1);
             summary.push(match (offset.is_some() || limit.is_some(), *lines) {
@@ -577,6 +578,7 @@ fn tool_result(message: &ChatMessage, exit_code: i32, options: &Options) -> Vec<
             offset,
             limit,
             lines: count,
+            numbered,
         }) => {
             let language = target.rsplit('.').next().and_then(highlight::language);
             // Whole-file content is verbatim, including anything that *looks*
@@ -593,9 +595,11 @@ fn tool_result(message: &ChatMessage, exit_code: i32, options: &Options) -> Vec<
                 // Can't infer byte paging from a truncated payload. Display
                 // the local preview without inventing source positions.
                 out.extend(lines.map(Styled::plain));
-            } else if name == tools::VIEW_FILE {
+            } else if *numbered {
                 // The model saw `N | text`; the gutter shows the same N, so
                 // the prefix the tool added is taken off, nothing else.
+                // Records from before the flag hold verbatim bodies and take
+                // the branch below.
                 let first = offset.unwrap_or(1);
                 let width = first
                     .saturating_add(count.saturating_sub(1))
@@ -605,7 +609,7 @@ fn tool_result(message: &ChatMessage, exit_code: i32, options: &Options) -> Vec<
                     .enumerate()
                     .map(|(index, line)| {
                         let prefix =
-                            (index > 0).then(|| tools::view_file::prefix(first + index - 1, width));
+                            (index > 0).then(|| tools::read_file::prefix(first + index - 1, width));
                         match prefix {
                             Some(prefix) if line.starts_with(prefix.as_str()) => {
                                 line[prefix.len()..].to_string()
@@ -1102,6 +1106,7 @@ mod tests {
                 offset: None,
                 limit: None,
                 lines: 3,
+                numbered: false,
             }),
         );
         if let Some(ToolPayload::Result { content, .. }) = &mut read.tool {
@@ -1114,22 +1119,23 @@ mod tests {
     }
 
     #[test]
-    fn viewed_pages_lose_the_tools_numbering_and_keep_the_gutter() {
+    fn numbered_pages_lose_the_tools_prefix_and_keep_the_gutter() {
         let text = "[lines 9-11 of 12]\n 9 | fn main() {}\n10 |\n11 | // 12 | looks numbered\n[1 more line; continue with offset=12]";
         let view = tool(
-            "view_file",
-            &format!("view_file src/main.rs\n{text}"),
+            "read_file",
+            &format!("read_file src/main.rs\n{text}"),
             0,
             Some(ToolDetail::Read {
                 offset: Some(9),
                 limit: Some(3),
                 lines: 3,
+                numbered: true,
             }),
         );
         assert_eq!(
             texts(&paragraphs(&view, &options(), 80)),
             [
-                "✓ view_file src/main.rs · lines 9–11 · 3.8s",
+                "✓ read_file src/main.rs · lines 9–11 · 3.8s",
                 "[lines 9-11 of 12]",
                 " 9 fn main() {}",
                 "10 ",
@@ -1222,6 +1228,7 @@ mod tests {
                 offset: None,
                 limit: None,
                 lines: 1,
+                numbered: false,
             }),
         );
         assert_eq!(
@@ -1243,6 +1250,7 @@ mod tests {
                 offset: Some(10),
                 limit: Some(2),
                 lines: 1,
+                numbered: false,
             }),
         );
         let out = paragraphs(&read, &options(), 80);

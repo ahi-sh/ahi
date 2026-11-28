@@ -84,6 +84,7 @@ fn read(offset: Option<usize>, body: &[&str]) -> ChatMessage {
             offset,
             limit: None,
             lines: body.len(),
+            numbered: false,
         },
     )
 }

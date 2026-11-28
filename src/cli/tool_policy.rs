@@ -530,12 +530,11 @@ mod tests {
         assert!(doctor_lines(&dir)[0].contains("absent"));
         fs::write(dir.join(FILE_NAME), example("commands").unwrap().text).unwrap();
         let got = summary(&dir).unwrap().unwrap();
-        assert_eq!((got.approve, got.ask, got.deny), (7, 2, 4));
+        assert_eq!((got.approve, got.ask, got.deny), (6, 2, 3));
         assert_eq!(
             got.advertised,
             [
                 "read_file",
-                "view_file",
                 "list_dir",
                 "find_files",
                 "search_files",
@@ -543,7 +542,7 @@ mod tests {
             ]
         );
         let lines = doctor_lines(&dir);
-        assert_eq!(lines[1], "tool rules: 7 approve, 2 ask, 4 deny");
+        assert_eq!(lines[1], "tool rules: 6 approve, 2 ask, 3 deny");
         assert_eq!(lines[3], "skills approved: none (no skill rule)");
         fs::write(dir.join(FILE_NAME), example("skills").unwrap().text).unwrap();
         let got = summary(&dir).unwrap().unwrap();

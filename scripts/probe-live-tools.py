@@ -12,6 +12,16 @@ import subprocess
 import tempfile
 
 
+def numbered(text):
+    """A whole file as read_file returns it: framed, every line behind `N | `."""
+    lines = text.split('\n')
+    if lines and lines[-1] == '':
+        lines.pop()
+    width = len(str(len(lines)))
+    body = ''.join(f'{i:>{width}} | {line}\n' for i, line in enumerate(lines, 1))
+    return f'[lines 1-{len(lines)} of {len(lines)}]\n{body}'
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--live', action='store_true', required=True)
@@ -87,7 +97,7 @@ def main():
             if group == 'discover':
                 check('sorted directory including subdirectory suffix', observed('list_dir', exact='dupes.txt\nsub/\ntopic.md'))
                 check('nested glob and ignore rule', observed('find_files', exact='docs/dupes.txt\ndocs/sub/notes α.txt'))
-                check('Unicode path, exact file bytes', observed('read_file', exact=fixtures['docs/sub/notes α.txt']))
+                check('Unicode path, numbered file lines', observed('read_file', exact=numbered(fixtures['docs/sub/notes α.txt'])))
                 check('hidden marker in answer', marker in result.get('text', ''))
             elif group == 'search':
                 check('case-insensitive literal with glob', observed('search_files', exact='docs/topic.md:2:Token.* one\ndocs/topic.md:3:token.* two'))
@@ -96,7 +106,7 @@ def main():
                 check('no-match presentation counts zero', any(e['result']['content'] == '[no matches]' and e['presentation']['detail']['matches'] == 0 for _, e in records))
                 check('limited presentation excludes the continuation note', any('1 more match not shown' in e['result']['content'] and e['presentation']['detail']['matches'] == 1 for _, e in records))
             elif group == 'page':
-                check('window excludes other lines', observed('read_file', exact=f'[lines 2-2 of 3]\nRow {marker}\n[1 more line; continue with offset=3]'))
+                check('window excludes other lines', observed('read_file', exact=f'[lines 2-2 of 3]\n2 | Row {marker}\n[1 more line; continue with offset=3]'))
                 check('presentation counts file lines, not framing', observed('read_file', arguments={'offset': 2, 'limit': 1}, detail=1))
                 check('past EOF explicitly rejected', observed('read_file', contains='past the end', code=1))
             elif group == 'empty':
@@ -108,7 +118,7 @@ def main():
             elif group == 'create':
                 check('create succeeds', observed('write_file', code=0, exact='created new.txt: 1 line'))
                 check('exact replacement succeeds', observed('edit_file', code=0))
-                check('read-back matches disk bytes', observed('read_file', exact='beta\n') and (work / 'docs/new.txt').read_bytes() == b'beta\n')
+                check('read-back matches disk bytes', observed('read_file', exact=numbered('beta\n')) and (work / 'docs/new.txt').read_bytes() == b'beta\n')
                 check('mutation declared in result', result['effects'] == 'some')
             elif group == 'edit':
                 check('ambiguous match rejected', observed('edit_file', contains='more than once', code=1))

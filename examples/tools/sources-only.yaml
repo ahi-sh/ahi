@@ -7,17 +7,9 @@ rules:
     action: tool_call
     match: {tool: read_file, path: .env}
     effect: deny
-  - id: no-env-view
-    action: tool_call
-    match: {tool: view_file, path: .env}
-    effect: deny
   - id: no-build-output
     action: tool_call
     match: {tool: read_file, path: target}
-    effect: deny
-  - id: no-build-output-view
-    action: tool_call
-    match: {tool: view_file, path: target}
     effect: deny
   - id: list-tree
     action: tool_call
@@ -27,17 +19,9 @@ rules:
     action: tool_call
     match: {tool: read_file, path: src}
     effect: approve
-  - id: read-sources-view
-    action: tool_call
-    match: {tool: view_file, path: src}
-    effect: approve
   - id: read-docs
     action: tool_call
     match: {tool: read_file, path: docs}
-    effect: approve
-  - id: read-docs-view
-    action: tool_call
-    match: {tool: view_file, path: docs}
     effect: approve
   - id: find-sources
     action: tool_call

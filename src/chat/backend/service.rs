@@ -809,7 +809,8 @@ mod tests {
             Some(ahi_durable::ToolDetail::Read {
                 offset: None,
                 limit: None,
-                lines: 1
+                lines: 1,
+                numbered: true
             })
         );
         assert_eq!(

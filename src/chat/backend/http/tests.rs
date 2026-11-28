@@ -1857,13 +1857,14 @@ fn an_approve_rule_runs_the_call_and_resubmits_the_exchange() {
             ResponseEvent::ToolResult {
                 call_id: "call_a".into(),
                 tool: "read_file".into(),
-                output: "read_file src/a.rs\nfn a() {}".into(),
-                content: "fn a() {}\n".into(),
+                output: "read_file src/a.rs\n[lines 1-1 of 1]\n1 | fn a() {}".into(),
+                content: "[lines 1-1 of 1]\n1 | fn a() {}\n".into(),
                 exit_code: 0,
                 detail: Some(ahi_durable::ToolDetail::Read {
                     offset: None,
                     limit: None,
                     lines: 1,
+                    numbered: true,
                 }),
                 elapsed: std::time::Duration::ZERO,
                 record: None,
@@ -1899,7 +1900,7 @@ fn an_approve_rule_runs_the_call_and_resubmits_the_exchange() {
     );
     assert_eq!(
         messages[5],
-        json!({"role": "tool", "tool_call_id": "call_a", "content": "fn a() {}\n"})
+        json!({"role": "tool", "tool_call_id": "call_a", "content": "[lines 1-1 of 1]\n1 | fn a() {}\n"})
     );
 }
 
@@ -1934,7 +1935,7 @@ fn every_call_gets_a_result_and_diagnostics_never_echo_raw_arguments() {
                 126,
                 "denied: no policy rule allows this call".into()
             ),
-            ("c6".into(), 0, "fn a() {}\n".into()),
+            ("c6".into(), 0, "[lines 1-1 of 1]\n1 | fn a() {}\n".into()),
         ]
     );
     assert_eq!(returns(&events), 6);
@@ -2005,10 +2006,10 @@ fn operator_decisions_approve_deny_and_grant_for_the_session() {
     assert_eq!(
         results(&events),
         vec![
-            ("c1".into(), 0, "fn a() {}\n".into()),
+            ("c1".into(), 0, "[lines 1-1 of 1]\n1 | fn a() {}\n".into()),
             ("c2".into(), 0, "a.rs\nb.rs".into()),
             ("c3".into(), 126, "denied: denied by the operator".into()),
-            ("c4".into(), 0, "fn b() {}\n".into()),
+            ("c4".into(), 0, "[lines 1-1 of 1]\n1 | fn b() {}\n".into()),
         ]
     );
     assert_eq!(events.last(), Some(&ResponseEvent::Completed));
@@ -2423,7 +2424,7 @@ fn a_session_grant_carries_across_turns_but_not_to_another_gateway_or_destinatio
     assert!(approvals.is_empty());
     assert_eq!(
         results(&events),
-        vec![("c2".into(), 0, "fn b() {}\n".into())]
+        vec![("c2".into(), 0, "[lines 1-1 of 1]\n1 | fn b() {}\n".into())]
     );
 
     // Outside the granted prefix it still asks.
@@ -2504,7 +2505,11 @@ fn repeated_tool_calls_continue_past_eight_rounds_and_complete() {
     assert_eq!(
         outcomes,
         (0..12)
-            .map(|n| (format!("c{n}"), 0, "fn a() {}\n".into()))
+            .map(|n| (
+                format!("c{n}"),
+                0,
+                "[lines 1-1 of 1]\n1 | fn a() {}\n".into()
+            ))
             .collect::<Vec<_>>()
     );
     assert_eq!(returns(&events), 12);
@@ -2703,7 +2708,11 @@ fn an_anthropic_gateway_runs_the_same_tool_loop_and_replays_blocks() {
     let events = collect(&mut fixture.backend(), request());
     assert_eq!(
         results(&events),
-        vec![("toolu_01".into(), 0, "fn a() {}\n".into())]
+        vec![(
+            "toolu_01".into(),
+            0,
+            "[lines 1-1 of 1]\n1 | fn a() {}\n".into()
+        )]
     );
     assert_eq!(events.last(), Some(&ResponseEvent::Completed));
     assert!(events.iter().any(|event| matches!(
@@ -2742,7 +2751,7 @@ fn an_anthropic_gateway_runs_the_same_tool_loop_and_replays_blocks() {
     assert_eq!(result["role"], "user");
     assert_eq!(
         result["content"][0],
-        json!({"type": "tool_result", "tool_use_id": "toolu_01", "content": "fn a() {}\n", "is_error": false})
+        json!({"type": "tool_result", "tool_use_id": "toolu_01", "content": "[lines 1-1 of 1]\n1 | fn a() {}\n", "is_error": false})
     );
 }
 
@@ -2768,7 +2777,11 @@ fn a_cutoff_discards_the_whole_call_batch_without_replaying_an_earlier_round() {
     assert_eq!(server.join().unwrap().len(), 2);
     assert_eq!(
         results(&events),
-        vec![("first".into(), 0, "fn a() {}\n".into())]
+        vec![(
+            "first".into(),
+            0,
+            "[lines 1-1 of 1]\n1 | fn a() {}\n".into()
+        )]
     );
     assert!(
         matches!(events.last(), Some(ResponseEvent::Failed { kind: ErrorKind::Limit, message }) if message.contains("request limit: 16384 tokens). No tool calls from this reply ran")),
@@ -2796,7 +2809,11 @@ fn a_responses_gateway_sends_output_limits_and_replays_function_items() {
     let events = collect(&mut fixture.backend(), request());
     assert_eq!(
         results(&events),
-        vec![("call_1".into(), 0, "fn b() {}\n".into())]
+        vec![(
+            "call_1".into(),
+            0,
+            "[lines 1-1 of 1]\n1 | fn b() {}\n".into()
+        )]
     );
     assert_eq!(events.last(), Some(&ResponseEvent::Completed));
     let requests = server.join().unwrap();
@@ -2821,7 +2838,7 @@ fn a_responses_gateway_sends_output_limits_and_replays_function_items() {
     assert_eq!(input[input.len() - 2]["call_id"], "call_1");
     assert_eq!(
         input[input.len() - 1],
-        json!({"type": "function_call_output", "call_id": "call_1", "output": "fn b() {}\n"})
+        json!({"type": "function_call_output", "call_id": "call_1", "output": "[lines 1-1 of 1]\n1 | fn b() {}\n"})
     );
 }
 
@@ -2892,7 +2909,7 @@ fn the_turn_output_bound_is_a_cap_including_diagnostics() {
         .unwrap();
     let model = markers["content"].as_str().unwrap();
     assert_eq!(model, results[4].2);
-    assert!(model.starts_with("BEGIN\n") && model.contains("\nMIDDLE\n"));
+    assert!(model.starts_with("[lines 1-5 of 5]\n1 | BEGIN\n") && model.contains("\n3 | MIDDLE\n"));
     assert!(
         model.ends_with("[truncated: tool output budget for this turn is exhausted]")
             && !model.contains("LOCAL_END")
@@ -2995,7 +3012,11 @@ fn an_explicit_actions_file_replaces_the_workspace_policy() {
     assert!(approvals.is_empty());
     assert_eq!(
         results(&events),
-        vec![("call_a".to_string(), 0, "fn a() {}\n".to_string())]
+        vec![(
+            "call_a".to_string(),
+            0,
+            "[lines 1-1 of 1]\n1 | fn a() {}\n".to_string()
+        )]
     );
     assert_eq!(events.last(), Some(&ResponseEvent::Completed));
     let requests = server.join().unwrap();
