@@ -13,6 +13,9 @@ jobs:
     name: Released grammar search (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
+    defaults:
+      run:
+          shell: ${{ matrix.shell }}
     strategy:
       fail-fast: false
       matrix:
@@ -48,7 +51,6 @@ jobs:
           install: git make mingw-w64-ucrt-x86_64-gcc
 
       - name: Build the documented grammar and run the released search_code tool
-        shell: ${{ matrix.shell }}
         env:
           ARCHIVE_DIGEST: ${{ matrix.digest }}
           PLATFORM: ${{ matrix.platform }}
