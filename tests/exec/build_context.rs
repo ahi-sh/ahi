@@ -1,6 +1,7 @@
 use super::*;
 use serde_json::{json, Value};
 
+#[cfg(unix)]
 fn run(cwd: &Path, program: &str, args: &[&str]) -> Output {
     let output = Command::new(program)
         .args(args)
