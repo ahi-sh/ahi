@@ -126,7 +126,7 @@ pub(super) fn matches(
         _ => return Err("unsupported structural search language"),
     };
     let program = analysis_program(workspace_root, "ast-grep")
-        .ok_or("structural analysis unavailable: ast-grep is required on the operator PATH")?;
+        .ok_or("structural analysis unavailable: ast-grep is required on the operator PATH. See `ahi tools setup`.")?;
     let private = analysis::temporary_directory(workspace_root)?;
     let config = private.path().join("sgconfig.yml");
     fs::write(&config, "ruleDirs: []\n").map_err(|_| "cannot prepare ast-grep configuration")?;

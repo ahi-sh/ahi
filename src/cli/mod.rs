@@ -216,24 +216,11 @@ enum Command {
         #[command(subcommand)]
         command: SessionCommand,
     },
-    /// Show or write the chat tool policy (ahi.tools.yaml) for the working directory; show the shipped examples.
+    /// Show chat tool policies, examples, and source analyzer setup instructions.
     ///
-    /// Tools are off until the directory `ahi tui` starts in has an
-    /// ahi.tools.yaml with an approve rule. `init` prints a shipped policy and
-    /// writes it only with --write, like `ahi precommit migrate`.
-    ///
-    /// Every builtin tool works inside that working directory. Rule paths
-    /// are relative to it; absolute paths, `..`, and symbolic links are
-    /// refused before any read, write, or command, and `run_command` starts
-    /// only in a directory inside it. A rule's `path` narrows access within
-    /// the directory and never widens it.
-    ///
-    /// This is not a sandbox. A program approved by a command rule runs on
-    /// the host with the operator's access: it can follow symbolic links,
-    /// read files above the working directory, and run other programs. The
-    /// read, list, find, search, edit, and write tools cannot. Approve
-    /// commands accordingly, or run `ahi tui` inside `ahi dev run` for a
-    /// container boundary.
+    /// `ahi tools setup` prints the bundled analyzer installation guide.
+    /// `ahi tools init` prints a policy and writes it only with --write.
+    /// The active execution mode and its policy determine which tools a chat can use.
     Tools {
         #[command(subcommand)]
         command: ToolsCommand,
@@ -436,6 +423,8 @@ enum HooksCommand {
 
 #[derive(Subcommand)]
 enum ToolsCommand {
+    /// Print offline installation and verification instructions for source analysis tools.
+    Setup,
     /// Print build context as JSON from scoped evidence in the current checkout.
     InspectBuildContext {
         /// JSON query accepted by the inspect_build_context tool.
@@ -594,6 +583,10 @@ pub fn run() -> ExitCode {
             crate::serve::connect(&state, socket.as_deref())
         }),
         Command::Tools { command } => match command {
+            ToolsCommand::Setup => {
+                print!("{}", include_str!("../../docs/ANALYSIS_TOOLS.md"));
+                ExitCode::SUCCESS
+            }
             ToolsCommand::InspectBuildContext { query } => with_directories(&cli, |state| {
                 let directory = env::current_dir()
                     .map_err(|_| crate::Error::new("cannot resolve inspection directory"))?;

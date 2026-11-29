@@ -8,7 +8,7 @@ use super::helpers::{analysis, analysis_program, Workspace};
 use super::symbol_lookup::{Operation, Query};
 
 const TY_UNAVAILABLE: &str =
-    "Python analysis unavailable: place the ty executable on the operator PATH outside the repository";
+    "Python analysis unavailable: place the ty executable on the operator PATH outside the repository. See `ahi tools setup`.";
 
 pub(super) fn run(
     workspace: &Workspace,
@@ -19,7 +19,7 @@ pub(super) fn run(
     let ty = analysis_program(workspace.root(), "ty").ok_or(TY_UNAVAILABLE)?;
     let program = analysis_program(workspace.root(), "python3")
         .or_else(|| analysis_program(workspace.root(), "python"))
-        .ok_or("Python analysis unavailable: place a Python 3 interpreter on the operator PATH outside the repository")?;
+        .ok_or("Python analysis unavailable: place a Python 3 interpreter on the operator PATH outside the repository. See `ahi tools setup`.")?;
     let private = analysis::temporary_directory(workspace.root())?;
     let allowed = analysis::snapshot(
         workspace,

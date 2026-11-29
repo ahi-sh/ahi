@@ -43,6 +43,8 @@ Search and preview use the harness file walk, including the selected directory's
 
 For Python, Rust, C, and C++, structural queries use operator-provided `ast-grep` on the execution host. ahi sends copies of the selected source files to a private temporary directory. The parser receives a fixed configuration and discards its temporary files when the request ends. Pattern grammar matters. For example, the C statement pattern `emit($X);` includes its semicolon. See the [ast-grep rewrite reference](https://ast-grep.github.io/guide/rewrite-code.html).
 
+For installation commands and checks on the serving host, run `ahi tools setup`. [Source analysis tool setup](ANALYSIS_TOOLS.md)
+
 ## Semantic providers
 
 Each lookup operates inside the authorized directory. The analyzer reports unavailable input or unsupported configuration to the caller.

@@ -57,7 +57,7 @@ pub(super) fn with_ast<T>(
     inspect: impl FnOnce(&Node, HashMap<PathBuf, String>, &Path) -> Result<T, &'static str>,
 ) -> Result<T, &'static str> {
     let clang = analysis_program(workspace.root(), "clang")
-        .ok_or("C/C++ analysis unavailable: clang is required on the operator PATH")?;
+        .ok_or("C/C++ analysis unavailable: clang is required on the operator PATH. See `ahi tools setup`.")?;
     let directory = workspace.resolve(scope)?;
     let flags = compiler_flags(
         &unit.argv,

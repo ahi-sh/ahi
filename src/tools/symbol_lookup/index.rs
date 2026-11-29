@@ -7,7 +7,7 @@ use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
 const MAX_INDEX_BYTES: u64 = 128 * 1024 * 1024;
-pub(super) const UNAVAILABLE: &str = "Rust analysis unavailable: a working rust-analyzer with the lsif command is required on the operator PATH";
+pub(super) const UNAVAILABLE: &str = "Rust analysis unavailable: a working rust-analyzer with the lsif command is required on the operator PATH. See `ahi tools setup`.";
 const INVALID_INDEX: &str = "Rust analysis unavailable: invalid rust-analyzer index";
 pub(super) fn analyze(
     program: &Path,
