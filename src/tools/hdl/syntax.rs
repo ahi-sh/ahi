@@ -711,6 +711,10 @@ fn expand(template: &str, captures: &Captures<'_, '_>) -> Result<String, &'stati
     Ok(result)
 }
 
+pub(in crate::tools) fn is_instance_pattern(pattern: &str) -> bool {
+    Source::parse(pattern).is_ok_and(|source| Pattern::parse(&source).is_ok())
+}
+
 pub(in crate::tools) fn matches(
     files: &[(String, String)],
     pattern: &str,

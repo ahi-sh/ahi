@@ -22,7 +22,22 @@ For an editor that uses Jedi, run `uv tool install jedi-language-server@latest`.
 
 ## Structural search
 
-Install ast-grep for `search_code` and structural replacement previews in Python, Rust, C, and C++. With uv, run `uv tool install ast-grep-cli@latest`. Homebrew also provides it with `brew install ast-grep`. Verify the executable with `ast-grep --version`. Ahi's named-port HDL search uses a built-in matcher. [ast-grep installation](https://ast-grep.github.io/guide/quick-start.html)
+Install ast-grep for `search_code` and structural replacement previews in Python, Rust, C, and C++. With uv, run `uv tool install ast-grep-cli@latest`. Homebrew also provides it with `brew install ast-grep`. Verify the executable with `ast-grep --version`. General HDL search also uses ast-grep. Named instance patterns have a built-in matcher. [ast-grep installation](https://ast-grep.github.io/guide/quick-start.html)
+
+### Build the SystemVerilog grammar
+
+The verified combination is ast-grep 0.51.1 and `tree-sitter-systemverilog` v0.5.0 (Tree-sitter ABI 15). This grammar provides Verilog and SystemVerilog node kinds. Its release includes the generated C parser. Build a native library for the host that serves ahi and place it outside the launch and search repositories. The following commands build the tested macOS library from the pinned upstream revision. [Upstream source and MIT license](https://github.com/gmlarumbe/tree-sitter-systemverilog/tree/306458a919c0409e0ee53d5bf8731eb69915d7d1) · [ast-grep custom languages](https://ast-grep.github.io/advanced/custom-language.html)
+
+```sh
+git clone https://github.com/gmlarumbe/tree-sitter-systemverilog.git
+git -C tree-sitter-systemverilog checkout --detach 306458a919c0409e0ee53d5bf8731eb69915d7d1
+mkdir -p "$HOME/.local/lib/ahi"
+cc -O2 -fPIC -dynamiclib -Itree-sitter-systemverilog/src \
+  tree-sitter-systemverilog/src/parser.c -o "$HOME/.local/lib/ahi/systemverilog.dylib"
+export AHI_SYSTEMVERILOG_GRAMMAR="$HOME/.local/lib/ahi/systemverilog.dylib"
+```
+
+For Linux, use `-shared` and a `.so` output. For Windows, supply a compatible DLL. The library must export `tree_sitter_systemverilog`. Set `AHI_SYSTEMVERILOG_GRAMMAR` to its absolute path in the environment of `ahi serve` for service-backed turns. If a query reports that the grammar cannot load, check the library architecture, export, and the serving process's ast-grep version. The operator chooses the library. Model arguments can specify a syntax node name, such as `module_declaration`.
 
 ## Language-specific lookup
 

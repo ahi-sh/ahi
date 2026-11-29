@@ -49,6 +49,8 @@ For concurrent read batches, run the HTTP checks above. Run `cargo test --all-fe
 
 For structural and semantic search, run the ignored CLI acceptance tests individually with the operator analyzers on the test process's PATH. See [source search](../../../docs/SOURCE_SEARCH.md) for provider requirements. In the ast-grep fixture, check that a malformed pattern reports a syntax error and an empty C search names the parsed node kind. Use `selector: "call_expression"` with `emit($X);` to verify nested calls and their replacement ranges. In the Verilator fixture, check named ports against the selected build and ensure a partial structural pattern preserves the source during preview. Inspect both the tool messages in the loopback request and the unchanged source after a preview. If a provider is unavailable, record which acceptance case could not run.
 
+For an enclosing-node rule, use the Rust fixture in `code_search::`. Compare the same method call inside an impl and in a free function, then check the scoped diff. For HDL, build the pinned SystemVerilog grammar using `ahi tools setup` and set `AHI_SYSTEMVERILOG_GRAMMAR` in the test process. With ast-grep and Verilator on PATH, run `cargo test --locked --all-features --test exec hdl_search:: -- --include-ignored`. Check the reported UTF-16 range after a non-ASCII prefix, a module assignment with an interface decoy, and a literal `$display` call. Compare source bytes after the preview. Run the built-in instance and selected-port lookup fixture under the same configuration.
+
 For Python symbol changes, put an operator-provided `ty` executable and an isolated uv-managed Python on the serving process's `PATH`. Run the model-facing symbol and structural checks separately:
 
 ```sh

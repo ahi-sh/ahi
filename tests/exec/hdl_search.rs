@@ -1,6 +1,17 @@
 use super::*;
 use serde_json::{json, Value};
 
+fn tool_content<'a>(wire: &'a Value, id: &str) -> &'a str {
+    wire["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["tool_call_id"] == id)
+        .unwrap()["content"]
+        .as_str()
+        .unwrap()
+}
+
 #[test]
 #[ignore = "requires Verilator with --json-only support"]
 fn selected_hdl_port_and_multiline_instance() {
@@ -111,16 +122,7 @@ fn selected_hdl_port_and_multiline_instance() {
     assert_eq!(code(&result), 0, "{}", err(&result));
     let requests = gateway.join().unwrap();
     let wire: Value = serde_json::from_str(requests[1].split_once("\r\n\r\n").unwrap().1).unwrap();
-    let content = |id: &str| {
-        wire["messages"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|m| m["tool_call_id"].as_str() == Some(id))
-            .unwrap()["content"]
-            .as_str()
-            .unwrap()
-    };
+    let content = |id| tool_content(&wire, id);
     assert_eq!(
         serde_json::from_str::<Value>(content("sv")).unwrap()["source"],
         "Child u(\n    .clk(a));"
@@ -148,5 +150,136 @@ fn selected_hdl_port_and_multiline_instance() {
         .lines()
         .any(|line| line.starts_with('-') && line.contains("WIDTH")));
     assert_eq!(fs::read_to_string(src.join("legacy.v")).unwrap(), legacy);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+#[ignore = "requires ast-grep and AHI_SYSTEMVERILOG_GRAMMAR pointing to a built SystemVerilog parser"]
+fn systemverilog_grammar_searches_scoped_assignments_and_system_tasks() {
+    let assignment = json!({
+        "language": "systemverilog", "path": "src", "glob": "*.sv",
+        "pattern": "module m; assign $DST = $SRC; endmodule",
+        "selector": "continuous_assign", "inside": "module_declaration"
+    });
+    let mut preview = assignment.clone();
+    preview["kind"] = json!("structural");
+    preview["replacement"] = json!("assign $DST = ~$SRC;");
+    let task = json!({
+        "language": "verilog", "path": "src",
+        "pattern": "module m; initial $display($VALUE); endmodule", "selector": "system_tf_call"
+    });
+    let (url, gateway) = loopback(tool_round(
+        &[
+            (
+                "declaration",
+                "search_code",
+                json!({
+                    "language": "systemverilog", "path": "src", "pattern": "typedef enum {RUN, STOP} $TYPE;"
+                }),
+            ),
+            ("assignment", "search_code", assignment),
+            ("task", "search_code", task),
+            (
+                "literal_system_task",
+                "preview_replacement",
+                json!({
+                    "path": "src", "language": "systemverilog", "kind": "structural",
+                    "metavariable_prefix": "µ", "selector": "system_tf_call",
+                    "pattern": "module m; initial $DISPLAY(_Q, aQ, µVALUE); endmodule",
+                    "replacement": "$REPORT(aQ, _Q, µVALUE)"
+                }),
+            ),
+            ("preview", "preview_replacement", preview),
+        ],
+        "done",
+    ));
+    let dir = fixture(&url);
+    let source = concat!(
+        "interface wiring(input wire d); wire q; assign q = d; endinterface\n",
+        "module control(input wire d, output wire q);\n",
+        "  /* 🌱é */ assign q = d;\n",
+        "  // assign q = d;\n",
+        "endmodule\n",
+        "typedef enum {RUN, STOP} state_t;\n",
+    );
+    let src = dir.join("work/src");
+    fs::write(src.join("control.sv"), source).unwrap();
+    fs::write(src.join("ignored.sv"), source).unwrap();
+    fs::write(src.join(".gitignore"), "ignored.sv\n").unwrap();
+    fs::write(dir.join("work/outside.sv"), source).unwrap();
+    fs::write(
+        src.join("tasks.v"),
+        concat!(
+            "module tasks(input wire d);\n",
+            "  initial $write(d);\n",
+            "  initial $display(d);\n",
+            "  initial $DISPLAY(_Q, aQ, d);\n",
+            "  initial $DISPLAY(q, aQ, d);\n",
+            "  initial $DISPLAY(_Q, q, d);\n",
+            "  initial $OTHER(_Q, aQ, d);\n",
+            "endmodule\n",
+        ),
+    )
+    .unwrap();
+    let policy = dir.join("ops/hardware.yaml");
+    fs::write(&policy, "version: 2\ndefault_mode: read\nmodes:\n  read:\n    allow:\n      files:\n        - {tools: [search_code, preview_replacement], paths: [src]}\n").unwrap();
+    let result = exec(
+        &dir,
+        &[
+            "-p",
+            "inspect hardware",
+            "--tools",
+            policy.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(code(&result), 0, "{}", err(&result));
+    let requests = gateway.join().unwrap();
+    let wire: Value = serde_json::from_str(requests[1].split_once("\r\n\r\n").unwrap().1).unwrap();
+    let row = |id| {
+        let content = tool_content(&wire, id);
+        serde_json::from_str::<Value>(content).unwrap_or_else(|_| panic!("{id}: {content}"))
+    };
+    assert_eq!(
+        row("declaration"),
+        json!({
+            "path": "src/control.sv", "source": "typedef enum {RUN, STOP} state_t;", "start": [6, 1], "end": [6, 34]
+        })
+    );
+    assert_eq!(
+        row("assignment"),
+        json!({
+            "path": "src/control.sv", "source": "assign q = d;", "start": [3, 13], "end": [3, 26]
+        })
+    );
+    assert_eq!(
+        row("task"),
+        json!({
+            "path": "src/tasks.v", "source": "$display(d)", "start": [3, 11], "end": [3, 22]
+        })
+    );
+    let task_diff = tool_content(&wire, "literal_system_task");
+    let changed_tasks: Vec<_> = task_diff
+        .lines()
+        .filter(|line| line.starts_with("+ ") || line.starts_with("- "))
+        .collect();
+    assert_eq!(
+        changed_tasks,
+        [
+            "-  initial $DISPLAY(_Q, aQ, d);",
+            "+  initial $REPORT(aQ, _Q, d);"
+        ],
+        "{task_diff}"
+    );
+    let diff = tool_content(&wire, "preview");
+    let edits: Vec<_> = diff
+        .lines()
+        .filter(|line| line.starts_with("+ ") || line.starts_with("- "))
+        .collect();
+    assert_eq!(
+        edits,
+        ["-  /* 🌱é */ assign q = d;", "+  /* 🌱é */ assign q = ~d;"],
+        "{diff}"
+    );
+    assert_eq!(fs::read_to_string(src.join("control.sv")).unwrap(), source);
     fs::remove_dir_all(dir).unwrap();
 }
