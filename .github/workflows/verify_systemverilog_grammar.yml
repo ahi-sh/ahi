@@ -1,0 +1,97 @@
+name: Verify released SystemVerilog grammar
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [verify/systemverilog-grammar-installation]
+
+permissions:
+  contents: read
+
+jobs:
+  search:
+    name: Released grammar search (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            shell: bash
+            platform: linux
+            digest: 4d3ff07dc2a1fd5de4a264f6bd56d8d44195cf44a9639f717837f356dd709107
+          - os: windows-2025
+            shell: msys2 {0}
+            platform: windows
+            digest: b0f75154e1b70df5b24ddfb9a62c974aba33d52538e9235bec6e5405b7745572
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9
+        with:
+          enable-cache: false
+
+      - name: Install Linux build tools
+        if: runner.os == 'Linux'
+        run: sudo apt-get install -y git build-essential
+
+      - name: Install Windows UCRT64 build tools
+        if: runner.os == 'Windows'
+        uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c
+        with:
+          msystem: UCRT64
+          path-type: inherit
+          update: true
+          install: git make mingw-w64-ucrt-x86_64-gcc
+
+      - name: Build the documented grammar and run the released search_code tool
+        shell: ${{ matrix.shell }}
+        env:
+          ARCHIVE_DIGEST: ${{ matrix.digest }}
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          probe="$PWD/scripts/verify_released_grammar.py"
+          cd "$(mktemp -d)"
+          archive="ahi-0.36.0-${PLATFORM}-x86_64.tar.gz"
+          curl --fail --location --retry 3 --output "$archive" "https://github.com/ahi-sh/ahi/releases/download/v0.36.0/$archive"
+          echo "$ARCHIVE_DIGEST  $archive" | sha256sum --check
+          tar -xzf "$archive"
+          uv tool install ast-grep-cli@latest
+          tool_bin="$(uv tool dir --bin | tr -d '\r')"
+          case "$PLATFORM" in
+            windows)
+              binary="$PWD/ahi.exe"
+              tool_bin="$(cygpath -u "$tool_bin")"
+              heading="Build on Windows x64"
+              gcc --version
+              ;;
+            linux)
+              binary="$PWD/ahi"
+              heading="Build on Linux"
+              cc --version
+              ;;
+          esac
+          export PATH="$tool_bin:$PATH"
+          uname -sm
+          git --version
+          make --version
+          ast-grep --version
+          "$binary" tools setup > guide.md
+          extract_commands() {
+            awk -v heading="$1" '
+              index($0, heading) == 1 { found = 1 }
+              found && /^```sh/ { block = 1; next }
+              block && /^```/ { complete = 1; exit }
+              block { sub(/\r$/, ""); print }
+              END { if (!complete) exit 1 }
+            ' guide.md
+          }
+          extract_commands "From a build directory" > build-grammar.sh
+          extract_commands "$heading" >> build-grammar.sh
+          cat build-grammar.sh
+          source ./build-grammar.sh
+          uv run --offline --no-project "$probe" --binary "$binary"
