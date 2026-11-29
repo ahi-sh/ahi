@@ -94,9 +94,15 @@ impl LoopbackSsh {
 }
 
 fn run_session(dir: &Path, client: &Path, policy: &Path) -> Output {
+    command_session(dir, client, policy).output().unwrap()
+}
+
+fn command_session(dir: &Path, client: &Path, policy: &Path) -> Command {
     let mut path = vec![client.join("bin")];
     path.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
-    ahi(dir)
+    let mut command = ahi(dir);
+    command
+        .env_remove("AHI_COMMAND_DIAGNOSTIC_LOGS")
         .env("PATH", std::env::join_paths(path).unwrap())
         .args([
             "exec",
@@ -109,9 +115,8 @@ fn run_session(dir: &Path, client: &Path, policy: &Path) -> Output {
         ])
         .arg(policy)
         .arg("--format")
-        .arg("json")
-        .output()
-        .unwrap()
+        .arg("json");
+    command
 }
 
 #[test]
@@ -450,3 +455,6 @@ fn command_target_rejects_invalid_registries_before_model_contact() {
     );
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[path = "ssh_diagnostics.rs"]
+mod diagnostics;

@@ -24,6 +24,15 @@ pub(crate) struct Target {
     #[serde(default = "default_port")]
     port: NonZeroU16,
     directory: String,
+    #[serde(default)]
+    pub(super) source_mapping: Option<SourceMapping>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(super) struct SourceMapping {
+    pub(super) local_directory: std::path::PathBuf,
+    pub(super) files: Vec<String>,
 }
 
 fn default_port() -> NonZeroU16 {
@@ -107,6 +116,17 @@ impl Target {
                 .directory
                 .split('/')
                 .any(|part| matches!(part, "." | ".."))
+            && self.source_mapping.as_ref().is_none_or(|mapping| {
+                mapping.local_directory.is_absolute()
+                    && !mapping.files.is_empty()
+                    && mapping.files.len() <= 32
+                    && mapping.files.iter().all(|path| {
+                        !path.is_empty()
+                            && path.len() <= 1024
+                            && crate::tool_policy::normalize_relative_path(path).as_deref()
+                                == Some(path)
+                    })
+            })
     }
 
     pub(super) fn directory(&self, relative: &str) -> String {
@@ -138,7 +158,32 @@ impl Target {
         let directory = self.directory(relative);
         let directory = shlex::try_quote(&directory).expect("validated SSH directory");
         let words = shlex::try_join(argv.iter().map(String::as_str)).expect("validated SSH argv");
-        let remote = format!("cd {directory} && exec {words}");
+        self.transport(executable, format!("cd {directory} && exec {words}"))
+    }
+
+    pub(super) fn diagnostic_command(
+        &self,
+        executable: &Path,
+        relative: &str,
+        argv: &[String],
+        files: &[String],
+        timeout: u64,
+    ) -> Vec<String> {
+        let request = serde_json::json!({"argv":argv,"checkout":self.directory,"directory":relative,"files":files,"timeout":timeout}).to_string();
+        let args = [
+            "/usr/bin/python3",
+            "-I",
+            "-S",
+            "-B",
+            "-c",
+            include_str!("remote_diagnostics.py"),
+            &request,
+        ];
+        let words = shlex::try_join(args).expect("diagnostics adapter and JSON do not contain NUL");
+        self.transport(executable, format!("exec {words}"))
+    }
+
+    fn transport(&self, executable: &Path, remote: String) -> Vec<String> {
         let mut transport = vec![executable.to_string_lossy().into_owned()];
         transport.extend(
             [
@@ -166,5 +211,24 @@ impl Target {
             remote,
         ]);
         transport
+    }
+}
+
+pub(super) fn transport_failure(error: super::run_command::RunError) -> super::ToolFailure {
+    if !error.ran {
+        return error.into();
+    }
+    let message = match error.message {
+        super::run_command::CANCELLED => {
+            "SSH client cancelled. The remote command outcome is unknown."
+        }
+        super::run_command::TIMED_OUT => {
+            "SSH client timed out. The remote command outcome is unknown."
+        }
+        _ => "SSH client interrupted. The remote command outcome is unknown.",
+    };
+    super::ToolFailure {
+        message: message.into(),
+        ran: None,
     }
 }

@@ -40,6 +40,7 @@ mod load_skill;
 
 pub(crate) use load_skill::SkillReport;
 pub(crate) mod read_file;
+mod remote_diagnostics;
 mod run_command;
 mod search_files;
 pub(crate) mod ssh_target;
@@ -586,7 +587,7 @@ pub(super) fn schemas(
                     properties["argv"] = json!({"type":"array", "items":{"type":"string"}, "minItems":1, "description":"Program and arguments, one element each"});
                 }
                 if !commands.ssh_targets.is_empty() {
-                    description.push_str(" For SSH, supply a saved target and argv. Path is relative to its checkout. Diagnostics require the execution host.");
+                    description.push_str(" For SSH, supply a saved target and argv. Path is relative to its checkout. Include diagnostics:{} to report the remote child process outcome.");
                     properties["target"] = json!({"type":"string","enum":commands.ssh_targets});
                 }
                 if !commands.scripts.is_empty() {
@@ -906,8 +907,8 @@ pub(super) fn prepare_with_targets(
                 Some(secs) => secs.min(run_command::MAX_TIMEOUT_SECS),
             };
             let ssh = if let Some(name) = raw.target {
-                if scoped || raw.diagnostics.is_some() {
-                    return Err("SSH targets take argv, path and timeout only");
+                if scoped {
+                    return Err("SSH targets require an argv command");
                 }
                 if argv[0].starts_with('-') {
                     return Err("an SSH executable cannot start with a dash");
@@ -1171,48 +1172,68 @@ pub(super) fn execute(
             diagnostics,
         } => {
             let ssh = call.ssh();
-            let cwd = workspace
-                .resolve(if ssh.is_some() { "" } else { &call.path })
-                .map_err(|message| ToolFailure {
-                    message: message.into(),
-                    ran: Some(false),
-                })?;
-            let resolved;
-            let command = if let Some(destination) = ssh {
-                let program = helpers::analysis_program(workspace.root(), "ssh")
-                    .ok_or("cannot find an operator-installed SSH client")?;
-                resolved = destination.endpoint.command(&program, &call.path, argv);
-                &resolved
-            } else if matches!(call.arguments, Arguments::SkillCommand { .. }) {
-                let skill = skills
-                    .get(&argv[0])
-                    .ok_or("no valid skill with that scoped ID is installed")?;
-                let program = crate::skills::script_program(skill, &argv[1])?;
-                resolved = std::iter::once(program)
-                    .chain(argv[2..].iter().cloned())
-                    .collect::<Vec<_>>();
-                &resolved
-            } else {
-                argv
-            };
-            let agent_environment;
-            let toolchain_env = if ssh.is_some() {
-                agent_environment = [String::from("SSH_AUTH_SOCK")];
-                &agent_environment[..]
-            } else {
-                toolchain_env
-            };
-            let (content, report, output) = run_command::run(
-                command,
-                &cwd,
-                *timeout_secs,
-                toolchain_env,
-                diagnostics
-                    .as_ref()
-                    .map(|request| (request, workspace.cache.as_path())),
-                cancel,
-                command_update,
-            )?;
+            let (content, report, output) =
+                if let (Some(destination), Some(request)) = (ssh, diagnostics) {
+                    remote_diagnostics::run(
+                        call,
+                        workspace,
+                        destination,
+                        request,
+                        *timeout_secs,
+                        cancel,
+                        command_update,
+                    )?
+                } else {
+                    let cwd = workspace
+                        .resolve(if ssh.is_some() { "" } else { &call.path })
+                        .map_err(|message| ToolFailure {
+                            message: message.into(),
+                            ran: Some(false),
+                        })?;
+                    let resolved;
+                    let command = if let Some(destination) = ssh {
+                        let program = helpers::analysis_program(workspace.root(), "ssh")
+                            .ok_or("cannot find an operator-installed SSH client")?;
+                        resolved = destination.endpoint.command(&program, &call.path, argv);
+                        &resolved
+                    } else if matches!(call.arguments, Arguments::SkillCommand { .. }) {
+                        let skill = skills
+                            .get(&argv[0])
+                            .ok_or("no valid skill with that scoped ID is installed")?;
+                        let program = crate::skills::script_program(skill, &argv[1])?;
+                        resolved = std::iter::once(program)
+                            .chain(argv[2..].iter().cloned())
+                            .collect::<Vec<_>>();
+                        &resolved
+                    } else {
+                        argv
+                    };
+                    let agent_environment;
+                    let toolchain_env = if ssh.is_some() {
+                        agent_environment = [String::from("SSH_AUTH_SOCK")];
+                        &agent_environment[..]
+                    } else {
+                        toolchain_env
+                    };
+                    run_command::run(
+                        command,
+                        &cwd,
+                        *timeout_secs,
+                        toolchain_env,
+                        diagnostics
+                            .as_ref()
+                            .map(|request| (request, workspace.cache.as_path())),
+                        cancel,
+                        command_update,
+                    )
+                    .map_err(|error| {
+                        if ssh.is_some() {
+                            ssh_target::transport_failure(error)
+                        } else {
+                            error.into()
+                        }
+                    })?
+                };
             Ok(Executed {
                 content,
                 detail: Some(ToolDetail::Command {

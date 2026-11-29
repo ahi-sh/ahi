@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
@@ -50,6 +51,22 @@ impl Capture {
         }
         let directory = builder.prefix("command-").tempdir_in(base)?;
         Ok(Self { directory })
+    }
+
+    pub(super) fn keep_partial(self) -> Option<Value> {
+        let stdout = self.directory.path().join("stdout.log");
+        let stderr = self.directory.path().join("stderr.log");
+        if [&stdout, &stderr]
+            .into_iter()
+            .any(|path| path.metadata().is_ok_and(|m| m.len() > 0))
+        {
+            let _ = self.directory.keep();
+            Some(
+                json!({"stdout":stdout,"stderr":stderr,"complete":false,"location":"SSH client host"}),
+            )
+        } else {
+            None
+        }
     }
 
     pub(super) fn stream(&self, name: &str) -> io::Result<File> {
@@ -126,9 +143,25 @@ fn sensitive_values(argv: &[String]) -> Vec<String> {
 }
 
 fn scrub_text(value: &mut String, credentials: &[String]) {
-    for credential in credentials {
-        if value.contains(credential) {
-            *value = value.replace(credential, "[redacted]");
+    if !credentials.iter().any(|secret| value.contains(secret)) {
+        return;
+    }
+    let input = std::mem::take(value);
+    let mut remaining = input.as_str();
+    while !remaining.is_empty() {
+        if let Some(rest) = remaining.strip_prefix("[redacted]") {
+            value.push_str("[redacted]");
+            remaining = rest;
+        } else if let Some(rest) = credentials
+            .iter()
+            .find_map(|secret| remaining.strip_prefix(secret))
+        {
+            value.push_str("[redacted]");
+            remaining = rest;
+        } else {
+            let ch = remaining.chars().next().unwrap();
+            value.push(ch);
+            remaining = &remaining[ch.len_utf8()..];
         }
     }
 }
@@ -160,6 +193,14 @@ static HDL: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(?:\[(\d+)\]\s*)?(FATAL|ERROR|WARNING):\s*(.+)$").unwrap());
 static PANIC: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^thread '([^']+)'(?: \(\d+\))? panicked at (.+?):(\d+):(\d+):?").unwrap()
+});
+static DARWIN_ASSERTION: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^Assertion failed: .+, function .+, file (.+), line (\d+)\.$").unwrap()
+});
+static POSIX_ASSERTION: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^.+?: (.+?):(\d+): .*Assertion .+ failed\.$").unwrap());
+static FPGA_MESSAGE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(ERROR|CRITICAL WARNING|WARNING):\s+\[([^\]]+)\]\s+(.+)$").unwrap()
 });
 static RUST_SPAN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\s*(?:-->|:::)\s+(.+?):(\d+):(\d+)").unwrap());
@@ -253,9 +294,8 @@ fn cargo_message(value: &Value) -> Option<Diagnostic> {
 fn observed_command(line: &str) -> Option<Vec<String>> {
     let tokens = shlex::split(line)?;
     let name = Path::new(tokens.first()?).file_name()?.to_str()?;
-    if tokens.len() < 2
-        || tokens.len() > 128
-        || !EMITTER.is_match(name)
+    if tokens.len() > 128
+        || !(tokens[0].starts_with("./") || (tokens.len() >= 2 && EMITTER.is_match(name)))
         || tokens
             .iter()
             .any(|s| matches!(s.as_str(), "&&" | "||" | "|" | ";" | ">" | "2>"))
@@ -273,8 +313,15 @@ fn scan(
     omitted: &mut bool,
 ) {
     let mut frames = Vec::new();
-    for line in lines.lines() {
-        let line = line.trim();
+    let mut panic_message = false;
+    for original in lines.lines() {
+        let line = original.trim();
+        if std::mem::take(&mut panic_message) && !line.is_empty() && !line.starts_with("note:") {
+            if let Some(panic) = findings.last_mut() {
+                panic.message = sanitize(line).chars().take(2048).collect();
+            }
+            continue;
+        }
         if line.is_empty() {
             continue;
         }
@@ -322,9 +369,12 @@ fn scan(
                 .as_ref()
                 .and_then(cargo_message)
         } else if !frames.is_empty()
-            && line.split_once(':').is_some_and(|(kind, _)| {
-                kind.chars()
-                    .all(|c| c.is_alphanumeric() || matches!(c, '_' | '.'))
+            && !original.starts_with(char::is_whitespace)
+            && line.split(':').next().is_some_and(|kind| {
+                !kind.is_empty()
+                    && kind
+                        .chars()
+                        .all(|c| c.is_alphanumeric() || matches!(c, '_' | '.'))
             })
         {
             let mut item = Diagnostic::new("python", "error", line);
@@ -351,6 +401,18 @@ fn scan(
             let mut item = Diagnostic::new("rust", "error", line);
             item.test = Some(sanitize(&c[1]));
             item.primary = Some(location(&c[2], number(&c[3]), Some(number(&c[4]))));
+            panic_message = findings.len() < 100;
+            Some(item)
+        } else if let Some(c) = DARWIN_ASSERTION
+            .captures(line)
+            .or_else(|| POSIX_ASSERTION.captures(line))
+        {
+            let mut item = Diagnostic::new("C/C++ runtime", "error", line);
+            item.primary = Some(location(&c[1], number(&c[2]), None));
+            Some(item)
+        } else if let Some(c) = FPGA_MESSAGE.captures(line) {
+            let mut item = Diagnostic::new(tool, &c[1], line);
+            item.code = Some(sanitize(&c[2]));
             Some(item)
         } else if let Some(c) = VERILATOR.captures(line).or_else(|| HDL.captures(line)) {
             let (level, code, message) = if line.starts_with('%') {
@@ -365,7 +427,16 @@ fn scan(
             item.code = code;
             Some(item)
         } else if let Some(c) = LOCATION.captures(line) {
-            Some(located(&c, tool, "error"))
+            let item = located(&c, tool, "error");
+            if item.severity == "note" {
+                if let Some(previous) = findings.last_mut().filter(|d| d.related.len() < 24) {
+                    let mut note = item.primary.unwrap_or(Value::Null);
+                    note["message"] = json!(item.message);
+                    previous.related.push(note);
+                    continue;
+                }
+            }
+            Some(item)
         } else if let Some(c) = RUST_ERROR.captures(line) {
             let mut item = Diagnostic::new(tool, &c[1], &c[3]);
             item.code = c.get(2).map(|s| sanitize(s.as_str()));
@@ -391,6 +462,47 @@ fn scan(
     }
 }
 
+#[derive(Default)]
+pub(super) struct OutputWindow {
+    head: Vec<u8>,
+    tail: VecDeque<u8>,
+    abbreviated: bool,
+}
+
+impl OutputWindow {
+    pub(super) fn push(&mut self, data: &[u8]) {
+        let half = super::run_command::MAX_STREAM_BYTES / 2;
+        let head_count = data.len().min(half - self.head.len());
+        self.head.extend_from_slice(&data[..head_count]);
+        let rest = &data[head_count..];
+        let excess = (self.tail.len() + rest.len()).saturating_sub(half);
+        self.abbreviated |= excess > 0;
+        self.tail.drain(..excess.min(self.tail.len()));
+        self.tail.extend(&rest[rest.len().saturating_sub(half)..]);
+    }
+
+    pub(super) fn finish(mut self) -> (Vec<u8>, bool) {
+        if self.abbreviated {
+            join_complete_lines(&mut self.head, self.tail.make_contiguous());
+        } else {
+            self.head.extend(self.tail);
+        }
+        (self.head, self.abbreviated)
+    }
+}
+
+// A partial line on either side of an omitted range can look like a valid source location.
+fn join_complete_lines(head: &mut Vec<u8>, tail: &[u8]) {
+    head.truncate(
+        head.iter()
+            .rposition(|byte| *byte == b'\n')
+            .map_or(0, |i| i + 1),
+    );
+    if let Some(start) = tail.iter().position(|byte| *byte == b'\n') {
+        head.extend_from_slice(&tail[start + 1..]);
+    }
+}
+
 fn read_log(path: &Path) -> io::Result<(String, bool)> {
     const WINDOW: u64 = 1024 * 1024;
     let mut file = File::open(path)?;
@@ -399,14 +511,10 @@ fn read_log(path: &Path) -> io::Result<(String, bool)> {
     let cut = size > 2 * WINDOW;
     if cut {
         file.by_ref().take(WINDOW).read_to_end(&mut bytes)?;
-        bytes.truncate(bytes.iter().rposition(|byte| *byte == b'\n').unwrap_or(0));
-        bytes.push(b'\n');
         file.seek(SeekFrom::End(-(WINDOW as i64)))?;
         let mut tail = Vec::new();
         file.read_to_end(&mut tail)?;
-        if let Some(start) = tail.iter().position(|byte| *byte == b'\n') {
-            bytes.extend_from_slice(&tail[start + 1..]);
-        }
+        join_complete_lines(&mut bytes, &tail);
     } else {
         file.read_to_end(&mut bytes)?;
     }
@@ -427,6 +535,25 @@ pub(super) fn report(
     cwd: &Path,
     exit: Option<i32>,
     streams: super::run_command::CommandOutput,
+) -> io::Result<String> {
+    #[cfg(unix)]
+    let host = rustix::system::uname()
+        .nodename()
+        .to_string_lossy()
+        .into_owned();
+    #[cfg(not(unix))]
+    let host = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "unknown".into());
+    report_at(capture, request, argv, cwd, exit, streams, &host)
+}
+
+pub(super) fn report_at(
+    capture: Option<Capture>,
+    request: &Request,
+    argv: &[String],
+    cwd: &Path,
+    exit: Option<i32>,
+    streams: super::run_command::CommandOutput,
+    execution_host: &str,
 ) -> io::Result<String> {
     let (out, err, mut omitted, raw) = if let Some(capture) = capture {
         let stdout = capture.directory.path().join("stdout.log");
@@ -466,6 +593,9 @@ pub(super) fn report(
         if !wrapper {
             break;
         }
+        if item.tool != producer {
+            continue;
+        }
         let Some(path) = item.primary.as_ref().and_then(|p| p["path"].as_str()) else {
             continue;
         };
@@ -481,14 +611,7 @@ pub(super) fn report(
         }
     }
     let table: Vec<_> = commands.iter().enumerate().map(|(id,args)| json!({"id":id,"argv":redact_argv(args),"evidence":if id>0 {"printed invocation"} else if wrapper {"requested wrapper"} else {"requested invocation"}})).collect();
-    #[cfg(unix)]
-    let host = rustix::system::uname()
-        .nodename()
-        .to_string_lossy()
-        .into_owned();
-    #[cfg(not(unix))]
-    let host = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "unknown".into());
-    let mut result = json!({"diagnostics":[],"commands":table,"execution_host":host,"cwd":cwd,"selected_target":request.target.as_deref().map(sanitize),"exit_code":exit,
+    let mut result = json!({"diagnostics":[],"commands":table,"execution_host":execution_host,"cwd":cwd,"selected_target":request.target.as_deref().map(sanitize),"exit_code":exit,
         "outcome":if exit == Some(0) {"success"} else {"command failed"},
         "raw_output":raw,"abbreviated":omitted});
     if findings.is_empty() && exit != Some(0) {
@@ -505,24 +628,12 @@ pub(super) fn report(
             .map(|line| sanitize(line).chars().take(512).collect::<String>())
             .collect::<Vec<_>>());
     }
-    let mut used = result.to_string().len();
-    let mut items = Vec::new();
-    for item in findings {
-        let value = serde_json::to_value(item)?;
-        used += value.to_string().len() + 1;
-        if used > super::search_files::MAX_OUTPUT_BYTES - 64 {
-            result["abbreviated"] = json!(true);
-            break;
-        }
-        items.push(value);
-    }
-    result["diagnostics"] = Value::Array(items);
     let values: Vec<_> = commands
         .iter()
         .flat_map(|args| sensitive_values(args))
         .collect();
     if !values.is_empty() {
-        scrub(&mut result["diagnostics"], &values);
+        scrub(&mut result["selected_target"], &values);
         if let Some(excerpt) = result.get_mut("output_excerpt") {
             scrub(excerpt, &values);
         }
@@ -531,6 +642,32 @@ pub(super) fn report(
                 scrub(&mut command["argv"], &values);
             }
         }
+    }
+    if result.to_string().len() > super::search_files::MAX_OUTPUT_BYTES - 256 {
+        if let Some(commands) = result["commands"].as_array_mut() {
+            for command in commands {
+                command["argv"] = Value::Null;
+            }
+        }
+        result["abbreviated"] = json!(true);
+    }
+    let mut used = result.to_string().len();
+    let mut items = Vec::new();
+    for item in findings {
+        let mut value = serde_json::to_value(item)?;
+        if !values.is_empty() {
+            scrub(&mut value, &values);
+        }
+        used += value.to_string().len() + 1;
+        if used > super::search_files::MAX_OUTPUT_BYTES - 256 {
+            result["abbreviated"] = json!(true);
+            break;
+        }
+        items.push(value);
+    }
+    result["diagnostics"] = Value::Array(items);
+    if result["abbreviated"] == true && result["raw_output"].is_null() {
+        result["full_output"] = json!("Set AHI_COMMAND_DIAGNOSTIC_LOGS=1 on the executing ahi process before rerunning to retain both raw streams.");
     }
     Ok(result.to_string())
 }

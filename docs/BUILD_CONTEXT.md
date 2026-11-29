@@ -89,7 +89,7 @@ To inspect compiler evidence on that host, install the same ahi version there an
 {"target":"firmware","argv":["ahi","tools","inspect-build-context","{\"language\":\"c\",\"source\":\"src/main.c\",\"select\":\"obj/device/main.o\",\"header\":\"platform.h\",\"dependency_file\":\"obj/device/main.d\",\"include_trace_file\":\"obj/device/main.includes\"}"]}
 ```
 
-## Read local build diagnostics
+## Read build and test diagnostics
 
 Request structured output for one authorized local command by adding `diagnostics` to its arguments.
 
@@ -99,4 +99,24 @@ Request structured output for one authorized local command by adding `diagnostic
 
 The report includes the executing host, working directory, requested command and exit status. A printed compiler command can be recorded as a possible source of a diagnostic. A failing test after a successful compile remains attributed to the requested build command when the output lacks evidence of the failing subprocess.
 
-By default the parser reads the bounded stdout and stderr captures. Set `AHI_COMMAND_DIAGNOSTIC_LOGS=1` on the executing ahi process to retain full raw streams as owner-only files under its cache. The raw files contain the original bytes. Recognized credentials are masked in the structured report. SSH calls currently return ordinary command output. Structured diagnostics for remote builds remain open in issue #155.
+A failure can include a compiler code and related spans, a traceback, a test name, a linker symbol, or a simulation time and instance path. Paths in diagnostics are reported as the producing command supplied them. Interpret relative paths under the reported `cwd`. For unfamiliar output, inspect the exit status and failure excerpt. Each run builds a fresh report. Correct the failure and rerun the same approved argument vector in the same directory to verify recovery.
+
+The default capture retains the beginning and end of each abbreviated stream. For complete logs, set `AHI_COMMAND_DIAGNOSTIC_LOGS=1` on the ahi process running the turn before starting the command. `raw_output` gives the paths of owner-only stdout and stderr files in that host's ahi cache. Raw files retain original bytes, including credentials printed by the program. Masking applies to structured diagnostics and command records. Session history can contain the original tool request. Supply credentials through the command environment or the build host’s credential store.
+
+### Run the same check over SSH
+
+Add a saved SSH target to the same `run_command` call. The top-level `target` selects an endpoint. The optional `diagnostics.target` records the build target or HDL top.
+
+```json
+{"target":"firmware","path":"board","argv":["make","test"],"diagnostics":{"target":"controller"}}
+```
+
+The SSH target needs a POSIX host with `/usr/bin/python3`. The adapter starts the approved argv and reports its actual hostname, working directory and child exit status. A remote build can exit 255. A failed SSH connection has no confirmed build status. The model sees the remote program's diagnostics. Full raw logs, when enabled, reside on the SSH client host. On an interruption, ahi reports the remote status as unconfirmed. If any child output arrived, opt-in capture retains those partial streams and identifies them as incomplete.
+
+To make local source locations available, add a `source_mapping` to the saved target in `ssh-targets.json`. Set its local directory to the absolute workspace root and list up to 32 source paths relative to the checkout. The adapter compares regular files up to 2 MiB using SHA-256.
+
+```json
+{"local_directory":"/work/controller","files":["board/src/main.c","board/src/io.c"]}
+```
+
+The result offers a `verified_local_path` only for a listed regular file whose SHA-256 digest matches on the remote host immediately before and after the command and in the local checkout at inspection time. Missing files, changed contents and unverified paths keep their original remote locations.

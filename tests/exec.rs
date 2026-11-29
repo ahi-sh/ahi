@@ -18,6 +18,9 @@ mod fixture_directory;
 mod build_context;
 #[path = "exec/code_search.rs"]
 mod code_search;
+#[cfg(unix)]
+#[path = "exec/command_diagnostics.rs"]
+mod command_diagnostics;
 #[path = "exec/hdl_search.rs"]
 mod hdl_search;
 #[path = "exec/navigation_compiled.rs"]
