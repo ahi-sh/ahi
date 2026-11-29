@@ -5,49 +5,31 @@
 //! are outside this guarantee. The caller selects a trusted root and enforces
 //! its own path-based exclusions.
 
-use std::ffi::CString;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path};
 
-#[cfg(target_os = "linux")]
-mod flags {
-    pub const DIRECTORY: i32 = 0o200000;
-    pub const NOFOLLOW: i32 = 0o400000;
-    pub const CLOEXEC: i32 = 0o2000000;
-    pub const NONBLOCK: i32 = 0o4000;
-}
-#[cfg(target_os = "macos")]
-mod flags {
-    pub const DIRECTORY: i32 = 0x100000;
-    pub const NOFOLLOW: i32 = 0x100;
-    pub const CLOEXEC: i32 = 0x1000000;
-    pub const NONBLOCK: i32 = 0x4;
-}
+use rustix::fs::{open, openat, Mode, OFlags};
+
+const READ_FLAGS: OFlags = OFlags::RDONLY
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::CLOEXEC);
+const DIRECTORY_FLAGS: OFlags = READ_FLAGS.union(OFlags::DIRECTORY);
 
 #[cfg(test)]
 mod tests;
 
-extern "C" {
-    fn openat(dirfd: i32, path: *const std::ffi::c_char, flags: i32, ...) -> i32;
-}
-
 /// An owned directory descriptor anchoring descendant reads.
 #[derive(Debug)]
-pub struct Directory(File);
+pub struct Directory(OwnedFd);
 
 impl Directory {
     /// Open a trusted root. The final component must not be a symbolic link.
     /// Ancestors of this root must be established by the caller.
     pub fn open(root: &Path) -> io::Result<Self> {
-        OpenOptions::new()
-            .read(true)
-            .custom_flags(flags::DIRECTORY | flags::NOFOLLOW | flags::CLOEXEC)
-            .open(root)
-            .map(Self)
+        Ok(Self(open(root, DIRECTORY_FLAGS, Mode::empty())?))
     }
 
     /// Open a descendant for reading, refusing symlinks at every component.
@@ -65,42 +47,30 @@ impl Directory {
                         "expected a relative descendant path",
                     ));
                 };
-                CString::new(name.as_bytes())
-                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in path"))
+                if name.as_bytes().contains(&0) {
+                    return Err(io::Error::new(io::ErrorKind::InvalidInput, "NUL in path"));
+                }
+                Ok(name)
             })
             .collect::<io::Result<_>>()?;
-        if names.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "file path is empty",
-            ));
-        }
+        let (file_name, ancestors) = names
+            .split_last()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "file path is empty"))?;
         let mut parent = None;
-        for (index, name) in names.iter().enumerate() {
-            let directory: &File = parent.as_ref().unwrap_or(&self.0);
-            let last = index + 1 == names.len();
-            let flags = flags::NOFOLLOW
-                | flags::CLOEXEC
-                | if last {
-                    flags::NONBLOCK
-                } else {
-                    flags::DIRECTORY
-                };
-            // SAFETY: directory owns a live descriptor for this call; name is
-            // NUL-terminated and lives through the call. Flags open read-only
-            // and never include O_CREAT, so no variadic mode argument is used.
-            let fd = unsafe { openat(directory.as_raw_fd(), name.as_ptr(), flags) };
-            if fd < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            // SAFETY: successful openat returned a new, owned descriptor.
-            // It is transferred exactly once to File, which closes it on drop.
-            let file = unsafe { File::from_raw_fd(fd) };
-            if last {
-                return Ok(file);
-            }
-            parent = Some(file);
+        for &name in ancestors {
+            parent = Some(openat(
+                parent.as_ref().unwrap_or(&self.0),
+                name,
+                DIRECTORY_FLAGS,
+                Mode::empty(),
+            )?);
         }
-        unreachable!("nonempty component list returns on its final component")
+        Ok(openat(
+            parent.as_ref().unwrap_or(&self.0),
+            *file_name,
+            READ_FLAGS | OFlags::NONBLOCK,
+            Mode::empty(),
+        )?
+        .into())
     }
 }

@@ -34,9 +34,9 @@ replacement does not block before regular-file validation. `O_CLOEXEC` prevents
 descriptor inheritance on exec. Owned standard File values close descriptors;
 Workspace obtains metadata from that handle before either tool reads it.
 
-There are no new registry dependencies, handwritten stat layouts, custom readdir
-implementation, or unsafe blocks in the main crate. Other platforms use pathname
-opening behind the same shared checks. Platform guarantees are not identical.
+The `rustix` filesystem interface supplies the open flags for the target OS and
+CPU. Linux ARM64 and x86-64 use different values for `O_DIRECTORY` and
+`O_NOFOLLOW`. Other platforms use pathname opening behind the shared checks.
 
 ## Deliberate limits
 

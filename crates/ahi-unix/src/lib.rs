@@ -4,8 +4,8 @@
 //! peer, and descriptor-relative file opening on macOS and Linux.
 //!
 //! This in-repo crate exists so `ahi` itself can keep `unsafe_code = "forbid"`:
-//! it declares each libc function it calls and has no dependencies, the same
-//! shape as `ahi-win32`. On other platforms it compiles to stubs: nothing is
+//! directory operations use rustix and the remaining Unix calls use libc
+//! declarations in this crate. On non-Unix platforms it compiles to stubs: nothing is
 //! watched, nothing is received, and the group kill reports that it did
 //! nothing, so the caller falls back to killing the one child it owns.
 //!

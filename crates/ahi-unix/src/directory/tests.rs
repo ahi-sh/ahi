@@ -1,4 +1,5 @@
 use super::*;
+use std::ffi::CString;
 use std::process::Command;
 use std::time::{Duration, Instant};
 

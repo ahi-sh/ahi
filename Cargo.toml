@@ -41,7 +41,7 @@ ratatui-core = { version = "=0.1.2", default-features = false, features = ["std"
 ratatui-crossterm = { version = "=0.1.2", default-features = false, features = ["crossterm_0_29", "underline-color"] }
 ahi-widgets = { path = "crates/ahi-widgets", version = "=0.1.1" }
 # In-repo POSIX signal and process-group calls; stubs on other platforms.
-ahi-unix = { path = "crates/ahi-unix", version = "=0.4.0" }
+ahi-unix = { path = "crates/ahi-unix", version = "=0.4.1" }
 proc-macro2 = { version = "=1.0.107", features = ["span-locations"] }
 regex = "=1.13.2"
 serde = { version = "=1.0.229", features = ["derive"] }
