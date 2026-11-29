@@ -216,9 +216,9 @@ enum Command {
         #[command(subcommand)]
         command: SessionCommand,
     },
-    /// Show chat tool policies, examples, and source analyzer setup instructions.
+    /// Show chat tool policies, examples, and installation instructions.
     ///
-    /// `ahi tools setup` prints the bundled analyzer installation guide.
+    /// `ahi tools setup` prints the bundled guide to source analyzers, build tools, and SSH.
     /// `ahi tools init` prints a policy and writes it only with --write.
     /// The active execution mode and its policy determine which tools a chat can use.
     Tools {
@@ -423,7 +423,7 @@ enum HooksCommand {
 
 #[derive(Subcommand)]
 enum ToolsCommand {
-    /// Print offline installation and verification instructions for source analysis tools.
+    /// Print offline installation and verification instructions for source analyzers, build tools, and SSH.
     Setup,
     /// Print build context as JSON from scoped evidence in the current checkout.
     InspectBuildContext {
