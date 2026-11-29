@@ -7,8 +7,8 @@ use serde_json::json;
 use super::helpers::{analysis, analysis_program, Workspace};
 use super::symbol_lookup::{Operation, Query};
 
-const UNAVAILABLE: &str =
-    "Python analysis unavailable: Jedi must be installed in the operator Python 3 environment";
+const TY_UNAVAILABLE: &str =
+    "Python analysis unavailable: place the ty executable on the operator PATH outside the repository";
 
 pub(super) fn run(
     workspace: &Workspace,
@@ -16,9 +16,10 @@ pub(super) fn run(
     query: &Query,
     cancel: &AtomicBool,
 ) -> Result<String, &'static str> {
+    let ty = analysis_program(workspace.root(), "ty").ok_or(TY_UNAVAILABLE)?;
     let program = analysis_program(workspace.root(), "python3")
         .or_else(|| analysis_program(workspace.root(), "python"))
-        .ok_or(UNAVAILABLE)?;
+        .ok_or("Python analysis unavailable: place a Python 3 interpreter on the operator PATH outside the repository")?;
     let private = analysis::temporary_directory(workspace.root())?;
     let allowed = analysis::snapshot(
         workspace,
@@ -44,8 +45,10 @@ pub(super) fn run(
         .env_clear()
         .env("HOME", private.path())
         .env("USERPROFILE", private.path())
-        .args(["-I", "-B", "-c", include_str!("python_symbols.py")])
-        .arg(request.to_string());
+        .env("TY_UV", "off")
+        .args(["-I", "-S", "-B", "-c", include_str!("python_symbols.py")])
+        .arg(request.to_string())
+        .arg(ty);
     if let Some(root) = std::env::var_os("SystemRoot") {
         command.env("SystemRoot", root);
     }
@@ -62,13 +65,14 @@ pub(super) fn run(
     })?;
     match status.code() {
         Some(0) => (),
-        Some(2) => return Err(UNAVAILABLE),
+        Some(2) => return Err(TY_UNAVAILABLE),
         Some(3) => {
             return Err("Python analysis unavailable: no scoped symbol resolves at that position")
         }
+        Some(4) => return Err("Python analysis response exceeds 16 MiB; narrow the selected directory"),
         _ => {
             return Err(
-                "Python analysis failed; check source encoding and the operator Jedi installation",
+                "Python analysis failed; check source encoding and that the operator ty executable supports ty server",
             )
         }
     }

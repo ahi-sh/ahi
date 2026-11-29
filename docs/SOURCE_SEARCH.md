@@ -49,7 +49,7 @@ Each lookup operates inside the authorized directory. The analyzer reports unava
 
 | Language | Provider and scope |
 | --- | --- |
-| Python | An operator Python interpreter with Jedi installed. A source-only project resolves imports within the scope. An aliased use resolves to its underlying declaration. A local declaration with the same name has a different identity. |
+| Python | ahi starts `ty server` on a private copy of the permitted `.py` and `.pyi` files. The operator supplies `ty` and Python 3 on the serving process’s `PATH`. The Python adapter uses only the standard library. |
 | Rust | An operator `rust-analyzer` with LSIF support and `rustc`. The selected crate’s edition, entry points, Cargo features, and native or explicit `target` determine the synthetic project. Build scripts and procedural macros do not run. External crate source and configuration produced by build scripts may be unavailable. |
 | C and C++ | Clang analyzes one selected translation unit. Set `config` to a compilation database, `source` to the translation unit, and `select` to its output if several entries match. The compiler reads a private view of authorized project source and headers. Unsupported compiler options or missing SDK headers can make analysis unavailable. |
 | Verilog and SystemVerilog | Use the selected build’s Verilator JSON tree. Pass its `.tree.json` as `config` and keep the corresponding `.tree.meta.json` beside it. Named port references use the compiler’s port identity. The source files and index must belong to the same checkout and build. |
@@ -57,6 +57,18 @@ Each lookup operates inside the authorized directory. The analyzer reports unava
 For example, a separately authorized build can produce the HDL evidence with `verilator --json-only --top-module Top -f target.f --json-only-output target.tree.json --json-only-meta-output target.tree.meta.json`. A lookup on a named port then reads the selected index. Regenerate both files after changing inputs, defines, or file lists.
 
 For HDL structural search, the built-in source matcher supports instance patterns with one named port constraint, such as `Child $INSTANCE(.clk($SIGNAL));`. It can match that port among several connections. An HDL replacement previews a complete matching instance. It skips instances with extra connections, parameters, or array dimensions to preserve details the template does not describe. General HDL ast-grep patterns require a grammar beyond the built-in matcher.
+
+### Follow a Python import across files
+
+Choose a `path` that contains both the caller and its imported modules. For example, suppose `src/consumer.py` imports `scale` from `calibrator` as `adjust`, then calls `adjust(5)` at the start of line 2. This request returns the range of the original `scale` definition in `src/calibrator.py`.
+
+```json
+{"language":"python","operation":"definition","path":"src","file":"consumer.py","line":2,"column":1}
+```
+
+To find uses, change `operation` to `references`. ahi starts from the definition and follows renamed imports through re-exports. The results can include an imported name as well as calls through its local alias. An unrelated function with the same name has its own references. A declaration with no uses returns `[no references in indexed source]`.
+
+For an isolated setup, place an existing uv-managed Python environment and the operator's `ty` executable on the serving process’s `PATH` outside the workspace. Check `ty --version` on that host. If an import cannot be resolved, check that the requested directory includes every module in the import chain and that ignore rules permit those files. Dynamic imports and external packages can fall outside this source snapshot. Python structural patterns such as `adjust($X)` still use `ast-grep`. [ty code navigation](https://docs.astral.sh/ty/features/language-server/#code-navigation)
 
 ## Text search backend
 

@@ -49,6 +49,15 @@ For concurrent read batches, run the HTTP checks above. Run `cargo test --all-fe
 
 For structural and semantic search, run the ignored CLI acceptance tests individually with the operator analyzers on the test process's PATH. See [source search](../../../docs/SOURCE_SEARCH.md) for provider requirements. Inspect both the tool messages in the loopback request and the unchanged source after a preview. If a provider is unavailable, record which acceptance case could not run.
 
+For Python symbol changes, put an operator-provided `ty` executable and an isolated uv-managed Python on the serving process's `PATH`. Run the model-facing symbol and structural checks separately:
+
+```sh
+cargo test --locked --all-features --test exec python_symbols:: -- --ignored
+cargo test --locked --all-features --test exec code_search:: -- --ignored
+```
+
+The first check needs ty. Trace an imported alias from a call to its original definition and back to its uses. Compare workspace-relative paths and one-based UTF-16 ranges, including a call after a non-ASCII character. Check an unrelated declaration with the same name. The second check needs ast-grep. Compare matched source with a multiline Python call and check that a comment containing the same spelling is excluded. Inspect the returned tool content on failure: a successful CLI exit can still carry a provider error.
+
 ## Choose a probe
 
 For numbered reads, line edits, or search context, run `cargo test --all-features --lib tools::` and the HTTP checks above. Inspect the model-facing result separately from the local preview. A write-only line edit should send the affected ranges to the loopback provider and show the original text only in the local diff.
