@@ -11,7 +11,7 @@ pub(super) fn inspect(
     scope: &str,
     query: &Query,
 ) -> Result<Value, &'static str> {
-    if query.operation == Operation::Entry {
+    if query.operation == Operation::TraceEntryPoint {
         return target::inspect(workspace, scope, query);
     }
     let path = query

@@ -83,7 +83,7 @@ fn cargo_binary_selection_and_standalone_rust_outline() {
         .unwrap();
     }
     fs::write(src.join("outline.rs"),"mod control {\n    struct Valve;\n    impl Valve {\n        fn position(&self) -> i32 {\n            17\n        }\n    }\n}\n").unwrap();
-    let trace = |target| json!({"operation":"entry","path":"src","language":"rust","argv":["cargo","run","--bin",target]});
+    let trace = |target| json!({"operation":"trace_entry_point","path":"src","language":"rust","argv":["cargo","run","--bin",target]});
     let messages = inspect(
         &dir,
         &[
@@ -179,9 +179,9 @@ fn clang_target_membership_embedded_entry_and_standalone_outline() {
     }
     large_link.extend(["-o".into(), "application".into()]);
     fs::write(src.join("compile_commands.json"), records.to_string()).unwrap();
-    let trace = |target| json!({"operation":"entry","path":"src","language":"c","select":target});
-    let embedded = |input| json!({"operation":"entry","path":"src","language":"c","select":"device.elf","argv":["ld","-e","Reset_Handler",input,"-o","device.elf"]});
-    let linked = |input, other, output| json!({"operation":"entry","path":"src","language":"c","select":output,"argv":["clang",input,other,"-o",output]});
+    let trace = |target| json!({"operation":"trace_entry_point","path":"src","language":"c","select":target});
+    let embedded = |input| json!({"operation":"trace_entry_point","path":"src","language":"c","select":"device.elf","argv":["ld","-e","Reset_Handler",input,"-o","device.elf"]});
+    let linked = |input, other, output| json!({"operation":"trace_entry_point","path":"src","language":"c","select":output,"argv":["clang",input,other,"-o",output]});
     let messages = inspect(
         &dir,
         &[
@@ -255,7 +255,8 @@ fn clang_target_membership_embedded_entry_and_standalone_outline() {
         .find(|row| row["name"] == "current" && row["start_line"] == 9)
         .unwrap();
     assert_eq!(external["parent"], "control::Valve");
-    let full = json!({"operation":"entry","path":"src","language":"c","argv":large_link});
+    let full =
+        json!({"operation":"trace_entry_point","path":"src","language":"c","argv":large_link});
     let mut narrowed = full.clone();
     narrowed["source"] = json!("host.c");
     let large = inspect(

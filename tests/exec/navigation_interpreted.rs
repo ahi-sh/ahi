@@ -16,6 +16,15 @@ fn exercise(dir: &Path, calls: &[(&str, &str, Value)]) -> Value {
     assert_eq!(code(&result), 0, "{}", err(&result));
     let requests = gateway.join().unwrap();
     let wire: Value = serde_json::from_str(requests[1].split_once("\r\n\r\n").unwrap().1).unwrap();
+    let schema = wire["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| &tool["function"])
+        .find(|function| function["name"] == "inspect_source")
+        .unwrap();
+    let operations = &schema["parameters"]["properties"]["operation"]["enum"];
+    assert_eq!(operations, &json!(["outline", "trace_entry_point"]));
     wire["messages"].clone()
 }
 
@@ -80,17 +89,17 @@ fn python_entries_and_nested_python_and_hdl_source_ranges() {
             (
                 "console",
                 "inspect_source",
-                json!({"operation":"entry","language":"python","path":"src/app","argv":["tool"]}),
+                json!({"operation":"trace_entry_point","language":"python","path":"src/app","argv":["tool"]}),
             ),
             (
                 "standalone",
                 "inspect_source",
-                json!({"operation":"entry","language":"python","path":"src/standalone","argv":["python3","launch.py"]}),
+                json!({"operation":"trace_entry_point","language":"python","path":"src/standalone","argv":["python3","launch.py"]}),
             ),
             (
                 "module",
                 "inspect_source",
-                json!({"operation":"entry","language":"python","path":"src/app/src","argv":["python","-m","device"]}),
+                json!({"operation":"trace_entry_point","language":"python","path":"src/app/src","argv":["python","-m","device"]}),
             ),
             (
                 "hdl",
@@ -230,7 +239,7 @@ fn hardware_navigation_preserves_instance_paths_to_shared_definitions() {
         .output()
         .unwrap();
     assert!(analysis.status.success(), "{}", err(&analysis));
-    let query = json!({"language":"systemverilog","operation":"entry","path":"src","config":"board.tree.json","argv":["verilator","--top-module","Top"]});
+    let query = json!({"language":"systemverilog","operation":"trace_entry_point","path":"src","config":"board.tree.json","argv":["verilator","--top-module","Top"]});
     let mut selected = query.clone();
     selected["symbol"] = json!("right");
     let mut conflict = query.clone();

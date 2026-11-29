@@ -13,10 +13,10 @@ mod python;
 mod rust;
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 pub(super) enum Operation {
     Outline,
-    Entry,
+    TraceEntryPoint,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -37,7 +37,7 @@ pub(crate) struct Query {
 pub(super) fn schema() -> ToolSchema {
     ToolSchema{name:"inspect_source",description:"Outline declarations in source order or trace a selected invocation to its entry point. Reports one-based line ranges, configuration evidence and unresolved dispatch.".into(),
         parameters:json!({"type":"object","additionalProperties":false,"required":["operation","language"],"properties":{
-            "operation":{"type":"string","enum":["outline","entry"]},"language":{"type":"string","enum":["python","rust","c","cpp","verilog","systemverilog"]},
+            "operation":{"type":"string","enum":["outline","trace_entry_point"]},"language":{"type":"string","enum":["python","rust","c","cpp","verilog","systemverilog"]},
             "path":{"type":"string","description":"Workspace-relative scope directory."},"source":{"type":"string","description":"File below scope; required for outline."},
             "config":{"type":"string","description":"Project manifest, compile database or HDL configuration."},
             "select":{"type":"string","description":"Configured script, executable or target name."},"symbol":{"type":"string","description":"Optional callable, entry symbol or instance."},
