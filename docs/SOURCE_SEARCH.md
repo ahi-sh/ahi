@@ -10,6 +10,27 @@ For example, use the following tool arguments to find calls in a Python script. 
 
 Structural results are JSON lines ordered by file and source offset. Each contains the matched source, its path, and start and exclusive end positions. Line numbers and UTF-16 columns start at one. To look up the declaration, pass the identifier's position, the enclosing project directory as `path`, and the source filename relative to that directory. Rust lookup accepts a `features` list. Omit it to use the crate defaults or pass an empty list to disable defaults.
 
+## Outline a file and trace its entry point
+
+Use `inspect_source` when the question concerns a declaration or the entry point selected by a build. The active file-tool policy must grant the inspection directory. Plan mode can inspect source. Source navigation reads project text or an existing compiler index. It does not launch the inspected application, import its modules, or start a simulation.
+
+```json
+{"operation":"outline","language":"python","path":"tools","source":"measure.py"}
+```
+
+Read `declarations` in source order. Each row gives a name, declaration kind, enclosing scope and inclusive one-based line range. Pass the returned workspace-relative path to `read_file`. Use `start_line` as its offset and `end_line - start_line + 1` as its limit. If an outline returns `next_offset`, request the same outline with that declaration offset.
+
+For an entry trace, select the invocation or artifact that the developer actually uses. Read the returned steps in order. An unresolved step records where additional configuration, runtime input or a build artifact is necessary.
+
+| Language | Example entry request | Evidence |
+| --- | --- | --- |
+| Python | `{"operation":"entry","language":"python","config":"pyproject.toml","select":"measure"}` | The console script declaration and its callable. Use `argv:["python","measure.py"]` for a standalone script or `argv:["python","-m","device"]` for a module launch. Input-dependent dispatch includes its source expression. |
+| Rust | `{"operation":"entry","language":"rust","argv":["cargo","run","--bin","controller"]}` | The selected Cargo package manifest, crate root, unconditional main function and a statically resolvable module call. Feature-dependent or ambiguous source requires further evidence. |
+| C or C++ | `{"operation":"entry","language":"cpp","config":"compile_commands.json","select":"control"}` | A compile-and-link entry for the executable. For separate compilation, pass the final link invocation in `argv`. An embedded entry flag can select a symbol other than `main`. The Clang inspection needs headers inside the granted source scope. |
+| Verilog or SystemVerilog | `{"operation":"entry","language":"systemverilog","config":"control.tree.json","select":"Top","symbol":"Top.left"}` | A Verilator JSON index and its sibling metadata file identify the elaborated top, each named instance and its module definition. Two instances can have different paths to the same definition. |
+
+Use the build context tool to establish compiler selections, target parameters and the revision associated with captured evidence. [Build context and diagnostics](BUILD_CONTEXT.md)
+
 ## Preview a replacement
 
 `preview_replacement` accepts `kind` values `literal`, `regex`, and `structural`. A literal replacement copies each character. A regex replacement supports captures such as `$1`. Structural replacements reuse the metavariables bound by the search. The result is a unified diff. Use the existing edit tools and their write permissions to change a file.

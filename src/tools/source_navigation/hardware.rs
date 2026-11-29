@@ -24,12 +24,6 @@ pub(super) fn inspect(
             };
             outline::outline(&path, &text)
         }
-        Operation::Entry => hierarchy::trace(
-            work,
-            scope,
-            query.config.as_deref(),
-            query.select.as_deref(),
-            cancel,
-        ),
+        Operation::Entry => hierarchy::trace(work, scope, query.config.as_deref(), query, cancel),
     }
 }

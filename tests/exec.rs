@@ -20,6 +20,10 @@ mod build_context;
 mod code_search;
 #[path = "exec/hdl_search.rs"]
 mod hdl_search;
+#[path = "exec/navigation_compiled.rs"]
+mod navigation_compiled;
+#[path = "exec/navigation_interpreted.rs"]
+mod navigation_interpreted;
 
 #[path = "exec/python_symbols.rs"]
 mod python_symbols;

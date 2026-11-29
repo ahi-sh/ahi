@@ -28,6 +28,7 @@ mod edit_file;
 mod edit_lines;
 mod git_inspect;
 mod plan_scratch;
+mod source_navigation;
 mod structural_search;
 mod symbol_lookup;
 pub(crate) use plan_scratch::Scratch;
@@ -83,8 +84,9 @@ pub(crate) const DELEGATE: &str = "delegate";
 /// rules matched on the skill's scoped ID. Text, never authority.
 pub(crate) const LOAD_SKILL: &str = crate::tool_policy::SKILL_TOOL;
 
-pub(crate) const BUILTIN: [&str; 16] = [
+pub(crate) const BUILTIN: [&str; 17] = [
     "inspect_build_context",
+    "inspect_source",
     "git_inspect",
     "plan_scratch",
     READ_FILE,
@@ -164,6 +166,7 @@ fn host_skill_root(path: &str) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Arguments {
     BuildContext(Box<build_context::Query>),
+    SourceNavigation(Box<source_navigation::Query>),
     CodeSearch(code_search::Query),
     Symbol(symbol_lookup::Query),
     Inspect(git_inspect::Operation),
@@ -409,6 +412,7 @@ pub(super) fn schemas(
         .filter(|name| enabled.iter().any(|tool| tool == *name))
         .map(|name| match *name {
             "inspect_build_context" => build_context::schema(),
+            "inspect_source" => source_navigation::schema(),
             "git_inspect" => git_inspect::schema(),
             "plan_scratch" => plan_scratch::schema(),
             SEARCH_CODE | PREVIEW_REPLACEMENT => code_search::schema(name, dir_path),
@@ -715,6 +719,9 @@ pub(super) fn prepare_with_targets(
     }
     if matches!(tool, SEARCH_CODE | PREVIEW_REPLACEMENT) {
         return code_search::prepare(call, tool, host_paths);
+    }
+    if tool == "inspect_source" {
+        return source_navigation::prepare(call);
     }
     if tool == "inspect_build_context" {
         return build_context::prepare(call);
@@ -1109,6 +1116,10 @@ pub(super) fn execute(
     command_update: impl FnMut(CommandUpdate),
 ) -> Result<Executed, ToolFailure> {
     match &call.arguments {
+        Arguments::SourceNavigation(query) => Ok(Executed {
+            content: source_navigation::run(workspace, &call.path, query, cancel)?,
+            ..Default::default()
+        }),
         Arguments::BuildContext(query) => Ok(Executed {
             content: build_context::run(workspace, &call.path, query)?,
             ..Default::default()

@@ -42,11 +42,13 @@ ratatui-crossterm = { version = "=0.1.2", default-features = false, features = [
 ahi-widgets = { path = "crates/ahi-widgets", version = "=0.1.1" }
 # In-repo POSIX signal and process-group calls; stubs on other platforms.
 ahi-unix = { path = "crates/ahi-unix", version = "=0.4.0" }
+proc-macro2 = { version = "=1.0.107", features = ["span-locations"] }
 regex = "=1.13.2"
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = { version = "=1.0.154", features = ["preserve_order"] }
 sha2 = "=0.11.1"
 shlex = "=2.0.1"
+syn = { version = "=2.0.119", features = ["full"] }
 tar = "=0.4.46"
 toml = "=1.2.1"
 unicode-segmentation = "=1.13.3"

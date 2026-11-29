@@ -69,6 +69,10 @@ impl<'a> Source<'a> {
             .starts_with(|c: char| c.is_ascii_alphabetic() || matches!(c, '_' | '$' | '\\'))
     }
     pub(in crate::tools) fn instance(&self, i: usize) -> Option<Instance<'a>> {
+        self.first_instance(i)
+            .filter(|instance| self.at(instance.end) == ";")
+    }
+    pub(in crate::tools) fn first_instance(&self, i: usize) -> Option<Instance<'a>> {
         if !self.identifier(i)
             || matches!(
                 self.at(i),
@@ -94,6 +98,13 @@ impl<'a> Source<'a> {
         if self.at(name) == "#" && self.at(name + 1) == "(" {
             name = self.tokens.get(name + 1)?.close? + 1;
         }
+        self.instance_at(self.at(i), name)
+    }
+    pub(in crate::tools) fn instance_at(
+        &self,
+        module: &'a str,
+        name: usize,
+    ) -> Option<Instance<'a>> {
         if !self.identifier(name) {
             return None;
         }
@@ -105,11 +116,11 @@ impl<'a> Source<'a> {
             return None;
         }
         let close = self.tokens.get(open)?.close?;
-        if self.at(close + 1) != ";" {
+        if !matches!(self.at(close + 1), "," | ";") {
             return None;
         }
         Some(Instance {
-            module: self.at(i),
+            module,
             name: self.at(name),
             port_start: open + 1,
             end: close + 1,
