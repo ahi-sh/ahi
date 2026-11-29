@@ -7,7 +7,7 @@
 //! successful tool call whose content says `exit N`.
 
 use std::ffi::OsString;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -42,6 +42,7 @@ pub(crate) struct CommandReport {
 
 /// The turn was cancelled (`Esc`, a timeout, a signal) while the program ran.
 pub(super) const CANCELLED: &str = "command cancelled and killed";
+pub(super) const TIMED_OUT: &str = "command timed out and was killed";
 
 /// Why `run` failed, and whether a process ran first. Every failure before
 /// `spawn` returns means nothing ran; a kill or a lost wait means something
@@ -74,14 +75,26 @@ pub(crate) enum CommandUpdate {
     Stdout(Vec<u8>),
 }
 
-pub(super) fn run(
-    argv: &[String],
-    cwd: &Path,
-    timeout_secs: u64,
-    toolchain_env: &[String],
+pub(super) struct Invocation<'a> {
+    pub(super) argv: &'a [String],
+    pub(super) cwd: &'a Path,
+    pub(super) timeout_secs: u64,
+    pub(super) toolchain_env: &'a [String],
+}
+
+pub(super) fn collect<O: Send, E: Send>(
+    invocation: Invocation<'_>,
     cancel: &AtomicBool,
     mut report: impl FnMut(CommandUpdate),
-) -> Result<(String, CommandReport, CommandOutput), RunError> {
+    read_stdout: impl FnOnce(std::process::ChildStdout, std::sync::mpsc::Sender<Vec<u8>>) -> O + Send,
+    read_stderr: impl FnOnce(std::process::ChildStderr) -> E + Send,
+) -> Result<(CommandReport, O, E), RunError> {
+    let Invocation {
+        argv,
+        cwd,
+        timeout_secs,
+        toolchain_env,
+    } = invocation;
     let (program, args) = argv
         .split_first()
         .ok_or(RunError::before("argv must not be empty"))?;
@@ -120,65 +133,135 @@ pub(super) fn run(
         .spawn()
         .map_err(|_| RunError::before("cannot start the program (not found or not executable)"))?;
     report(CommandUpdate::Started);
+    let stdout = child.stdout.take().expect("command stdout is piped");
+    let stderr = child.stderr.take().expect("command stderr is piped");
     let (send, pending) = std::sync::mpsc::channel();
-    let stdout = child
-        .stdout
-        .take()
-        .map(|pipe| thread::spawn(move || drain(pipe, Some(send))));
-    let stderr = child
-        .stderr
-        .take()
-        .map(|pipe| thread::spawn(move || drain(pipe, None)));
-    // Coalesce tiny writes. The drain sends only the bounded retained prefix.
-    let mut flush = || {
-        let bytes: Vec<u8> = pending.try_iter().flatten().collect();
-        if !bytes.is_empty() {
-            report(CommandUpdate::Stdout(bytes));
-        }
-    };
-    let mut next_update = Instant::now();
-    let deadline = started + Duration::from_secs(timeout_secs);
-    let mut cancelled = false;
-    let status = loop {
-        if Instant::now() >= next_update {
-            flush();
-            next_update = Instant::now() + Duration::from_millis(80);
-        }
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) if cancel.load(Ordering::Relaxed) => {
-                kill_tree(&mut child);
-                cancelled = true;
-                break None;
+    thread::scope(|scope| {
+        let stdout = scope.spawn(move || read_stdout(stdout, send));
+        let stderr = scope.spawn(move || read_stderr(stderr));
+        // Coalesce tiny writes. The drain sends only the bounded retained prefix.
+        let mut flush = || {
+            let bytes: Vec<u8> = pending.try_iter().flatten().collect();
+            if !bytes.is_empty() {
+                report(CommandUpdate::Stdout(bytes));
             }
-            Ok(None) if Instant::now() >= deadline => {
-                kill_tree(&mut child);
-                break None;
+        };
+        let mut next_update = Instant::now();
+        let deadline = started + Duration::from_secs(timeout_secs);
+        let mut cancelled = false;
+        let status = loop {
+            if Instant::now() >= next_update {
+                flush();
+                next_update = Instant::now() + Duration::from_millis(80);
             }
-            Ok(None) => thread::sleep(Duration::from_millis(5)),
-            Err(_) => {
-                kill_tree(&mut child);
-                return Err(RunError::after("cannot wait for the program"));
+            match child.try_wait() {
+                Ok(Some(status)) => break Some(status),
+                Ok(None) if cancel.load(Ordering::Relaxed) => {
+                    kill_tree(&mut child);
+                    cancelled = true;
+                    break None;
+                }
+                Ok(None) if Instant::now() >= deadline => {
+                    kill_tree(&mut child);
+                    break None;
+                }
+                Ok(None) => thread::sleep(Duration::from_millis(5)),
+                Err(_) => {
+                    kill_tree(&mut child);
+                    return Err(RunError::after("cannot wait for the program"));
+                }
             }
+        };
+        let out = stdout
+            .join()
+            .map_err(|_| RunError::after("cannot collect command output"))?;
+        let err = stderr
+            .join()
+            .map_err(|_| RunError::after("cannot collect command output"))?;
+        flush();
+        let duration_ms = started.elapsed().as_millis();
+        let Some(status) = status else {
+            return Err(RunError::after(if cancelled {
+                CANCELLED
+            } else {
+                TIMED_OUT
+            }));
+        };
+        let exit_code = status.code();
+        let report = CommandReport {
+            exit_code,
+            duration_ms,
+            env_names,
+        };
+        Ok((report, out, err))
+    })
+}
+
+pub(super) fn run(
+    argv: &[String],
+    cwd: &Path,
+    timeout_secs: u64,
+    toolchain_env: &[String],
+    diagnostics: Option<(&super::diagnostics::Request, &Path)>,
+    cancel: &AtomicBool,
+    report: impl FnMut(CommandUpdate),
+) -> Result<(String, CommandReport, CommandOutput), RunError> {
+    let capture = diagnostics
+        .filter(|_| super::diagnostics::retain_logs())
+        .map(|(_, cache)| super::diagnostics::Capture::create(cache))
+        .transpose()
+        .map_err(|_| RunError::before("cannot create private command diagnostic log"))?;
+    let log = |name| {
+        capture
+            .as_ref()
+            .map(|capture| capture.stream(name))
+            .transpose()
+            .map_err(|_| RunError::before("cannot open private command diagnostic log"))
+    };
+    let stdout_log = log("stdout.log")?;
+    let stderr_log = log("stderr.log")?;
+    let (report, (out, out_cut, out_complete), (err, err_cut, err_complete)) = collect(
+        Invocation {
+            argv,
+            cwd,
+            timeout_secs,
+            toolchain_env,
+        },
+        cancel,
+        report,
+        |stdout, send| {
+            drain(
+                stdout,
+                diagnostics.is_none().then_some(send),
+                stdout_log,
+                diagnostics.is_some(),
+            )
+        },
+        |stderr| drain(stderr, None, stderr_log, diagnostics.is_some()),
+    )?;
+    let exit_code = report.exit_code;
+    if let Some((request, _)) = diagnostics {
+        if !out_complete || !err_complete {
+            return Err(RunError::after(
+                "cannot retain complete command diagnostic log",
+            ));
         }
-    };
-    let join = |handle: Option<thread::JoinHandle<(Vec<u8>, bool)>>| {
-        handle
-            .and_then(|h| h.join().ok())
-            .unwrap_or((Vec::new(), false))
-    };
-    let (out, out_cut) = join(stdout);
-    flush();
-    let (err, err_cut) = join(stderr);
-    let duration_ms = started.elapsed().as_millis();
-    let Some(status) = status else {
-        return Err(RunError::after(if cancelled {
-            CANCELLED
-        } else {
-            "command timed out and was killed"
-        }));
-    };
-    let exit_code = status.code();
+        let streams = CommandOutput {
+            stdout: String::from_utf8_lossy(&out).into_owned(),
+            stderr: String::from_utf8_lossy(&err).into_owned(),
+            stdout_cut: out_cut,
+            stderr_cut: err_cut,
+        };
+        let content = super::diagnostics::report(capture, request, argv, cwd, exit_code, streams)
+            .map_err(|_| RunError::after("cannot read command diagnostic log"))?;
+        let output = CommandOutput {
+            stdout: content.clone(),
+            stderr: String::new(),
+            stdout_cut: false,
+            stderr_cut: false,
+        };
+        return Ok((content, report, output));
+    }
     let mut content = match exit_code {
         Some(code) => format!("exit {code}"),
         None => "exit (killed by signal)".to_string(),
@@ -190,11 +273,7 @@ pub(super) fn run(
     }
     Ok((
         content,
-        CommandReport {
-            exit_code,
-            duration_ms,
-            env_names,
-        },
+        report,
         CommandOutput {
             stdout: String::from_utf8_lossy(&out)
                 .trim_end_matches('\n')
@@ -220,14 +299,36 @@ fn kill_tree(child: &mut Child) {
 /// Read a pipe to its end, keeping the first `MAX_STREAM_BYTES` and noting
 /// whether more arrived. The pipe is drained fully so the child never
 /// blocks on a full buffer.
-fn drain(mut pipe: impl Read, live: Option<std::sync::mpsc::Sender<Vec<u8>>>) -> (Vec<u8>, bool) {
+fn drain(
+    mut pipe: impl Read,
+    live: Option<std::sync::mpsc::Sender<Vec<u8>>>,
+    mut log: Option<std::fs::File>,
+    diagnostics: bool,
+) -> (Vec<u8>, bool, bool) {
+    let mut window = diagnostics.then(super::diagnostics::OutputWindow::default);
     let mut kept = Vec::new();
     let mut cut = false;
+    let mut complete = true;
     let mut buffer = [0u8; 8192];
     loop {
         match pipe.read(&mut buffer) {
-            Ok(0) | Err(_) => break,
+            Ok(0) => break,
+            Err(_) => {
+                complete = false;
+                break;
+            }
             Ok(n) => {
+                if log
+                    .as_mut()
+                    .is_some_and(|file| file.write_all(&buffer[..n]).is_err())
+                {
+                    complete = false;
+                    log = None;
+                }
+                if let Some(window) = &mut window {
+                    window.push(&buffer[..n]);
+                    continue;
+                }
                 let room = MAX_STREAM_BYTES.saturating_sub(kept.len());
                 if n > room {
                     cut = true;
@@ -242,7 +343,8 @@ fn drain(mut pipe: impl Read, live: Option<std::sync::mpsc::Sender<Vec<u8>>>) ->
             }
         }
     }
-    (kept, cut)
+    let (kept, cut) = window.map_or((kept, cut), |window| window.finish());
+    (kept, cut, complete)
 }
 
 fn section(content: &mut String, name: &str, bytes: &[u8], cut: bool) {

@@ -47,6 +47,8 @@ impl ExecutionMode {
                     | "search_code"
                     | "preview_replacement"
                     | "lookup_symbol"
+                    | "inspect_build_context"
+                    | "inspect_source"
                     | "load_skill"
                     | "git_inspect"
                     | "plan_scratch"
@@ -82,6 +84,7 @@ impl ActionPolicy {
                 tools: vec![tool.into()],
                 path: None,
                 argv: None,
+                ssh_target: None,
                 skill_script: None,
                 toolchain_env: Vec::new(),
                 effect: Effect::Approve,
@@ -95,6 +98,7 @@ impl ActionPolicy {
                 tools: vec!["load_skill".into()],
                 path: None,
                 argv: Some(vec![format!("{scope}/*")]),
+                ssh_target: None,
                 skill_script: None,
                 toolchain_env: Vec::new(),
                 effect: Effect::Approve,
@@ -106,6 +110,7 @@ impl ActionPolicy {
                 tools: vec!["run_command".into()],
                 path: None,
                 argv: None,
+                ssh_target: None,
                 skill_script: Some((format!("{scope}/*"), "scripts/**".into())),
                 toolchain_env: Vec::new(),
                 effect: Effect::Approve,

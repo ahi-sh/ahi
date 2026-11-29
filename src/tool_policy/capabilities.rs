@@ -10,6 +10,7 @@ const MAX_SUMMARY_BYTES: usize = 32 * 1024;
 #[derive(Default)]
 pub(crate) struct CommandCatalog {
     pub(crate) argv: bool,
+    pub(crate) ssh_targets: Vec<String>,
     pub(crate) scripts: BTreeMap<String, Vec<ScriptCall>>,
 }
 
@@ -23,6 +24,31 @@ pub(crate) struct ScriptCall {
 }
 
 impl ActionPolicy {
+    pub(crate) fn ssh_targets(&self) -> Vec<String> {
+        let mut names = Vec::new();
+        for rule in &self.rules {
+            if rule.effect != Effect::Approve || rule.action != ActionKind::SshCommand {
+                continue;
+            }
+            let Some(name) = rule.ssh_target.as_ref() else {
+                continue;
+            };
+            if !names.contains(name)
+                && !matches!(
+                    self.evaluate_ssh(
+                        name,
+                        rule.path.as_deref().unwrap_or(""),
+                        rule.argv.as_deref().unwrap_or_default()
+                    ),
+                    Verdict::Deny { .. }
+                )
+            {
+                names.push(name.clone());
+            }
+        }
+        names
+    }
+
     pub(crate) fn command_catalog<'a>(
         &self,
         skills: impl Iterator<Item = &'a crate::skills::Skill>,
@@ -83,7 +109,11 @@ impl ActionPolicy {
                 }
             }
         }
-        CommandCatalog { argv, scripts }
+        CommandCatalog {
+            argv,
+            scripts,
+            ssh_targets: self.ssh_targets(),
+        }
     }
 
     pub(crate) fn capability_details(
@@ -96,7 +126,7 @@ impl ActionPolicy {
         if advertised.is_empty() {
             return String::new();
         }
-        let mut details = String::from("\n\nRuntime policy: matching rules apply in this order: deny, approve, ask. Unmatched calls are denied. Path prefixes match whole components. Argv prefixes match exact tokens. An omitted selector adds no restriction.");
+        let mut details = String::from("\n\nRuntime policy: matching rules apply in this order: deny, approve, ask. Unmatched calls are denied. Path prefixes match whole components. Argv prefixes match exact tokens. The remaining selectors apply within the rule's target.");
         if advertised
             .iter()
             .any(|name| matches!(*name, "write_file" | "edit_file" | "edit_lines"))
@@ -111,6 +141,9 @@ impl ActionPolicy {
         }
         if advertised.contains(&"run_command") {
             details.push_str("\nCommands run argv directly. The working directory does not confine a program's filesystem access.");
+            if !commands.ssh_targets.is_empty() {
+                details.push_str("\nCommand rules without ssh_target authorize local execution. An ssh_target rule matches one saved target and a working directory relative to its checkout.");
+            }
         }
         if advertised.contains(&super::DELEGATE_TOOL) {
             details.push_str(
@@ -158,6 +191,10 @@ fn rule_visible(rule: &ToolRule, visible_skills: &[String], commands: &CommandCa
                 .any(|call| rule.selects_script(id, &call.script))
         }),
         ActionKind::Command => commands.argv,
+        ActionKind::SshCommand => rule
+            .ssh_target
+            .as_ref()
+            .is_some_and(|name| commands.ssh_targets.contains(name)),
         _ => true,
     }
 }
@@ -169,9 +206,14 @@ fn describe_rule(rule: &ToolRule, tools: &[&str]) -> Value {
         (Effect::Approve, false) => "approve",
     };
     let mut description = json!({"effect": effect, "tools": tools});
+    if let Some(target) = &rule.ssh_target {
+        description["ssh_target"] = json!(target);
+    }
     if let Some(prefix) = &rule.path {
         let field = match rule.action {
-            ActionKind::Command | ActionKind::SkillCommand => "working_directory_prefix",
+            ActionKind::Command | ActionKind::SshCommand | ActionKind::SkillCommand => {
+                "working_directory_prefix"
+            }
             _ => "path_prefix",
         };
         description[field] = json!(prefix);
@@ -185,7 +227,7 @@ fn describe_rule(rule: &ToolRule, tools: &[&str]) -> Value {
         }
     }
     match rule.action {
-        ActionKind::Command => description["action"] = json!("command"),
+        ActionKind::Command | ActionKind::SshCommand => description["action"] = json!("command"),
         ActionKind::SkillCommand => {
             if let Some((skill, script)) = &rule.skill_script {
                 description["skill_selector"] = json!(skill);

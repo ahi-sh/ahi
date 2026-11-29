@@ -89,6 +89,8 @@ struct RawMatch {
     /// `command` only: the argv prefix, required.
     #[serde(default)]
     argv: Option<Vec<String>>,
+    #[serde(default)]
+    ssh_target: Option<String>,
     /// `delegate` only: the worker label, required.
     #[serde(default)]
     worker: Option<String>,
@@ -172,6 +174,25 @@ fn compile_rules(raw: RawPolicy, origin: &str, builtin_tools: &[&str]) -> Result
                 "match.script applies only to action: skill_command".into(),
             ));
         }
+        if let Some(name) = &rule.matcher.ssh_target {
+            if rule.action != "command" {
+                return Err(fail(
+                    "match.ssh_target applies only to action: command".into(),
+                ));
+            }
+            if !crate::precommit::policy::valid_rule_id(name) {
+                return Err(fail("match.ssh_target must be one exact saved target name (1-64 ASCII letters, digits, '-', '_', or '.')".into()));
+            }
+            if rule
+                .toolchain_env
+                .as_ref()
+                .is_some_and(|names| !names.is_empty())
+            {
+                return Err(fail(
+                    "SSH commands do not forward local toolchain_env variables".into(),
+                ));
+            }
+        }
         let mut argv = None;
         let mut skill_script = None;
         let mut toolchain_env = Vec::new();
@@ -232,7 +253,9 @@ fn compile_rules(raw: RawPolicy, origin: &str, builtin_tools: &[&str]) -> Result
                     origin,
                     &format!("rule `{id}`: toolchain_env"),
                 )?;
-                let kind = if skill_script.is_some() {
+                let kind = if rule.matcher.ssh_target.is_some() {
+                    ActionKind::SshCommand
+                } else if skill_script.is_some() {
                     ActionKind::SkillCommand
                 } else {
                     ActionKind::Command
@@ -384,6 +407,7 @@ fn compile_rules(raw: RawPolicy, origin: &str, builtin_tools: &[&str]) -> Result
             path,
             argv,
             toolchain_env,
+            ssh_target: rule.matcher.ssh_target,
             skill_script,
             effect: rule.effect,
             ask: rule.ask,

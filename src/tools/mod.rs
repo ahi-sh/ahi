@@ -14,6 +14,7 @@
 //! an absolute host path. The same spelling, symlink, protected-name, state
 //! exclusion, and output rules apply there; only the anchor differs.
 
+pub(crate) mod build_context;
 mod code_search;
 mod compilation_database;
 pub(crate) mod delegate;
@@ -27,9 +28,11 @@ mod edit_file;
 mod edit_lines;
 mod git_inspect;
 mod plan_scratch;
+mod source_navigation;
 mod structural_search;
 mod symbol_lookup;
 pub(crate) use plan_scratch::Scratch;
+mod diagnostics;
 mod find_files;
 mod helpers;
 mod list_dir;
@@ -37,8 +40,10 @@ mod load_skill;
 
 pub(crate) use load_skill::SkillReport;
 pub(crate) mod read_file;
+mod remote_diagnostics;
 mod run_command;
 mod search_files;
+pub(crate) mod ssh_target;
 mod write_file;
 
 use serde::Deserialize;
@@ -80,7 +85,9 @@ pub(crate) const DELEGATE: &str = "delegate";
 /// rules matched on the skill's scoped ID. Text, never authority.
 pub(crate) const LOAD_SKILL: &str = crate::tool_policy::SKILL_TOOL;
 
-pub(crate) const BUILTIN: [&str; 15] = [
+pub(crate) const BUILTIN: [&str; 17] = [
+    "inspect_build_context",
+    "inspect_source",
     "git_inspect",
     "plan_scratch",
     READ_FILE,
@@ -159,6 +166,8 @@ fn host_skill_root(path: &str) -> bool {
 /// Arguments beyond the path, already validated.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Arguments {
+    BuildContext(Box<build_context::Query>),
+    SourceNavigation(Box<source_navigation::Query>),
     CodeSearch(code_search::Query),
     Symbol(symbol_lookup::Query),
     Inspect(git_inspect::Operation),
@@ -195,13 +204,16 @@ pub(super) enum Arguments {
         overwrite: bool,
     },
     Command {
+        ssh: Option<Box<ssh_target::Destination>>,
         argv: Vec<String>,
         timeout_secs: u64,
+        diagnostics: Option<diagnostics::Request>,
     },
     SkillCommand {
         // Scoped ID, relative script path, then arguments.
         argv: Vec<String>,
         timeout_secs: u64,
+        diagnostics: Option<diagnostics::Request>,
     },
     /// `load_skill`: `name` holds the one skill name, as a list so policy
     /// and grants match it the way they match an argv prefix; `file` names
@@ -235,7 +247,17 @@ pub(super) struct PreparedCall {
 impl PreparedCall {
     /// What the operator sees and approves: the path only. Patterns are
     /// never shown, so a prompt cannot carry model-chosen text.
+    pub(super) fn ssh(&self) -> Option<&ssh_target::Destination> {
+        match &self.arguments {
+            Arguments::Command { ssh, .. } => ssh.as_deref(),
+            _ => None,
+        }
+    }
+
     pub(super) fn target(&self) -> &str {
+        if let Some(destination) = self.ssh() {
+            return &destination.name;
+        }
         match &self.arguments {
             Arguments::LocalDelegate(_) => return crate::delegation::local::SELECTOR,
             Arguments::Delegate { worker, .. } => return &worker[0],
@@ -262,14 +284,36 @@ impl PreparedCall {
         }
     }
 
+    pub(super) fn recorded_argv(&self) -> std::borrow::Cow<'_, [String]> {
+        match &self.arguments {
+            Arguments::Command {
+                argv,
+                diagnostics: Some(_),
+                ..
+            }
+            | Arguments::SkillCommand {
+                argv,
+                diagnostics: Some(_),
+                ..
+            } => diagnostics::redact_argv(argv).into(),
+            _ => self.argv().into(),
+        }
+    }
+
     /// What the call would do, from its arguments alone, for the approval
     /// prompt: line counts for a write, the command line for a command,
     /// nothing for a read. No file is touched. The command line is the one
     /// argument the operator must see to decide, so it is shown.
     pub(super) fn detail(&self) -> String {
         match &self.arguments {
-            Arguments::Command { argv, .. } | Arguments::SkillCommand { argv, .. } => {
-                run_command::render(argv)
+            Arguments::Command { .. } | Arguments::SkillCommand { .. } => {
+                let command = run_command::render(&self.recorded_argv());
+                match self.ssh() {
+                    Some(destination) => {
+                        format!("{} — {command}", destination.endpoint.location(&self.path))
+                    }
+                    None => command,
+                }
             }
             Arguments::Skill { file, .. } => match file {
                 Some(file) => format!("reference {file}"),
@@ -368,6 +412,8 @@ pub(super) fn schemas(
         .iter()
         .filter(|name| enabled.iter().any(|tool| tool == *name))
         .map(|name| match *name {
+            "inspect_build_context" => build_context::schema(),
+            "inspect_source" => source_navigation::schema(),
             "git_inspect" => git_inspect::schema(),
             "plan_scratch" => plan_scratch::schema(),
             SEARCH_CODE | PREVIEW_REPLACEMENT => code_search::schema(name, dir_path),
@@ -532,11 +578,17 @@ pub(super) fn schemas(
                 let mut description = String::from("Run a program in a workspace directory. Returns the exit code, stdout and stderr (32 KiB per stream). Default timeout 120 s, maximum 600.");
                 let mut properties = json!({
                     "path": string("Working directory relative to the workspace; defaults to '.'"),
-                    "timeout": integer("Seconds before the program is killed", 1)
+                    "timeout": integer("Seconds before the program is killed", 1),
+                    "diagnostics": {"type":"object","description":"Report build/test diagnostics from command output. Full private logs are retained only when enabled by the operator.",
+                        "properties":{"target":string("Selected build target or top module, when known")},"additionalProperties":false}
                 });
-                if commands.argv {
+                if commands.argv || !commands.ssh_targets.is_empty() {
                     description.push_str(" For a direct command, supply argv without a shell.");
                     properties["argv"] = json!({"type":"array", "items":{"type":"string"}, "minItems":1, "description":"Program and arguments, one element each"});
+                }
+                if !commands.ssh_targets.is_empty() {
+                    description.push_str(" For SSH, supply a saved target and argv. Path is relative to its checkout. Include diagnostics:{} to report the remote child process outcome.");
+                    properties["target"] = json!({"type":"string","enum":commands.ssh_targets});
                 }
                 if !commands.scripts.is_empty() {
                     description.push_str(" For a bundled script, supply skill, script and any indicated path or argument prefix. Available calls by skill: ");
@@ -551,7 +603,17 @@ pub(super) fn schemas(
                 ToolSchema {
                     name: RUN_COMMAND,
                     description: description.into(),
-                    parameters: json!({"type":"object","properties":properties,"additionalProperties":false}),
+                    parameters: {
+                        let mut schema = json!({"type":"object","properties":properties,"additionalProperties":false});
+                        if !commands.argv && !commands.ssh_targets.is_empty() {
+                            if commands.scripts.is_empty() {
+                                schema["required"] = json!(["target","argv"]);
+                            } else {
+                                schema["oneOf"] = json!([{"required":["target","argv"]},{"required":["skill","script"]}]);
+                            }
+                        }
+                        schema
+                    },
                 }
             },
         })
@@ -593,6 +655,7 @@ fn skill_description(skills: &[&crate::skills::Skill]) -> String {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawArguments {
+    target: Option<String>,
     skill: Option<String>,
     script: Option<String>,
     args: Option<Vec<String>>,
@@ -612,6 +675,7 @@ struct RawArguments {
     overwrite: Option<bool>,
     argv: Option<Vec<String>>,
     timeout: Option<u64>,
+    diagnostics: Option<diagnostics::Request>,
     worker: Option<String>,
     prompt: Option<String>,
     task: Option<String>,
@@ -631,9 +695,18 @@ pub(super) fn prepare(call: &ToolCall) -> Result<PreparedCall, &'static str> {
 /// Parse a call's arguments. With `host_paths` (Full Access only) the file
 /// tools also accept an absolute host path, normalized lexically like a
 /// relative one; no other tool does, and nothing on disk is consulted.
+#[cfg(test)]
 pub(super) fn prepare_scoped(
     call: &ToolCall,
     host_paths: bool,
+) -> Result<PreparedCall, &'static str> {
+    prepare_with_targets(call, host_paths, &ssh_target::Targets::new())
+}
+
+pub(super) fn prepare_with_targets(
+    call: &ToolCall,
+    host_paths: bool,
+    targets: &ssh_target::Targets,
 ) -> Result<PreparedCall, &'static str> {
     let tool = BUILTIN
         .into_iter()
@@ -647,6 +720,12 @@ pub(super) fn prepare_scoped(
     }
     if matches!(tool, SEARCH_CODE | PREVIEW_REPLACEMENT) {
         return code_search::prepare(call, tool, host_paths);
+    }
+    if tool == "inspect_source" {
+        return source_navigation::prepare(call);
+    }
+    if tool == "inspect_build_context" {
+        return build_context::prepare(call);
     }
     if tool == LOOKUP_SYMBOL {
         return symbol_lookup::prepare(call);
@@ -710,7 +789,9 @@ pub(super) fn prepare_scoped(
         && raw.content.is_none()
         && raw.overwrite.is_none();
     let no_paging = raw.offset.is_none() && raw.limit.is_none();
-    let no_command = raw.argv.is_none()
+    let no_command = raw.target.is_none()
+        && raw.argv.is_none()
+        && raw.diagnostics.is_none()
         && raw.skill.is_none()
         && raw.script.is_none()
         && raw.args.is_none()
@@ -825,10 +906,46 @@ pub(super) fn prepare_scoped(
                 Some(0) => return Err(INVALID),
                 Some(secs) => secs.min(run_command::MAX_TIMEOUT_SECS),
             };
-            if scoped {
-                Arguments::SkillCommand { argv, timeout_secs }
+            let ssh = if let Some(name) = raw.target {
+                if scoped {
+                    return Err("SSH targets require an argv command");
+                }
+                if argv[0].starts_with('-') {
+                    return Err("an SSH executable cannot start with a dash");
+                }
+                let endpoint = targets
+                    .get(&name)
+                    .ok_or("no policy-approved saved SSH target with that name")?
+                    .clone();
+                Some(Box::new(ssh_target::Destination { name, endpoint }))
             } else {
-                Arguments::Command { argv, timeout_secs }
+                None
+            };
+            let diagnostics = raw.diagnostics;
+            if let Some(request) = &diagnostics {
+                request.validate()?;
+                if !scoped
+                    && Path::new(&argv[0])
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|name| name.eq_ignore_ascii_case("ssh"))
+                {
+                    return Err("SSH command diagnostics require a report from the execution host");
+                }
+            }
+            if scoped {
+                Arguments::SkillCommand {
+                    argv,
+                    timeout_secs,
+                    diagnostics,
+                }
+            } else {
+                Arguments::Command {
+                    ssh,
+                    argv,
+                    timeout_secs,
+                    diagnostics,
+                }
             }
         }
         READ_FILE => {
@@ -1000,6 +1117,14 @@ pub(super) fn execute(
     command_update: impl FnMut(CommandUpdate),
 ) -> Result<Executed, ToolFailure> {
     match &call.arguments {
+        Arguments::SourceNavigation(query) => Ok(Executed {
+            content: source_navigation::run(workspace, &call.path, query, cancel)?,
+            ..Default::default()
+        }),
+        Arguments::BuildContext(query) => Ok(Executed {
+            content: build_context::run(workspace, &call.path, query)?,
+            ..Default::default()
+        }),
         Arguments::CodeSearch(query) => Ok(Executed {
             content: code_search::run(workspace, &call.path, query, cancel)?,
             ..Default::default()
@@ -1035,39 +1160,84 @@ pub(super) fn execute(
                 skill: None,
             })
         }
-        Arguments::Command { argv, timeout_secs }
-        | Arguments::SkillCommand { argv, timeout_secs } => {
-            let cwd = workspace
-                .resolve(&call.path)
-                .map_err(|message| ToolFailure {
-                    message: message.into(),
-                    ran: Some(false),
-                })?;
-            let resolved;
-            let command = if matches!(call.arguments, Arguments::SkillCommand { .. }) {
-                let skill = skills
-                    .get(&argv[0])
-                    .ok_or("no valid skill with that scoped ID is installed")?;
-                let program = crate::skills::script_program(skill, &argv[1])?;
-                resolved = std::iter::once(program)
-                    .chain(argv[2..].iter().cloned())
-                    .collect::<Vec<_>>();
-                &resolved
-            } else {
-                argv
-            };
-            let (content, report, output) = run_command::run(
-                command,
-                &cwd,
-                *timeout_secs,
-                toolchain_env,
-                cancel,
-                command_update,
-            )?;
+        Arguments::Command {
+            argv,
+            timeout_secs,
+            diagnostics,
+            ..
+        }
+        | Arguments::SkillCommand {
+            argv,
+            timeout_secs,
+            diagnostics,
+        } => {
+            let ssh = call.ssh();
+            let (content, report, output) =
+                if let (Some(destination), Some(request)) = (ssh, diagnostics) {
+                    remote_diagnostics::run(
+                        call,
+                        workspace,
+                        destination,
+                        request,
+                        *timeout_secs,
+                        cancel,
+                        command_update,
+                    )?
+                } else {
+                    let cwd = workspace
+                        .resolve(if ssh.is_some() { "" } else { &call.path })
+                        .map_err(|message| ToolFailure {
+                            message: message.into(),
+                            ran: Some(false),
+                        })?;
+                    let resolved;
+                    let command = if let Some(destination) = ssh {
+                        let program = helpers::analysis_program(workspace.root(), "ssh")
+                            .ok_or("cannot find an operator-installed SSH client")?;
+                        resolved = destination.endpoint.command(&program, &call.path, argv);
+                        &resolved
+                    } else if matches!(call.arguments, Arguments::SkillCommand { .. }) {
+                        let skill = skills
+                            .get(&argv[0])
+                            .ok_or("no valid skill with that scoped ID is installed")?;
+                        let program = crate::skills::script_program(skill, &argv[1])?;
+                        resolved = std::iter::once(program)
+                            .chain(argv[2..].iter().cloned())
+                            .collect::<Vec<_>>();
+                        &resolved
+                    } else {
+                        argv
+                    };
+                    let agent_environment;
+                    let toolchain_env = if ssh.is_some() {
+                        agent_environment = [String::from("SSH_AUTH_SOCK")];
+                        &agent_environment[..]
+                    } else {
+                        toolchain_env
+                    };
+                    run_command::run(
+                        command,
+                        &cwd,
+                        *timeout_secs,
+                        toolchain_env,
+                        diagnostics
+                            .as_ref()
+                            .map(|request| (request, workspace.cache.as_path())),
+                        cancel,
+                        command_update,
+                    )
+                    .map_err(|error| {
+                        if ssh.is_some() {
+                            ssh_target::transport_failure(error)
+                        } else {
+                            error.into()
+                        }
+                    })?
+                };
             Ok(Executed {
                 content,
                 detail: Some(ToolDetail::Command {
-                    argv: argv.clone(),
+                    argv: call.recorded_argv().into_owned(),
                     exit_code: report.exit_code,
                     stdout: output.stdout,
                     stderr: output.stderr,
@@ -2672,8 +2842,10 @@ mod tests {
         assert_eq!(
             ok(json!({"argv": ["sh", "-c", "echo 'a b'"], "timeout": 5000})).arguments,
             Arguments::Command {
+                ssh: None,
                 argv: vec!["sh".into(), "-c".into(), "echo 'a b'".into()],
-                timeout_secs: run_command::MAX_TIMEOUT_SECS
+                timeout_secs: run_command::MAX_TIMEOUT_SECS,
+                diagnostics: None,
             },
             "timeout is clamped"
         );
@@ -2729,8 +2901,10 @@ mod tests {
                     tool: RUN_COMMAND,
                     path: path.into(),
                     arguments: Arguments::Command {
+                        ssh: None,
                         argv: argv.iter().map(|t| t.to_string()).collect(),
                         timeout_secs: timeout,
+                        diagnostics: None,
                     },
                 },
                 &workspace,
@@ -2799,8 +2973,10 @@ mod tests {
                 tool: RUN_COMMAND,
                 path: String::new(),
                 arguments: Arguments::Command {
+                    ssh: None,
                     argv: vec!["sh".into(), "-c".into(), "sleep 30 & sleep 30".into()],
                     timeout_secs: 60,
+                    diagnostics: None,
                 },
             },
             &workspace,

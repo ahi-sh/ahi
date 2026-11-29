@@ -14,13 +14,25 @@ use std::time::{Duration, Instant};
 #[path = "support/fixture_directory.rs"]
 mod fixture_directory;
 
+#[path = "exec/build_context.rs"]
+mod build_context;
 #[path = "exec/code_search.rs"]
 mod code_search;
+#[cfg(unix)]
+#[path = "exec/command_diagnostics.rs"]
+mod command_diagnostics;
 #[path = "exec/hdl_search.rs"]
 mod hdl_search;
+#[path = "exec/navigation_compiled.rs"]
+mod navigation_compiled;
+#[path = "exec/navigation_interpreted.rs"]
+mod navigation_interpreted;
 
 #[path = "exec/python_symbols.rs"]
 mod python_symbols;
+#[cfg(unix)]
+#[path = "exec/ssh_command.rs"]
+mod ssh_command;
 #[path = "exec/symbol_lookup.rs"]
 mod symbol_lookup;
 

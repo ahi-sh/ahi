@@ -13,6 +13,7 @@ pub(in crate::tools) struct OpenedRead {
 pub(crate) struct Workspace {
     pub(crate) scratch: crate::tools::Scratch,
     pub(crate) parallelism: usize,
+    pub(in crate::tools) cache: PathBuf,
     root: PathBuf,
     host_paths: bool,
     #[cfg(unix)]
@@ -32,7 +33,16 @@ impl Workspace {
         // Every ahi directory is off limits, whichever category it holds.
         let excluded = [&state.config, &state.data, &state.state, &state.cache]
             .into_iter()
-            .filter_map(|dir| dir.canonicalize().ok())
+            .filter_map(|dir| {
+                let path = std::path::absolute(dir).ok()?;
+                let (ancestor, base) = path.ancestors().find_map(|ancestor| {
+                    ancestor
+                        .canonicalize()
+                        .ok()
+                        .map(|resolved| (ancestor, resolved))
+                })?;
+                Some(base.join(path.strip_prefix(ancestor).ok()?))
+            })
             .collect();
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         let read_root = ahi_unix::directory::Directory::open(&root)
@@ -40,6 +50,7 @@ impl Workspace {
         Ok(Self {
             scratch: Default::default(),
             parallelism: std::thread::available_parallelism().map_or(1, |count| count.get()),
+            cache: state.cache.clone(),
             host_paths: false,
             #[cfg(unix)]
             volume: Default::default(),
@@ -90,6 +101,7 @@ impl Workspace {
                 excluded: self.excluded.clone(),
                 scratch: self.scratch.clone(),
                 parallelism: self.parallelism,
+                cache: self.cache.clone(),
             }))
         };
         // Unix has one volume anchor. Keep its no-follow descriptor across the

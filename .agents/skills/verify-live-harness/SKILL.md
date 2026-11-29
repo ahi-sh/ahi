@@ -47,7 +47,16 @@ Run `uv run --no-project --offline scripts/smoke-model-picker.py --binary target
 
 For concurrent read batches, run the HTTP checks above. Run `cargo test --all-features --lib measure_parallel_read_batch -- --ignored --nocapture` to measure the same eight reads sequentially and together. A single-CPU host executes the calls serially.
 
-For structural and semantic search, run the ignored CLI acceptance tests individually with the operator analyzers on the test process's PATH. See [source search](../../../docs/SOURCE_SEARCH.md) for provider requirements. Inspect both the tool messages in the loopback request and the unchanged source after a preview. If a provider is unavailable, record which acceptance case could not run.
+For structural and semantic search, run the ignored CLI acceptance tests individually with the operator analyzers on the test process's PATH. See [source search](../../../docs/SOURCE_SEARCH.md) for provider requirements. In the ast-grep fixture, check that a malformed pattern reports a syntax error and an empty C search names the parsed node kind. Use `selector: "call_expression"` with `emit($X);` to verify nested calls and their replacement ranges. In the Verilator fixture, check named ports against the selected build and ensure a partial structural pattern preserves the source during preview. Inspect both the tool messages in the loopback request and the unchanged source after a preview. If a provider is unavailable, record which acceptance case could not run.
+
+For Python symbol changes, put an operator-provided `ty` executable and an isolated uv-managed Python on the serving process's `PATH`. Run the model-facing symbol and structural checks separately:
+
+```sh
+cargo test --locked --all-features --test exec python_symbols:: -- --ignored
+cargo test --locked --all-features --test exec code_search:: -- --ignored
+```
+
+The first check needs ty. Trace an imported alias from a call to its original definition and back to its uses. Compare workspace-relative paths and one-based UTF-16 ranges, including a call after a non-ASCII character. Check an unrelated declaration with the same name. The second check needs ast-grep. Compare matched source with a multiline Python call and check that a comment containing the same spelling is excluded. Inspect the returned tool content on failure: a successful CLI exit can still carry a provider error.
 
 ## Choose a probe
 
@@ -72,3 +81,14 @@ For numbered reads, line edits, or search context, run `cargo test --all-feature
 3. Submit a natural-language request. Don't supply the JSON template or the expected hidden value. Observe picker state, approval prompt, streaming, and exit only where relevant. On failure, don't broaden permissions or spend another turn without authorization.
 4. Inspect `ahi session show "$id" --json` with the same binary/state. Pair each assistant `calls[].id` with its tool `result.call_id`; inspect arguments, exit code and content/presentation. Compare against the fixture and the observed screen. Distinguish a malformed request, a policy decision, an execution error and a display-only failure.
 5. Report binary version, model, surface, requested/active mode, fixture, session ID and separate verdicts for invocation, effect and display. Mark unobserved layers **not tested**. Keep captures local, then remove only the disposable fixture.
+
+
+## Verify per-call SSH and build evidence
+
+Run `cargo test --locked --all-features --test exec build_context:: -- --include-ignored` for build inspection. Installations of Clang, uv, Cargo, Icarus Verilog, Verilator and Yosys must already be available for the toolchain fixture.
+
+Run `cargo test --locked --all-features --test exec ssh_command:: -- --ignored` on a host with an OpenSSH client and server that support a disposable loopback login. The fixture creates temporary keys, a known-hosts file and separate local and SSH checkout directories. Check the target name advertised to the model, exact remote argument values, execution directory, exit status and policy denials. Use the tool result from the build host to establish which compiler and header the selected translation unit used. The operator configuration and policy examples are in `docs/BUILD_CONTEXT.md`.
+
+For source navigation, run `cargo test --locked --all-features --test exec navigation_ -- --include-ignored`. Verify that a returned declaration range opens the intended source lines. Trace two configured executables and two hardware instances sharing a definition. Check a Python dispatch site that depends on runtime input.
+
+For build diagnostics, run `cargo test --locked --all-features --test exec command_diagnostics:: -- --include-ignored` plus the SSH checks above. Set `AHI_TEST_PYTHON` to an existing Python interpreter with pytest if the uv default lacks pytest. Use the actual C/C++, Rust and HDL tools. Compare the recorded source and command with their output. Check a refused SSH connection separately from a remote program exiting 255. Recheck a matching source after editing the local copy, then rerun a corrected build. See `docs/BUILD_CONTEXT.md` for log retention and source mapping.

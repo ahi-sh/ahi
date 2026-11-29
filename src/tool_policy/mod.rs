@@ -54,6 +54,7 @@ pub(crate) enum ActionKind {
     ToolCall,
     FileWrite,
     Command,
+    SshCommand,
     SkillCommand,
     Delegate,
     /// `action: skill`: the model may read the named skill's text through
@@ -80,6 +81,8 @@ pub(crate) struct ToolRule {
     /// names, matched the same way against the call's label; for `skill`,
     /// the one skill name.
     pub(crate) argv: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) ssh_target: Option<String>,
     /// Skill identity and script selectors for a skill-relative command.
     pub(crate) skill_script: Option<(String, String)>,
     /// `command` only: toolchain variable names passed through to the
@@ -332,6 +335,42 @@ mod tests {
                 (_, unexpected) => panic!("{dir} cargo {subcommand}: {unexpected:?}"),
             }
         }
+        let remote = parse(
+            &src.replace(
+                "        - argv_prefixes:",
+                "        - ssh_target: build-arm\n          argv_prefixes:",
+            ),
+            "fixture",
+            &TOOLS,
+        )
+        .unwrap();
+        let args = argv(&["cargo", "test"]);
+        assert!(matches!(
+            remote.evaluate_ssh("build-arm", "crates/api", &args),
+            Verdict::Ask { .. }
+        ));
+        assert!(matches!(
+            remote.evaluate_ssh("BUILD-ARM", "crates/api", &args),
+            Verdict::Deny { .. }
+        ));
+        assert!(matches!(
+            remote.evaluate("run_command", "crates/api", &args),
+            Verdict::Deny { .. }
+        ));
+        let catalog = remote.command_catalog(std::iter::empty());
+        assert!(!catalog.argv);
+        assert_eq!(catalog.ssh_targets, ["build-arm"]);
+        for mode in [
+            ExecutionMode::ReadOnly,
+            ExecutionMode::ReadWrite,
+            ExecutionMode::FullAccess,
+        ] {
+            let built_in = ActionPolicy::from_installed(Some(remote.clone()), &mode).unwrap();
+            assert!(matches!(
+                built_in.evaluate_ssh("build-arm", "crates/api", &args),
+                Verdict::Deny { .. }
+            ));
+        }
         for invalid in ["[]", "['']", "[../elsewhere]", "null"] {
             assert!(parse(
                 &src.replace("[crates/api, crates/cli]", invalid),
@@ -475,6 +514,8 @@ mod tests {
              - {id: cargo-test, action: command, match: {argv: [cargo, test]}, effect: approve, toolchain_env: [CARGO_TARGET_DIR]}\n\
              - {id: cargo-any, action: command, match: {argv: [cargo]}, effect: approve, ask: true}\n\
              - {id: scripts, action: command, match: {argv: [sh], path: scripts}, effect: approve, ask: true}\n\
+             - {id: remote-build, action: command, match: {ssh_target: arm, argv: [make], path: fw}, effect: approve, ask: true}\n\
+             - {id: remote-clean, action: command, match: {ssh_target: arm, argv: [make, clean], path: fw}, effect: deny}\n\
              - {id: no-publish, action: command, match: {argv: [cargo, publish]}, effect: deny}\n",
         );
         assert_eq!(policy.advertised_tools(), ["run_command"]);
@@ -486,6 +527,28 @@ mod tests {
         let ask = |rule: &str| Verdict::Ask {
             rule_id: rule.into(),
         };
+        assert_eq!(
+            policy.evaluate_ssh("arm", "fw/src", &argv(&["make"])),
+            ask("remote-build")
+        );
+        assert_eq!(
+            policy.evaluate_ssh("arm", "FW/src", &argv(&["make", "clean"])),
+            Verdict::Deny {
+                rule_id: Some("remote-clean".into())
+            }
+        );
+        assert_eq!(
+            policy.evaluate_ssh("arm", "host", &argv(&["make"])),
+            Verdict::Deny { rule_id: None }
+        );
+        assert_eq!(
+            policy.evaluate_ssh("arm", "", &argv(&["cargo", "test"])),
+            Verdict::Deny { rule_id: None }
+        );
+        assert_eq!(
+            policy.evaluate("run_command", "fw", &argv(&["make"])),
+            Verdict::Deny { rule_id: None }
+        );
         assert_eq!(
             policy.evaluate(
                 "run_command",
@@ -575,6 +638,9 @@ mod tests {
                 rule("action: command, match: {path: src}, effect: approve"),
                 "match.argv is required",
             ),
+            (rule("action: command, match: {argv: [make], ssh_target: 'build*'}, effect: approve"),"exact saved target"),
+            (rule("action: command, match: {argv: [make], ssh_target: arm}, effect: approve, toolchain_env: [CARGO_TARGET_DIR]"),"do not forward local"),
+            (rule("action: tool_call, match: {tool: read_file, ssh_target: arm}, effect: approve"),"only to action: command"),
             (
                 rule("action: command, match: {argv: []}, effect: approve"),
                 "at least one non-empty token",

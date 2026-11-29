@@ -28,10 +28,36 @@ pub(super) fn run(
         query.config.as_deref().unwrap_or("compile_commands.json"),
         query.source.as_deref().unwrap_or(&query.file),
         query.select.as_deref(),
+        None,
     )?;
-    let clang = analysis_program(workspace.root(), "clang")
-        .ok_or("C/C++ analysis unavailable: clang is required on the operator PATH")?;
     let language = if query.language == "cpp" { "c++" } else { "c" };
+    with_ast(
+        workspace,
+        scope,
+        &unit,
+        language,
+        cancel,
+        |tree, files, staging| {
+            let mut index = Index {
+                files,
+                ..Default::default()
+            };
+            index.collect(tree);
+            index.lookup(staging, scope, query)
+        },
+    )
+}
+
+pub(super) fn with_ast<T>(
+    workspace: &Workspace,
+    scope: &str,
+    unit: &super::compilation_database::CompilationUnit,
+    language: &str,
+    cancel: &AtomicBool,
+    inspect: impl FnOnce(&Node, HashMap<PathBuf, String>, &Path) -> Result<T, &'static str>,
+) -> Result<T, &'static str> {
+    let clang = analysis_program(workspace.root(), "clang")
+        .ok_or("C/C++ analysis unavailable: clang is required on the operator PATH. See `ahi tools setup`.")?;
     let directory = workspace.resolve(scope)?;
     let flags = compiler_flags(
         &unit.argv,
@@ -126,12 +152,7 @@ pub(super) fn run(
         return Err(UNAVAILABLE);
     }
     let tree: Node = serde_json::from_slice(&output).map_err(|_| UNAVAILABLE)?;
-    let mut index = Index {
-        files,
-        ..Default::default()
-    };
-    index.collect(&tree);
-    index.lookup(&staging, scope, query)
+    inspect(&tree, files, &staging)
 }
 
 fn compiler_flags(
@@ -215,7 +236,9 @@ fn compiler_flags(
             output.extend(["-triple".into(), target.into()]);
             continue;
         }
-        if arg.starts_with("-std=") || matches!(arg, "-O0" | "-O1" | "-O2" | "-O3" | "-Os" | "-Oz")
+        if arg == "-ffreestanding"
+            || arg.starts_with("-std=")
+            || matches!(arg, "-O0" | "-O1" | "-O2" | "-O3" | "-Os" | "-Oz")
         {
             output.push(arg.to_owned());
             continue;
@@ -238,23 +261,26 @@ fn compiler_flags(
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Node {
-    kind: String,
-    id: Option<String>,
-    name: Option<String>,
+pub(super) struct Node {
+    pub(super) parent_decl_context_id: Option<String>,
+    pub(super) mangled_name: Option<String>,
+    pub(super) storage_class: Option<String>,
+    pub(super) kind: String,
+    pub(super) id: Option<String>,
+    pub(super) name: Option<String>,
     previous_decl: Option<String>,
     referenced_decl: Option<Declaration>,
     referenced_member_decl: Option<String>,
     #[serde(default)]
-    is_implicit: bool,
+    pub(super) is_implicit: bool,
     #[serde(default)]
     complete_definition: bool,
     #[serde(default)]
-    loc: Value,
+    pub(super) loc: Value,
     #[serde(default)]
-    range: Value,
+    pub(super) range: Value,
     #[serde(default)]
-    inner: Vec<Node>,
+    pub(super) inner: Vec<Node>,
 }
 #[derive(Deserialize)]
 struct Declaration {
