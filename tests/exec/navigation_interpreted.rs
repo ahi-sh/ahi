@@ -39,12 +39,13 @@ const TOP: &str = concat!(
     "module Top(input wire clk, reset, output reg state);\n",
     "  Child left(\n",
     "    .signal(clk)),\n",
-    "    right(.signal(reset));\n",
+    "    right(reset);\n",
     "  always @(posedge clk) begin : sample\n",
     "    if (reset) begin : clear_state\n",
     "      state <= 0;\n",
     "    end\n",
     "  end\n",
+    "  Monitor monitor();\n",
     "endmodule\n",
 );
 
@@ -164,7 +165,8 @@ fn python_entries_and_nested_python_and_hdl_source_ranges() {
             "left",
             "right",
             "sample",
-            "clear_state"
+            "clear_state",
+            "monitor"
         ]
     );
     assert_eq!(rows[7]["parent"], "sample");
@@ -208,7 +210,7 @@ fn hardware_navigation_preserves_instance_paths_to_shared_definitions() {
     fs::write(src.join("Top.sv"), TOP).unwrap();
     fs::write(
         src.join("Child.sv"),
-        "module Child(input wire signal);\nendmodule\n",
+        "module Child(input wire signal);\nendmodule\nmodule Monitor();\nendmodule\n",
     )
     .unwrap();
     let analysis = Command::new("verilator")

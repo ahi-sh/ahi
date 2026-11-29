@@ -23,7 +23,7 @@ pub(super) fn outline(path: &str, text: &str) -> Result<Value, &'static str> {
             .map(|(_, name)| *name)
             .or_else(|| module.map(|(_, name)| name));
         match source.at(i) {
-            "module" | "macromodule" if source.identifier(i + 1) => {
+            "module" | "macromodule" if source.name(i + 1) => {
                 let name = source.at(i + 1);
                 declaration = Some(
                     json!({"kind":"module","name":name,"parent":null,"start_line":line,"end_line":line}),
@@ -37,7 +37,7 @@ pub(super) fn outline(path: &str, text: &str) -> Result<Value, &'static str> {
                 blocks.clear();
             }
             "begin" if module.is_some() => {
-                let named = source.at(i + 1) == ":" && source.identifier(i + 2);
+                let named = source.at(i + 1) == ":" && source.name(i + 2);
                 blocks.push(named.then_some((rows.len(), source.at(i + 2))));
                 if named {
                     declaration = Some(
@@ -65,7 +65,7 @@ pub(super) fn outline(path: &str, text: &str) -> Result<Value, &'static str> {
                             }
                             ")" | "," | ";" => break,
                             "=" => initializer = true,
-                            _ if !initializer && source.identifier(item) => name = Some(item),
+                            _ if !initializer && source.name(item) => name = Some(item),
                             _ => {}
                         }
                         item += 1;
@@ -73,10 +73,7 @@ pub(super) fn outline(path: &str, text: &str) -> Result<Value, &'static str> {
                     if let Some(name) = name {
                         rows.push(json!({"kind":"port","name":source.at(name),"parent":parent,"path":path,"start_line":first_line,"end_line":token_line(item.saturating_sub(1))}));
                     }
-                    if source.at(item) != ","
-                        || !source.identifier(item + 1)
-                        || matches!(source.at(item + 1), "input" | "output" | "inout" | "ref")
-                    {
+                    if source.at(item) != "," || !source.name(item + 1) {
                         break;
                     }
                     item += 1;
@@ -85,20 +82,11 @@ pub(super) fn outline(path: &str, text: &str) -> Result<Value, &'static str> {
                 i = item.saturating_sub(1);
             }
             _ if module.is_some() => {
-                if let Some(mut instance) = source.first_instance(i) {
-                    let mut first_line = line;
-                    loop {
-                        rows.push(json!({"kind":"instance","name":instance.name,"module":instance.module,"parent":parent,"path":path,"start_line":first_line,"end_line":token_line(instance.end)}));
-                        i = instance.end;
-                        if source.at(i) != "," {
-                            break;
-                        }
-                        let Some(next) = source.instance_at(instance.module, i + 1) else {
-                            break;
-                        };
-                        first_line = token_line(i + 1);
-                        instance = next;
+                if let Some(statement) = source.statement(i) {
+                    for instance in statement.instances {
+                        rows.push(json!({"kind":"instance","name":instance.name,"module":statement.module,"parent":parent,"path":path,"start_line":token_line(instance.start),"end_line":token_line(instance.end)}));
                     }
+                    i = statement.end;
                 }
             }
             _ => {}

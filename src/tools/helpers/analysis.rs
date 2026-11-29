@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::io::Read;
 use std::path::Path;
-use std::process::{ChildStdout, Command, ExitStatus, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -69,18 +69,39 @@ pub(in crate::tools) fn snapshot(
     Ok(selected)
 }
 
+/// Run an analysis provider and read its standard output.
 pub(in crate::tools) fn run<T: Send>(
+    command: Command,
+    cancel: &AtomicBool,
+    read: impl FnOnce(Box<dyn Read + Send>) -> Result<T, &'static str> + Send,
+) -> Result<(ExitStatus, T), &'static str> {
+    execute(command, cancel, false, read)
+}
+
+/// Run an analysis provider and read its standard error instead, for
+/// diagnostics the provider never writes to standard output.
+pub(in crate::tools) fn run_stderr<T: Send>(
+    command: Command,
+    cancel: &AtomicBool,
+    read: impl FnOnce(Box<dyn Read + Send>) -> Result<T, &'static str> + Send,
+) -> Result<(ExitStatus, T), &'static str> {
+    execute(command, cancel, true, read)
+}
+
+fn execute<T: Send>(
     mut command: Command,
     cancel: &AtomicBool,
-    read: impl FnOnce(ChildStdout) -> Result<T, &'static str> + Send,
+    stderr: bool,
+    read: impl FnOnce(Box<dyn Read + Send>) -> Result<T, &'static str> + Send,
 ) -> Result<(ExitStatus, T), &'static str> {
     if cancel.load(Ordering::Relaxed) {
         return Err("analysis cancelled");
     }
+    let (piped, discarded) = (Stdio::piped, Stdio::null);
     command
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stdout(if stderr { discarded() } else { piped() })
+        .stderr(if stderr { piped() } else { discarded() });
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -89,10 +110,14 @@ pub(in crate::tools) fn run<T: Send>(
     let mut child = command
         .spawn()
         .map_err(|_| "cannot start analysis provider")?;
-    let stdout = child.stdout.take().expect("analysis stdout is piped");
+    let stream: Box<dyn Read + Send> = if stderr {
+        Box::new(child.stderr.take().expect("analysis stderr is piped"))
+    } else {
+        Box::new(child.stdout.take().expect("analysis stdout is piped"))
+    };
     let deadline = Instant::now() + Duration::from_secs(30);
     thread::scope(|scope| {
-        let reader = scope.spawn(move || read(stdout));
+        let reader = scope.spawn(move || read(stream));
         let status = loop {
             if cancel.load(Ordering::Relaxed) {
                 break Err("analysis cancelled");

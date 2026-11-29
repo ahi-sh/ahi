@@ -47,7 +47,7 @@ Run `uv run --no-project --offline scripts/smoke-model-picker.py --binary target
 
 For concurrent read batches, run the HTTP checks above. Run `cargo test --all-features --lib measure_parallel_read_batch -- --ignored --nocapture` to measure the same eight reads sequentially and together. A single-CPU host executes the calls serially.
 
-For structural and semantic search, run the ignored CLI acceptance tests individually with the operator analyzers on the test process's PATH. See [source search](../../../docs/SOURCE_SEARCH.md) for provider requirements. Inspect both the tool messages in the loopback request and the unchanged source after a preview. If a provider is unavailable, record which acceptance case could not run.
+For structural and semantic search, run the ignored CLI acceptance tests individually with the operator analyzers on the test process's PATH. See [source search](../../../docs/SOURCE_SEARCH.md) for provider requirements. In the ast-grep fixture, check that a malformed pattern reports a syntax error and an empty C search names the parsed node kind. Use `selector: "call_expression"` with `emit($X);` to verify nested calls and their replacement ranges. In the Verilator fixture, check named ports against the selected build and ensure a partial structural pattern preserves the source during preview. Inspect both the tool messages in the loopback request and the unchanged source after a preview. If a provider is unavailable, record which acceptance case could not run.
 
 For Python symbol changes, put an operator-provided `ty` executable and an isolated uv-managed Python on the serving process's `PATH`. Run the model-facing symbol and structural checks separately:
 
