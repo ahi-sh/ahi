@@ -12,7 +12,12 @@ use std::sync::{
 
 static TOKENS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?s)//[^\n]*|/\*.*?(?:\*/|$)|"(?:\\.|[^"\\])*"|\\[^\s]+|`[a-zA-Z_]\w*|[a-zA-Z_$][\w$]*|\S"#,
+        concat!(
+            r#"(?s)//[^\n]*|/\*.*?(?:\*/|$)|"(?:\\.|[^"\\])*"|\\[^\s]+|`[a-zA-Z_]\w*|[a-zA-Z_$][\w$]*|"#,
+            r"<<<=|>>>=|<<<|>>>|<<=|>>=|<<|>>|===|!==|==\?|!=\?|==|!=|<=|>=|",
+            r"\|->|\|=>|<->|->>|->|=>|\*>|&&&|&&|\|\||\+\+|--|\*\*|~&|~\||~\^|\^~|",
+            r"\+:|-:|::|##|:=|:/|[+*/%&^|-]=|\S"
+        ),
     )
     .unwrap()
 });
@@ -445,7 +450,7 @@ impl<'a> Source<'a> {
         if !self.name(i)
             || matches!(
                 self.at(i.wrapping_sub(1)),
-                "function" | "automatic" | "static" | ":" | "."
+                "function" | "automatic" | "static" | ":" | "::" | "."
             )
         {
             return None;
@@ -737,7 +742,15 @@ pub(in crate::tools) fn matches(
                 continue;
             };
             if let Some((captures, complete)) = pattern.matches(&actual)? {
-                if replacement.is_none() || complete {
+                if replacement.is_none()
+                    || (complete
+                        && !source.tokens[actual.start..actual.end].iter().any(|token| {
+                            matches!(
+                                token.text,
+                                "`ifdef" | "`ifndef" | "`elsif" | "`else" | "`endif"
+                            )
+                        }))
+                {
                     results.push(SourceMatch {
                         file,
                         start: source.tokens[actual.start].start,
@@ -812,6 +825,31 @@ mod tests {
         assert_eq!(search(&source, "Child $I(.rst($R));").len(), 1);
         let dangling = module("  Child u(.clk(c)\n`ifdef X\n    , .rst(r)\n`endif\n  );");
         assert_eq!(search(&dangling, "Child $I(.rst(r));").len(), 1);
+    }
+
+    #[test]
+    fn previews_preserve_conditional_compilation() {
+        let source = module("Child u(.clk(c)\n`ifdef RESET\n, .rst(r)\n`endif\n);");
+        let pattern = "Child $I(.clk($C), .rst($R));";
+        assert_eq!(search(&source, pattern).len(), 1);
+        assert!(rewrite(&source, pattern, "Kid $I(.clk($C), .rst($R));").is_empty());
+        let source = module("Child #(\n`ifdef WIDE\n.W(8)\n`endif\n) u();");
+        let pattern = "Child #(.W($W)) $I();";
+        assert_eq!(search(&source, pattern).len(), 1);
+        assert!(rewrite(&source, pattern, "Kid #(.W($W)) $I();").is_empty());
+    }
+
+    #[test]
+    fn connection_expressions_distinguish_adjacent_operators() {
+        let source = module("Child a(.clk(x && y));\nChild b(.clk(x & &y));");
+        assert_eq!(
+            search(&source, "Child $I(.clk(x&&y));"),
+            ["Child a(.clk(x && y));"]
+        );
+        assert_eq!(
+            search(&source, "Child $I(.clk(x & &y));"),
+            ["Child b(.clk(x & &y));"]
+        );
     }
 
     #[test]

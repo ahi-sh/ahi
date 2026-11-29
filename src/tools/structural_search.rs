@@ -187,12 +187,13 @@ fn interpret(status: Option<i32>, report: &str) -> Result<Option<String>, &'stat
         .next()
         .and_then(|line| line.split_whitespace().next())
         .map(str::to_owned);
-    if kind.as_deref() == Some("ERROR")
-        || report.contains("Pattern contains an ERROR node")
-        || lines.any(|line| {
-            let node = line.trim_start();
-            node.starts_with("ERROR") || node.starts_with("MISSING")
-        })
+    if matches!(kind.as_deref(), Some("ERROR" | "MISSING"))
+        || report
+            .lines()
+            .any(|line| line.starts_with("Warning: Pattern contains an ERROR node"))
+        || lines
+            .take_while(|line| !line.is_empty())
+            .any(|line| matches!(line.split_whitespace().next(), Some("ERROR" | "MISSING")))
     {
         return Err(BROKEN);
     }
@@ -298,6 +299,15 @@ mod tests {
         assert_eq!(interpret(Some(0), BROKEN_C), Err(BROKEN));
         assert_eq!(interpret(Some(1), NESTED), Err(BROKEN));
         assert_eq!(interpret(Some(8), REFUSED), Err(UNPARSED));
+    }
+
+    #[test]
+    fn rust_string_contents_are_not_parser_warnings() {
+        let report = "Debug Pattern:\nmacro_invocation\n  token_tree\n    string_literal\n      string_content Pattern contains an ERROR node\n";
+        assert_eq!(
+            interpret(Some(1), report),
+            Ok(Some("macro_invocation".into()))
+        );
     }
 
     #[test]
