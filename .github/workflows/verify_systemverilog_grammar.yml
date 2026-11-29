@@ -10,12 +10,12 @@ permissions:
 
 jobs:
   search:
-    name: Released grammar search (${{ matrix.os }})
+    name: ${{ matrix.binary }} grammar search (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     defaults:
       run:
-          shell: ${{ matrix.shell }}
+        shell: ${{ matrix.shell }}
     strategy:
       fail-fast: false
       matrix:
@@ -23,11 +23,17 @@ jobs:
           - os: ubuntu-24.04
             shell: bash
             platform: linux
+            binary: Released
             digest: 4d3ff07dc2a1fd5de4a264f6bd56d8d44195cf44a9639f717837f356dd709107
           - os: windows-2025
             shell: msys2 {0}
             platform: windows
+            binary: Released
             digest: b0f75154e1b70df5b24ddfb9a62c974aba33d52538e9235bec6e5405b7745572
+          - os: ubuntu-24.04-arm
+            shell: bash
+            platform: linux
+            binary: Branch
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -41,6 +47,18 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get install -y git build-essential
 
+      - name: Build and test the corrected ARM64 binary
+        if: matrix.binary == 'Branch'
+        env:
+          RUSTUP_TOOLCHAIN: 1.99.1
+          TARGET: aarch64-unknown-linux-musl
+        run: |
+          sudo apt-get install -y musl-tools
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target "$TARGET"
+          cargo test --locked --target "$TARGET" -p ahi-unix directory::
+          cargo test --locked --target "$TARGET" --lib util::nofollow::
+          cargo build --locked --target "$TARGET" --bin ahi
+
       - name: Install Windows UCRT64 build tools
         if: runner.os == 'Windows'
         uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c
@@ -50,18 +68,25 @@ jobs:
           update: true
           install: git make mingw-w64-ucrt-x86_64-gcc
 
-      - name: Build the documented grammar and run the released search_code tool
+      - name: Build the documented grammar and run search_code
         env:
           ARCHIVE_DIGEST: ${{ matrix.digest }}
           PLATFORM: ${{ matrix.platform }}
+          BINARY_SOURCE: ${{ matrix.binary }}
         run: |
           set -euo pipefail
           probe="$PWD/scripts/verify_released_grammar.py"
+          branch_binary="$PWD/target/aarch64-unknown-linux-musl/debug/ahi"
           cd "$(mktemp -d)"
-          archive="ahi-0.36.0-${PLATFORM}-x86_64.tar.gz"
-          curl --fail --location --retry 3 --output "$archive" "https://github.com/ahi-sh/ahi/releases/download/v0.36.0/$archive"
-          echo "$ARCHIVE_DIGEST  $archive" | sha256sum --check
-          tar -xzf "$archive"
+          version_arguments=()
+          if [[ "$BINARY_SOURCE" == Released ]]; then
+            archive="ahi-0.36.0-${PLATFORM}-x86_64.tar.gz"
+            curl --fail --location --retry 3 --output "$archive" "https://github.com/ahi-sh/ahi/releases/download/v0.36.0/$archive"
+            echo "$ARCHIVE_DIGEST  $archive" | sha256sum --check
+            tar -xzf "$archive"
+            version_arguments=(--expected-version 0.36.0)
+          fi
+          uv python install 3.14
           uv tool install ast-grep-cli@latest
           tool_bin="$(uv tool dir --bin | tr -d '\r')"
           case "$PLATFORM" in
@@ -77,6 +102,9 @@ jobs:
               cc --version
               ;;
           esac
+          if [[ "$BINARY_SOURCE" == Branch ]]; then
+            binary="$branch_binary"
+          fi
           export PATH="$tool_bin:$PATH"
           uname -sm
           git --version
@@ -96,4 +124,4 @@ jobs:
           extract_commands "$heading" >> build-grammar.sh
           cat build-grammar.sh
           source ./build-grammar.sh
-          uv run --offline --no-project "$probe" --binary "$binary"
+          uv run --offline --no-project --python 3.14 "$probe" --binary "$binary" "${version_arguments[@]}"

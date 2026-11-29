@@ -39,7 +39,7 @@ Choose the prerequisites for the host.
 From a build directory outside the inspected repositories, fetch the same parser on each platform.
 
 ```sh
-git clone https://github.com/gmlarumbe/tree-sitter-systemverilog.git
+git clone --depth 1 --branch v0.5.0 https://github.com/gmlarumbe/tree-sitter-systemverilog.git
 git -C tree-sitter-systemverilog checkout --detach 306458a919c0409e0ee53d5bf8731eb69915d7d1
 ```
 
@@ -77,6 +77,10 @@ Set `AHI_SYSTEMVERILOG_GRAMMAR` to the absolute library path in the environment 
 {"language":"systemverilog","pattern":"module m; assign $DST = $SRC; endmodule","selector":"continuous_assign","inside":"module_declaration"}
 ```
 If the grammar cannot load, check the library architecture, the exported `tree_sitter_systemverilog` symbol, and the serving process's ast-grep version.
+
+Start ahi from the shell where you exported the library path, or set the same absolute path in its launch environment. On Windows, pass the native path printed by `cygpath -aw` when starting ahi from PowerShell or a service.
+
+The released Linux ARM64 binary in v0.36.0 reports `cannot open the working directory for tools` before it starts ast-grep. That binary uses incorrect directory-open flags on ARM64. Use a build containing the ARM64 fix for that host. The v0.36.0 Linux x86-64 and Windows x64 binaries support the query above.
 
 ## Language-specific lookup
 

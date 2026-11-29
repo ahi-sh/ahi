@@ -10,13 +10,13 @@ from tempfile import TemporaryDirectory
 from threading import Thread
 
 
-def verify(binary: Path, root: Path) -> None:
+def verify(binary: Path, root: Path, expected_version: str | None) -> None:
     def output(*arguments: str) -> str:
         return subprocess.check_output([binary, *arguments], encoding="utf-8")
 
     version = output("--version").strip()
-    if version != "ahi 0.36.0":
-        raise ValueError(f"Expected ahi 0.36.0, received {version}")
+    if expected_version is not None and version != f"ahi {expected_version}":
+        raise ValueError(f"Expected ahi {expected_version}, received {version}")
     guide = output("tools", "setup")
     (query,) = [
         example
@@ -139,6 +139,11 @@ def verify(binary: Path, root: Path) -> None:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, required=True)
+    parser.add_argument("--expected-version")
     arguments = parser.parse_args()
     with TemporaryDirectory(prefix="ahi-grammar-") as directory:
-        verify(arguments.binary.resolve(strict=True), Path(directory))
+        verify(
+            arguments.binary.resolve(strict=True),
+            Path(directory),
+            arguments.expected_version,
+        )

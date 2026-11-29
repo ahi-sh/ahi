@@ -51,6 +51,8 @@ For structural and semantic search, run the ignored CLI acceptance tests individ
 
 For an enclosing-node rule, use the Rust fixture in `code_search::`. Compare the same method call inside an impl and in a free function, then check the scoped diff. For HDL, build the pinned SystemVerilog grammar using `ahi tools setup` and set `AHI_SYSTEMVERILOG_GRAMMAR` in the test process. With ast-grep and Verilator on PATH, run `cargo test --locked --all-features --test exec hdl_search:: -- --include-ignored`. Check the reported UTF-16 range after a non-ASCII prefix, a module assignment with an interface decoy, and a literal `$display` call. Compare source bytes after the preview. Run the built-in instance and selected-port lookup fixture under the same configuration.
 
+To verify an installed grammar with a release archive, check the archive digest and run the grammar build commands printed by that archive's `ahi tools setup` on the target OS and CPU. In the same environment, run `uv run --no-project scripts/verify_released_grammar.py --binary <absolute-path-to-ahi> --expected-version 0.36.0` from the checkout. The loopback checks the source, path, and UTF-16 range of the module assignment after a non-ASCII prefix. An assignment in an interface and one in a comment must be absent. Record the archive and CPU separately when verifying a source fix for a released binary.
+
 For Python symbol changes, put an operator-provided `ty` executable and an isolated uv-managed Python on the serving process's `PATH`. Run the model-facing symbol and structural checks separately:
 
 ```sh
