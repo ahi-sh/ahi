@@ -31,6 +31,8 @@ pub(crate) struct Query {
     pattern: String,
     language: Option<String>,
     selector: Option<String>,
+    inside: Option<String>,
+    metavariable_prefix: Option<String>,
     replacement: Option<String>,
     glob: Option<String>,
     limit: Option<usize>,
@@ -41,7 +43,9 @@ pub(super) fn schema(name: &'static str, directory: &str) -> ToolSchema {
         "path":{"type":"string","description":directory},
         "pattern":{"type":"string","minLength":1},
         "language":{"type":"string","enum":LANGUAGES},
-        "selector":{"type":"string","description":"ast-grep node kind that selects the part of a contextual pattern to match, for example call_expression for the C pattern emit($X); in every statement position. Not for Verilog or SystemVerilog"},
+        "selector":{"type":"string","description":"ast-grep node kind that selects the part of a contextual pattern to match, for example call_expression for the C pattern emit($X); in every statement position"},
+        "metavariable_prefix":{"type":"string","enum":["$","µ"],"description":"HDL grammar patterns only. Use µNAME for captures when matching a literal uppercase system task such as $DISPLAY."},
+        "inside":{"type":"string","description":"Require a matching ancestor of this syntax node kind, for example impl_item for Rust methods. Applies to structural search and preview."},
         "glob":{"type":"string","description":"File glob within the scope"},
         "limit":{"type":"integer","minimum":1,"maximum":500}
     });
@@ -105,20 +109,33 @@ pub(super) fn prepare(
     if query.glob.as_ref().is_some_and(|g| Glob::new(g).is_none()) {
         return Err("invalid glob pattern");
     }
-    if let Some(selector) = &query.selector {
+    if let Some(prefix) = &query.metavariable_prefix {
         if query.kind != Some(Kind::Structural)
-            || matches!(query.language.as_deref(), Some("verilog" | "systemverilog"))
+            || !matches!(query.language.as_deref(), Some("verilog" | "systemverilog"))
+            || !matches!(prefix.as_str(), "$" | "µ")
         {
-            return Err("selector applies to ast-grep structural patterns");
+            return Err("metavariable_prefix requires a Verilog or SystemVerilog structural pattern and either $ or µ");
         }
-        if selector.is_empty()
-            || selector.len() > 64
-            || !selector.starts_with(|c: char| c.is_ascii_lowercase())
-            || !selector
+    }
+    for kind in [query.selector.as_deref(), query.inside.as_deref()]
+        .into_iter()
+        .flatten()
+    {
+        if query.kind != Some(Kind::Structural) {
+            return Err("selector and inside apply only to structural patterns");
+        }
+        let name = if matches!(query.language.as_deref(), Some("verilog" | "systemverilog")) {
+            kind.strip_prefix('$').unwrap_or(kind)
+        } else {
+            kind
+        };
+        if !name.starts_with(|c: char| c.is_ascii_lowercase())
+            || !name
                 .bytes()
                 .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+            || name.len() > 64
         {
-            return Err("selector must be a lowercase ast-grep node kind such as call_expression");
+            return Err("selector and inside require a syntax node kind such as call_expression");
         }
     }
     Ok(PreparedCall {
@@ -240,15 +257,35 @@ pub(super) fn run(
                 .is_none_or(|l| language_matches(file, l))
     });
     let regex = query.text_regex()?;
-    let hdl = matches!(query.language.as_deref(), Some("verilog" | "systemverilog"));
-    let parsed = if regex.is_none() && !hdl {
-        super::structural_search::check(
-            query.language.as_deref().ok_or(INVALID)?,
-            &query.pattern,
-            query.selector.as_deref(),
+    let analyzer_language = query.language.as_deref().filter(|language| {
+        regex.is_none()
+            && !(matches!(*language, "verilog" | "systemverilog")
+                && query.selector.is_none()
+                && query.inside.is_none()
+                && query.metavariable_prefix.is_none()
+                && super::hdl::syntax::is_instance_pattern(&query.pattern))
+    });
+    let grammar_configuration = match analyzer_language {
+        Some("verilog" | "systemverilog") => Some(super::hdl_grammar::configuration(
             workspace.root(),
-            cancel,
-        )?
+            &directory,
+            &query.pattern,
+            query.replacement.as_deref(),
+            query.metavariable_prefix.as_deref().unwrap_or("$"),
+        )?),
+        _ => None,
+    };
+    let request = analyzer_language.map(|language| super::structural_search::Request {
+        language,
+        pattern: &query.pattern,
+        selector: query.selector.as_deref(),
+        inside: query.inside.as_deref(),
+        grammar_configuration: grammar_configuration.as_deref(),
+        search_directory: &directory,
+        replacement: query.replacement.as_deref(),
+    });
+    let parsed = if let Some(request) = &request {
+        super::structural_search::check(request, workspace.root(), cancel)?
     } else {
         None
     };
@@ -303,25 +340,20 @@ pub(super) fn run(
         }
         let mut hits = if let Some(regex) = &regex {
             query.text_matches(&files, regex, remaining + 1)?
-        } else if hdl {
+        } else if let Some(request) = &request {
+            super::structural_search::matches(
+                &files,
+                request,
+                remaining + 1,
+                workspace.root(),
+                cancel,
+            )?
+        } else {
             super::hdl::matches(
                 &files,
                 &query.pattern,
                 query.replacement.as_deref(),
                 remaining + 1,
-                cancel,
-            )?
-        } else {
-            super::structural_search::matches(
-                &files,
-                &super::structural_search::Request {
-                    language: query.language.as_deref().ok_or(INVALID)?,
-                    pattern: &query.pattern,
-                    selector: query.selector.as_deref(),
-                    replacement: query.replacement.as_deref(),
-                    limit: remaining + 1,
-                },
-                workspace.root(),
                 cancel,
             )?
         };
@@ -460,19 +492,13 @@ mod tests {
             json!({"path":"src","kind":"structural","language":"cpp","pattern":"$X->emit($Y);","selector":"call_expression","replacement":"$X->record($Y)"}),
         )
         .is_ok());
-        for arguments in [
+        assert!(prepared(
+            SEARCH_CODE,
             json!({"path":"src","language":"verilog","pattern":"Child $I();","selector":"module_instantiation"}),
+        ).is_ok());
+        assert!(prepared(
+            PREVIEW_REPLACEMENT,
             json!({"path":"src","kind":"regex","pattern":"emit","replacement":"record","selector":"call_expression"}),
-        ] {
-            assert!(prepared(
-                if arguments.get("kind").is_some() {
-                    PREVIEW_REPLACEMENT
-                } else {
-                    SEARCH_CODE
-                },
-                arguments
-            )
-            .is_err());
-        }
+        ).is_err());
     }
 }

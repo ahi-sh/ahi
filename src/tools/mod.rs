@@ -19,6 +19,7 @@ mod code_search;
 mod compilation_database;
 pub(crate) mod delegate;
 mod hdl;
+mod hdl_grammar;
 
 mod native_symbols;
 

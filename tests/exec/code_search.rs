@@ -19,6 +19,21 @@ fn scoped_structural_search_and_replacement_previews() {
                 json!({"path":"src","language":"python","pattern":"emit($X)","limit":1}),
             ),
             ("rust", "search_code", search("rust", "$X.emit($Y)")),
+            (
+                "inside_impl",
+                "search_code",
+                json!({"path":"src","language":"rust","pattern":"$X.emit($Y)","inside":"impl_item"}),
+            ),
+            (
+                "invalid_inside",
+                "search_code",
+                json!({"path":"src","language":"rust","pattern":"$X.emit($Y)","inside":"nonexistent_node_type","glob":"empty*.rs"}),
+            ),
+            (
+                "scoped_rewrite",
+                "preview_replacement",
+                json!({"path":"src","kind":"structural","language":"rust","pattern":"$X.emit($Y);","selector":"call_expression","inside":"impl_item","replacement":"$X.record($Y)"}),
+            ),
             ("c", "search_code", search("c", "emit($X);")),
             (
                 "positions",
@@ -113,7 +128,14 @@ fn scoped_structural_search_and_replacement_previews() {
             })
             .collect()
     };
-    // A pattern alone does not scope matches to the enclosing impl block.
+    assert_eq!(sources("inside_impl"), vec![json!("self.emit(1)")]);
+    assert!(
+        content("invalid_inside").contains("inside node kind"),
+        "{}",
+        content("invalid_inside")
+    );
+    assert!(content("scoped_rewrite").contains("+impl Widget { fn f(&self){ self.record(1); } }"));
+    assert!(!content("scoped_rewrite").contains("other.record(2)"));
     assert_eq!(
         sources("rust"),
         vec![json!("self.emit(1)"), json!("other.emit(2)")]

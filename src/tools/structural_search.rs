@@ -6,9 +6,10 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::Deserialize;
+use serde_json::json;
 
 use super::code_search::SourceMatch;
-use super::helpers::{analysis, analysis_program};
+use super::helpers::{analysis, analysis_program_outside};
 
 const MAX_RECORD_BYTES: usize = 8 * 1024 * 1024;
 const MAX_REPLACEMENT_BYTES: usize = 8 * 1024 * 1024;
@@ -108,40 +109,47 @@ fn collect(
 
 const BROKEN: &str = "the structural pattern contains a syntax error in this language; write a whole statement or expression, or set selector to the node kind to match, such as call_expression";
 const UNPARSED: &str = "ast-grep could not parse the structural pattern or selector";
+const PREFLIGHT_FAILED: &str =
+    "ast-grep could not inspect the pattern; verify the analyzer and language configuration with ahi tools setup";
 const UNAVAILABLE: &str =
     "structural analysis unavailable: ast-grep is required on the operator PATH. See `ahi tools setup`.";
 
-struct Staging {
+struct Staging<'a> {
+    language: &'a str,
     program: PathBuf,
     private: tempfile::TempDir,
     config: PathBuf,
 }
 
-impl Staging {
-    fn prepare(workspace_root: &Path) -> Result<Self, &'static str> {
-        let program = analysis_program(workspace_root, "ast-grep").ok_or(UNAVAILABLE)?;
+impl<'a> Staging<'a> {
+    fn prepare(workspace_root: &Path, request: &Request<'a>) -> Result<Self, &'static str> {
+        let program =
+            analysis_program_outside(&[workspace_root, request.search_directory], "ast-grep")
+                .ok_or(UNAVAILABLE)?;
         let private = analysis::temporary_directory(workspace_root)?;
         let config = private.path().join("sgconfig.yml");
-        fs::write(&config, "ruleDirs: []\n")
-            .map_err(|_| "cannot prepare ast-grep configuration")?;
+        let (language, contents) = match request.grammar_configuration {
+            Some(grammar) => ("systemverilog", grammar),
+            None => (request.language, "ruleDirs: []\n"),
+        };
+        fs::write(&config, contents).map_err(|_| "cannot prepare ast-grep configuration")?;
         Ok(Self {
+            language,
             program,
             private,
             config,
         })
     }
 
-    fn command(&self, language: &str, pattern: &str, selector: Option<&str>) -> Command {
+    fn command(&self, subcommand: &str) -> Command {
         let mut command = Command::new(&self.program);
         command
             .current_dir(self.private.path())
             .env_clear()
-            .args(["run", "--threads=1", "--config"])
-            .arg(&self.config)
-            .arg(format!("--lang={language}"))
-            .arg(format!("--pattern={pattern}"));
-        if let Some(selector) = selector {
-            command.arg(format!("--selector={selector}"));
+            .args([subcommand, "--threads=1", "--config"])
+            .arg(&self.config);
+        if self.language == "systemverilog" {
+            command.arg("--custom-languages=allow");
         }
         for name in [
             "HOME",
@@ -156,6 +164,42 @@ impl Staging {
         }
         command
     }
+
+    fn pattern(&self, pattern: &str, selector: Option<&str>) -> Command {
+        let mut command = self.command("run");
+        command
+            .arg(format!("--lang={}", self.language))
+            .arg(format!("--pattern={pattern}"));
+        if let Some(selector) = selector {
+            command.arg(format!("--selector={selector}"));
+        }
+        command
+    }
+
+    fn scoped_pattern(
+        &self,
+        pattern: &str,
+        selector: Option<&str>,
+        inside: &str,
+        replacement: Option<&str>,
+    ) -> Result<Command, &'static str> {
+        let pattern = match selector {
+            Some(kind) => json!({"context": pattern, "selector": kind}),
+            None => json!(pattern),
+        };
+        let mut rule = json!({
+            "id": "scoped-pattern", "language": self.language,
+            "rule": {"pattern": pattern, "inside": {"kind": inside, "stopBy": "end"}}
+        });
+        if let Some(fix) = replacement {
+            rule["fix"] = json!(fix);
+        }
+        let path = self.private.path().join("pattern.yml");
+        fs::write(&path, rule.to_string()).map_err(|_| "cannot stage structural search rule")?;
+        let mut command = self.command("scan");
+        command.arg("--rule").arg(path);
+        Ok(command)
+    }
 }
 
 fn extension(language: &str) -> Result<&'static str, &'static str> {
@@ -164,9 +208,8 @@ fn extension(language: &str) -> Result<&'static str, &'static str> {
         "python" => Ok("py"),
         "c" => Ok("c"),
         "cpp" => Ok("cpp"),
-        "verilog" | "systemverilog" => {
-            Err("ast-grep has no built-in Verilog or SystemVerilog parser")
-        }
+        "verilog" => Ok("v"),
+        "systemverilog" => Ok("sv"),
         _ => Err("unsupported structural search language"),
     }
 }
@@ -176,8 +219,10 @@ fn extension(language: &str) -> Result<&'static str, &'static str> {
 /// root node kind when the report names one, and nothing when the report
 /// has an unexpected shape, so an unfamiliar ast-grep still searches.
 fn interpret(status: Option<i32>, report: &str) -> Result<Option<String>, &'static str> {
-    if status == Some(8) {
-        return Err(UNPARSED);
+    match status {
+        Some(0 | 1) => (),
+        Some(8) => return Err(UNPARSED),
+        _ => return Err(PREFLIGHT_FAILED),
     }
     let mut lines = report
         .lines()
@@ -204,15 +249,12 @@ fn interpret(status: Option<i32>, report: &str) -> Result<Option<String>, &'stat
 /// ast-grep only warns about error nodes and then matches little or
 /// nothing, so a pattern containing one is rejected here.
 pub(super) fn check(
-    language: &str,
-    pattern: &str,
-    selector: Option<&str>,
+    request: &Request<'_>,
     workspace_root: &Path,
     cancel: &AtomicBool,
 ) -> Result<Option<String>, &'static str> {
-    extension(language)?;
-    let staging = Staging::prepare(workspace_root)?;
-    let mut command = staging.command(language, pattern, selector);
+    let staging = Staging::prepare(workspace_root, request)?;
+    let mut command = staging.pattern(request.pattern, request.selector);
     command.arg("--debug-query=pattern").arg(".");
     let (status, report) = analysis::run_stderr(command, cancel, |stderr| {
         let mut text = String::new();
@@ -222,21 +264,36 @@ pub(super) fn check(
             .map_err(|_| UNPARSED)?;
         Ok(text)
     })?;
-    interpret(status.code(), &report)
+    let kind = interpret(status.code(), &report)?;
+    if let Some(inside) = request.inside {
+        let mut command =
+            staging.scoped_pattern(request.pattern, request.selector, inside, None)?;
+        command.arg("--stdin").arg("--json=stream");
+        let (status, _) = analysis::run(command, cancel, |mut output| {
+            std::io::copy(&mut output, &mut std::io::sink()).map_err(|_| UNPARSED)
+        })?;
+        if !status.success() {
+            return Err("ast-grep could not compile the enclosing rule; check the inside node kind for this language");
+        }
+    }
+    Ok(kind)
 }
 
 /// One ast-grep query over staged copies of the selected files.
 pub(super) struct Request<'a> {
+    pub(super) search_directory: &'a Path,
     pub(super) language: &'a str,
     pub(super) pattern: &'a str,
     pub(super) selector: Option<&'a str>,
+    pub(super) inside: Option<&'a str>,
     pub(super) replacement: Option<&'a str>,
-    pub(super) limit: usize,
+    pub(super) grammar_configuration: Option<&'a str>,
 }
 
 pub(super) fn matches(
     files: &[(String, String)],
     request: &Request<'_>,
+    limit: usize,
     workspace_root: &Path,
     cancel: &AtomicBool,
 ) -> Result<Vec<SourceMatch>, &'static str> {
@@ -244,20 +301,25 @@ pub(super) fn matches(
         language,
         pattern,
         selector,
+        inside,
         replacement,
-        limit,
+        ..
     } = *request;
     let extension = extension(language)?;
     if files.is_empty() {
         return Ok(Vec::new());
     }
-    let staging = Staging::prepare(workspace_root)?;
-    let mut command = staging.command(language, pattern, selector);
-    command.arg("--json=stream");
-    if let Some(replacement) = replacement {
-        command.arg(format!("--rewrite={replacement}"));
-    }
-    command.arg("--");
+    let staging = Staging::prepare(workspace_root, request)?;
+    let mut command = if let Some(inside) = inside {
+        staging.scoped_pattern(pattern, selector, inside, replacement)?
+    } else {
+        let mut command = staging.pattern(pattern, selector);
+        if let Some(replacement) = replacement {
+            command.arg(format!("--rewrite={replacement}"));
+        }
+        command
+    };
+    command.args(["--json=stream", "--"]);
     for (index, (_, source)) in files.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
             return Err("structural search cancelled");
@@ -313,10 +375,11 @@ mod tests {
     #[test]
     fn unfamiliar_reports_do_not_block_the_search() {
         assert_eq!(interpret(Some(1), ""), Ok(None));
+        assert_eq!(interpret(Some(0), "unknown successful report\n"), Ok(None));
         assert_eq!(
             interpret(Some(2), "unknown option --debug-query\n"),
-            Ok(None)
+            Err(PREFLIGHT_FAILED)
         );
-        assert_eq!(interpret(None, "Debug Pattern:\n"), Ok(None));
+        assert_eq!(interpret(None, "Debug Pattern:\n"), Err(PREFLIGHT_FAILED));
     }
 }
