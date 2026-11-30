@@ -2591,9 +2591,9 @@ mod tests {
             .unwrap();
         screen.poll_backend();
         let rows = draw_lines(&mut screen, 100, 12);
-        assert!(rows
-            .iter()
-            .any(|row| row.contains("Reconnecting 2/3 · 0.0s · Esc cancels")));
+        assert!(rows.iter().any(|row| {
+            row.contains("Reconnecting 2/3 · ") && row.contains("ms · Esc cancels")
+        }));
         sender
             .send(ResponseEvent::Failed {
                 message: "cannot reach the gateway after 3 connection attempts".into(),
@@ -2725,7 +2725,7 @@ mod tests {
         let hint = draw_lines(&mut screen, 100, 12);
         assert!(hint
             .iter()
-            .any(|row| row.contains("Thinking... · 0.0s · Esc cancels")));
+            .any(|row| { row.contains("Thinking... · ") && row.contains("ms · Esc cancels") }));
         backend
             .sender
             .as_ref()
@@ -3814,7 +3814,7 @@ mod tests {
         let expected = transcript::render::wrapped_lines(&live, 80);
         assert!(expected.iter().any(|line| line
             .to_string()
-            .contains("edit_file src/a.rs · +1 -1 · 0.4s")));
+            .contains("edit_file src/a.rs · +1 -1 · 400ms")));
         assert!(expected
             .iter()
             .any(|line| line.to_string().contains("cargo test · exit 1 · 3.8s")));
@@ -3875,7 +3875,7 @@ mod tests {
                 .trim_end()
                 .to_string()
         };
-        assert_eq!(line(1), " ✓ edit_file src/main.rs · +1 -1 · 0.4s");
+        assert_eq!(line(1), " ✓ edit_file src/main.rs · +1 -1 · 400ms");
         assert_eq!(line(4), " 2   -old");
         assert_eq!(line(5), "   2 +new");
         assert_eq!(buffer[(6, 4)].fg, Color::Rgb(255, 160, 160));
@@ -4900,7 +4900,7 @@ mod tests {
         let rows = draw_lines(&mut screen, 100, 12);
         assert!(rows
             .iter()
-            .any(|row| row.contains("Thinking... · 0.0s · Esc cancels")));
+            .any(|row| { row.contains("Thinking... · ") && row.contains("ms · Esc cancels") }));
         let sender = backend.sender.as_ref().unwrap();
         sender.send(ResponseEvent::TextDelta("hi".into())).unwrap();
         sender.send(ResponseEvent::Completed).unwrap();
