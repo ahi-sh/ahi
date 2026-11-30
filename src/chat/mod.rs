@@ -2723,9 +2723,9 @@ mod tests {
             .unwrap();
         assert!(screen.response_in_progress());
         let hint = draw_lines(&mut screen, 100, 12);
-        assert!(hint.iter().any(|row| {
-            row.contains("Thinking... · ") && row.contains("ms · Esc cancels")
-        }));
+        assert!(hint
+            .iter()
+            .any(|row| { row.contains("Thinking... · ") && row.contains("ms · Esc cancels") }));
         backend
             .sender
             .as_ref()
@@ -4898,9 +4898,9 @@ mod tests {
         press_hanging(&mut screen, &mut backend, KeyCode::Enter);
         assert!(screen.turn_started.is_some());
         let rows = draw_lines(&mut screen, 100, 12);
-        assert!(rows.iter().any(|row| {
-            row.contains("Thinking... · ") && row.contains("ms · Esc cancels")
-        }));
+        assert!(rows
+            .iter()
+            .any(|row| { row.contains("Thinking... · ") && row.contains("ms · Esc cancels") }));
         let sender = backend.sender.as_ref().unwrap();
         sender.send(ResponseEvent::TextDelta("hi".into())).unwrap();
         sender.send(ResponseEvent::Completed).unwrap();
