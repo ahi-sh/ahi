@@ -86,10 +86,20 @@ pub(crate) fn token(kind: super::highlight::Token) -> Style {
     Style::default().fg(color)
 }
 
-/// `0.4s`, `3.8s`, `12s`, `1m 12s`, `1h 02m`.
+/// `742µs`, `38ms`, `999ms`, `1.0s`, `3.8s`, `12s`, `1m 12s`, `1h 02m`.
 pub(crate) fn duration(d: std::time::Duration) -> String {
     let secs = d.as_secs();
-    if secs < 10 {
+    if secs == 0 {
+        let micros = d.as_micros();
+        if micros < 1_000 {
+            // Sub-millisecond calls are real; never round a measurement to 0.
+            format!("{micros}µs")
+        } else {
+            // Sub-second tool calls are common; show milliseconds instead of a
+            // misleading `0.0s`.
+            format!("{}ms", d.as_millis())
+        }
+    } else if secs < 10 {
         format!("{:.1}s", d.as_secs_f64())
     } else if secs < 60 {
         format!("{secs}s")
@@ -107,7 +117,14 @@ mod tests {
 
     #[test]
     fn durations_read_like_a_stopwatch() {
-        assert_eq!(duration(Duration::from_millis(400)), "0.4s");
+        assert_eq!(duration(Duration::from_nanos(1)), "0µs");
+        assert_eq!(duration(Duration::from_micros(0)), "0µs");
+        assert_eq!(duration(Duration::from_micros(7)), "7µs");
+        assert_eq!(duration(Duration::from_micros(999)), "999µs");
+        assert_eq!(duration(Duration::from_micros(1_000)), "1ms");
+        assert_eq!(duration(Duration::from_micros(38_000)), "38ms");
+        assert_eq!(duration(Duration::from_micros(999_999)), "999ms");
+        assert_eq!(duration(Duration::from_millis(1000)), "1.0s");
         assert_eq!(duration(Duration::from_millis(3800)), "3.8s");
         assert_eq!(duration(Duration::from_secs(12)), "12s");
         assert_eq!(duration(Duration::from_secs(72)), "1m 12s");
