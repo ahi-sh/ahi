@@ -54,6 +54,8 @@ def main() -> None:
                          help="verify queued prompt editing, ordering, navigation and compact layouts")
     focused.add_argument("--model-instructions-only", action="store_true",
                          help="verify operator/repository instructions and effective capability context")
+    focused.add_argument("--provider-tls-only", action="store_true",
+                         help="verify scoped private-CA trust with a local HTTPS gateway (requires openssl)")
     args = parser.parse_args()
     if args.capture_directory:
         args.capture_directory.mkdir(parents=True, exist_ok=True)
@@ -225,6 +227,10 @@ def main() -> None:
                 os.waitpid(self.pid, 0)
 
     full_suite = not any(value for key, value in vars(args).items() if key.endswith('_only'))
+    if args.provider_tls_only:
+        from provider_tls_smoke import verify
+        verify(binary, Session)
+        return
     if full_suite or args.startup_version_only:
         with tempfile.TemporaryDirectory(prefix="ahi-version-", dir="/tmp") as temp, socket.socket(socket.AF_UNIX) as listener:
             state = Path(temp)

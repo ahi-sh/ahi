@@ -29,6 +29,7 @@ dependencies = [
  "ratatui-crossterm",
  "regex",
  "rustix",
+ "rustls",
  "serde",
  "serde_json",
  "sha2",
