@@ -43,7 +43,7 @@ pub(crate) fn discover_gateway(text: &str) -> Result<DiscoveredGateway> {
     }
     let base_url = text.trim_end_matches('/').to_string();
     origin_of(&base_url)?;
-    let catalog = fetch_gateway_catalog(&base_url, None)?;
+    let catalog = fetch_gateway_catalog(&base_url, None, None)?;
     let base_url = catalog.base_url.clone();
     if catalog.provider_id == OPENAI_ID {
         return Err(Error::new(

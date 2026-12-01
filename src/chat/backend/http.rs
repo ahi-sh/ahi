@@ -529,12 +529,16 @@ fn send(
                 reconnect("cannot reach OpenAI after bounded connection attempts (DNS or connection failure); check network access")
             })
         }
-        CompletionTransport::Gateway { url, headers } => {
+        CompletionTransport::Gateway { url, headers, tls } => {
             loop {
                 let mut call = agent
                     .post(url)
                     .header("Content-Type", "application/json")
                     .header("Accept", "text/event-stream");
+                if let Some(tls) = tls {
+                    // Direct connection: never apply the gateway roots to an HTTPS proxy.
+                    call = call.config().tls_config(tls.clone()).proxy(None).build();
+                }
                 if let Some(deadline) = deadline {
                     // A bounded gateway turn can spend most of its budget awaiting
                     // the first prefill. Share the remaining time across rounds and
@@ -568,13 +572,16 @@ fn send(
                             ureq::Timeout::RecvResponse => {
                                 "the gateway did not start responding in time; the request may still have been processed"
                             }
-                            _ => "model request network, TLS, or timeout error",
+                            _ => "model request timed out",
                         }))
+                    }
+                    Err(error) if crate::harness::tls::certificate_error(&error) => {
+                        return Err(Error::transport("gateway certificate verification failed"));
                     }
                     // Transport errors can contain URLs, credentials, or upstream text.
                     Err(_) => {
                         return Err(Error::transport(
-                            "model request network, TLS, or timeout error",
+                            "model request network or TLS error",
                         ))
                     }
                 }
