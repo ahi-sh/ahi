@@ -52,7 +52,7 @@ fn outline(items: &[Item], source: &str, parent: Option<&str>, result: &mut Vec<
             Item::Impl(d) => {
                 let ty = source.get(d.self_ty.span().byte_range()).unwrap_or("?");
                 let name = match &d.trait_ {
-                    Some((_, path, _)) => format!(
+                    Some((path, _)) => format!(
                         "impl {} for {ty}",
                         source.get(path.span().byte_range()).unwrap_or("?")
                     ),

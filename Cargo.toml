@@ -27,7 +27,7 @@ path = "src/main.rs"
 git2 = { version = "=0.21.0", default-features = false }
 tempfile = "=3.27.0"
 ahi-durable = { path = "crates/ahi-durable", version = "=0.1.1" }
-clap = { version = "=4.6.9", features = ["derive"] }
+clap = { version = "=4.6.10", features = ["derive"] }
 crossterm = "=0.29.0"
 flate2 = "=1.1.11"
 getrandom = "=0.4.3"
@@ -46,15 +46,15 @@ proc-macro2 = { version = "=1.0.107", features = ["span-locations"] }
 regex = "=1.13.2"
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = { version = "=1.0.154", features = ["preserve_order"] }
-sha2 = "=0.11.1"
+sha2 = "=0.11.3"
 shlex = "=2.0.1"
-syn = { version = "=2.0.119", features = ["full"] }
+syn = { version = "=3.0.10", features = ["full"] }
 tar = "=0.4.46"
-toml = "=1.2.1"
+toml = "=1.2.3"
 unicode-segmentation = "=1.13.3"
 unicode-width = "=0.2.3"
 ureq = { version = "=3.5.2", default-features = false, features = ["rustls"] }
-yaml-rust2 = "=0.13.1"
+yaml-rust2 = "=0.13.2"
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "=1.1.6", features = ["fs", "system"] }
