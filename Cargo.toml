@@ -44,7 +44,7 @@ ahi-widgets = { path = "crates/ahi-widgets", version = "=0.1.1" }
 ahi-unix = { path = "crates/ahi-unix", version = "=0.4.0" }
 proc-macro2 = { version = "=1.0.107", features = ["span-locations"] }
 regex = "=1.13.2"
-rustls = { version = "=0.23.46", default-features = false, features = ["std"] }
+rustls = { version = "=0.23.48", default-features = false, features = ["std"] }
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = { version = "=1.0.154", features = ["preserve_order"] }
 sha2 = "=0.11.3"
