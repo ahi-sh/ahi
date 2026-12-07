@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Exercise the real terminal picker with disposable local state (POSIX only).
 
-Run after cargo build: uv run scripts/smoke-model-picker.py
+Run after cargo build: ./scripts/smoke-model-picker.sh (uv; falls back to python3)
 Only loopback HTTP and disposable credential fixtures are used.
 No external requests, real credentials, clipboard, or editor configuration is used.
 """
