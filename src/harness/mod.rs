@@ -23,6 +23,7 @@ mod gateway;
 mod metadata;
 mod openai;
 mod protocol;
+pub(crate) mod tls;
 pub use metadata::{
     CompletionCompatibility, InputLimits, InputModality, ModelCost, ModelMetadata, ThinkingMode,
     TokenParameter, TokenPrice,
@@ -60,6 +61,7 @@ pub(crate) enum Credential {
 pub(crate) enum CompletionTransport {
     /// A configured gateway: resolved headers, any protocol.
     Gateway {
+        tls: Option<ureq::tls::TlsConfig>,
         url: String,
         headers: BTreeMap<String, String>,
     },
@@ -141,6 +143,7 @@ pub(crate) fn completion_connection(
     Ok(CompletionConnection {
         protocol: entry.api,
         transport: CompletionTransport::Gateway {
+            tls: tls::load(entry.tls_ca_file.as_deref())?,
             url: format!(
                 "{}{}",
                 entry.base_url.trim_end_matches('/'),
@@ -523,9 +526,10 @@ pub fn refresh_provider(state: &Directories, id: &str) -> Result<()> {
             BTreeMap::new(),
         )
     } else {
+        let tls = tls::load(entry.tls_ca_file.as_deref())?;
         match entry.api.catalog_route() {
             CatalogRoute::GatewayConvention => {
-                let catalog = fetch_gateway_catalog(&entry.base_url, Some(id))?;
+                let catalog = fetch_gateway_catalog(&entry.base_url, Some(id), tls.as_ref())?;
                 if catalog.provider_id != id {
                     return Err(Error::new(
                         "catalog provider id does not match registered gateway",
@@ -539,7 +543,8 @@ pub fn refresh_provider(state: &Directories, id: &str) -> Result<()> {
             }
             CatalogRoute::StandardModels => {
                 let headers = gateway_headers(&entry)?;
-                let (models, mut metadata) = fetch_standard_models(&entry.base_url, &headers)?;
+                let (models, mut metadata) =
+                    fetch_standard_models(&entry.base_url, &headers, tls.as_ref())?;
                 // Some standard catalogs return little more than ids. Keep
                 // previous metadata unless this refresh supplies a new value.
                 if let Ok(Some(previous)) = read_last_good(state, id) {
@@ -614,6 +619,7 @@ fn standard_models_url(base_url: &str) -> String {
 fn fetch_standard_models(
     base_url: &str,
     headers: &BTreeMap<String, String>,
+    tls: Option<&ureq::tls::TlsConfig>,
 ) -> Result<(Vec<String>, BTreeMap<String, ModelMetadata>)> {
     #[derive(Deserialize)]
     struct Page {
@@ -643,7 +649,7 @@ fn fetch_standard_models(
             url.push_str("&after_id=");
             url.push_str(after);
         }
-        let bytes = http_get_with_headers(&url, headers)?;
+        let bytes = http_get_with_headers(&url, headers, tls)?;
         // Never propagate serde errors: a body can contain anything.
         let page: Page = serde_json::from_slice(&bytes)
             .map_err(|_| Error::protocol("invalid model catalog: expected a data array"))?;
@@ -686,8 +692,12 @@ struct GatewayCatalog {
     metadata: BTreeMap<String, ModelMetadata>,
 }
 
-fn fetch_gateway_catalog(base_url: &str, registered: Option<&str>) -> Result<GatewayCatalog> {
-    let bytes = http_get(&catalog_url(base_url)?)?;
+fn fetch_gateway_catalog(
+    base_url: &str,
+    registered: Option<&str>,
+    tls: Option<&ureq::tls::TlsConfig>,
+) -> Result<GatewayCatalog> {
+    let bytes = http_get_with_headers(&catalog_url(base_url)?, &BTreeMap::new(), tls)?;
     let mut document: Value =
         serde_json::from_slice(&bytes).map_err(|_| Error::new("invalid gateway catalog JSON"))?;
     if let Some(providers) = document.get("providers") {
@@ -780,21 +790,23 @@ fn fetch_gateway_catalog(base_url: &str, registered: Option<&str>) -> Result<Gat
     })
 }
 
-fn http_get(url: &str) -> Result<Vec<u8>> {
-    http_get_with_headers(url, &BTreeMap::new())
-}
-
 /// Bounded JSON GET. With headers, the response is authenticated and its
 /// error text can carry upstream content, so transport errors are generic.
-fn http_get_with_headers(url: &str, headers: &BTreeMap<String, String>) -> Result<Vec<u8>> {
-    let agent = ureq::Agent::config_builder()
+fn http_get_with_headers(
+    url: &str,
+    headers: &BTreeMap<String, String>,
+    tls: Option<&ureq::tls::TlsConfig>,
+) -> Result<Vec<u8>> {
+    let mut config = ureq::Agent::config_builder()
         .max_redirects(0)
         .timeout_connect(Some(FETCH_TIMEOUT))
         .timeout_send_request(Some(FETCH_TIMEOUT))
         .timeout_recv_response(Some(FETCH_TIMEOUT))
-        .timeout_recv_body(Some(FETCH_TIMEOUT))
-        .build()
-        .new_agent();
+        .timeout_recv_body(Some(FETCH_TIMEOUT));
+    if let Some(tls) = tls {
+        config = config.tls_config(tls.clone()).proxy(None);
+    }
+    let agent = config.build().new_agent();
     let mut request = agent.get(url).header("Accept", "application/json");
     for (name, value) in headers {
         request = request.header(name, value);
@@ -812,9 +824,17 @@ fn http_get_with_headers(url: &str, headers: &BTreeMap<String, String>) -> Resul
                 "catalog fetch {url}: status {code}"
             )));
         }
+        Err(err) if tls::certificate_error(&err) => {
+            return Err(Error::transport(format!(
+                "catalog fetch {url}: certificate verification failed"
+            )))
+        }
+        Err(ureq::Error::Timeout(_)) => {
+            return Err(Error::transport(format!("catalog fetch {url}: timed out")))
+        }
         Err(_) if authenticated => {
             return Err(Error::transport(format!(
-                "catalog fetch {url}: network, TLS, or timeout error"
+                "catalog fetch {url}: network or TLS error"
             )));
         }
         Err(err) => return Err(Error::new(format!("catalog fetch {url}: {err}"))),
@@ -971,6 +991,11 @@ fn check_entry(id: &str, entry: &ProviderEntry) -> Result<()> {
         )));
     }
     validate_inference_url(&entry.base_url)?;
+    if let Some(path) = &entry.tls_ca_file {
+        if !path.is_absolute() || id == OPENAI_ID || !entry.base_url.starts_with("https://") {
+            return Err(Error::new("tlsCaFile requires an absolute path and a configured HTTPS gateway (not OpenAI browser login)"));
+        }
+    }
     if let Some(key) = &entry.api_key {
         check_marker(&format!("gateway `{id}` apiKey"), key)?;
     }
@@ -1224,6 +1249,7 @@ fn implicit_entry(id: &str) -> Option<ProviderEntry> {
     match id {
         OPENAI_ID => Some(ProviderEntry {
             base_url: OPENAI_ORIGIN.to_string(),
+            tls_ca_file: None,
             api: Protocol::OpenAiCompletions,
             api_key: None,
             models: Vec::new(),
@@ -1232,6 +1258,7 @@ fn implicit_entry(id: &str) -> Option<ProviderEntry> {
         }),
         ANTHROPIC_ID if anthropic_key_present() => Some(ProviderEntry {
             base_url: ANTHROPIC_ORIGIN.to_string(),
+            tls_ca_file: None,
             api: Protocol::AnthropicMessages,
             api_key: Some(format!("${ANTHROPIC_KEY_ENV}")),
             models: Vec::new(),
@@ -1335,6 +1362,8 @@ struct ProviderEntry {
     headers: BTreeMap<String, String>,
     #[serde(default, deserialize_with = "deserialize_compatibility")]
     compat: CompletionCompatibility,
+    #[serde(default, rename = "tlsCaFile")]
+    tls_ca_file: Option<PathBuf>,
 }
 
 fn deserialize_compatibility<'de, D: serde::Deserializer<'de>>(
@@ -1490,7 +1519,7 @@ mod tests {
             completion_connection(&Directories::single_root(&dir), "claude", "claude-x").unwrap();
         assert_eq!(claude.protocol, Protocol::AnthropicMessages);
         assert!(!claude.browser_token());
-        let CompletionTransport::Gateway { url, headers } = &claude.transport else {
+        let CompletionTransport::Gateway { url, headers, .. } = &claude.transport else {
             panic!("gateway transport");
         };
         assert_eq!(url, "https://anthropic.example/v1/messages");
@@ -1502,7 +1531,7 @@ mod tests {
         let proxy =
             completion_connection(&Directories::single_root(&dir), "proxy", "gpt-x").unwrap();
         assert_eq!(proxy.protocol, Protocol::OpenAiResponses);
-        let CompletionTransport::Gateway { url, headers } = &proxy.transport else {
+        let CompletionTransport::Gateway { url, headers, .. } = &proxy.transport else {
             panic!("gateway transport");
         };
         assert_eq!(url, "https://proxy.example/v1/responses");
