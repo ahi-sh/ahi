@@ -19,7 +19,7 @@ use super::{
 use crate::agent::message::{ChatMessage, ToolPayload, TranscriptRole};
 use crate::error::{Error, Result};
 use crate::tool_policy::grants::{SessionGrant, SessionGrants};
-use crate::tool_policy::{path_within, ActionPolicy, Verdict};
+use crate::tool_policy::{path_within, ActionPolicy, AuthorizedCall, Verdict};
 use crate::tools::{self, Arguments, PreparedCall, Workspace};
 use ahi_durable::{ToolDetail, ToolRecord};
 
@@ -96,13 +96,12 @@ struct Outcome {
     record: Option<ToolRecord>,
 }
 
-/// `Run` and `Ask` carry the id of the rule that approved or asked, so the
-/// run can apply that rule's `toolchain_env` and a session grant can take
-/// that rule's argv prefix.
+/// `Run` carries an `AuthorizedCall` proof minted exclusively by `tool_policy`;
+/// `Ask` carries the `Verdict::Ask` awaiting operator approval before minting.
 enum Plan {
     Done(Box<Outcome>),
-    Run(PreparedCall, String),
-    Ask(PreparedCall, String),
+    Run(PreparedCall, AuthorizedCall),
+    Ask(PreparedCall, Verdict),
 }
 
 impl ToolRuntime {
@@ -354,7 +353,7 @@ impl ToolRuntime {
 
     fn finish_reads(
         &mut self,
-        reads: &mut Vec<(&ToolCall, PreparedCall, String)>,
+        reads: &mut Vec<(&ToolCall, PreparedCall, AuthorizedCall)>,
         sender: &Sender<ResponseEvent>,
         messages: &mut Vec<ChatMessage>,
     ) -> Result<()> {
@@ -445,9 +444,17 @@ impl ToolRuntime {
                 &prepared,
                 "no policy rule allows this call",
             ))),
-            Verdict::Approve { rule_id } => Plan::Run(prepared, rule_id),
-            Verdict::Ask { rule_id } if self.granted(&prepared) => Plan::Run(prepared, rule_id),
-            Verdict::Ask { rule_id } => Plan::Ask(prepared, rule_id),
+            verdict @ Verdict::Approve { .. } => {
+                let auth = AuthorizedCall::from_approve(verdict)
+                    .expect("Approve verdict mints AuthorizedCall");
+                Plan::Run(prepared, auth)
+            }
+            verdict @ Verdict::Ask { .. } if self.granted(&prepared) => {
+                let auth = AuthorizedCall::from_session_grant(verdict, true)
+                    .expect("matched session grant mints AuthorizedCall");
+                Plan::Run(prepared, auth)
+            }
+            verdict @ Verdict::Ask { .. } => Plan::Ask(prepared, verdict),
         }
     }
 
@@ -529,14 +536,20 @@ impl ToolRuntime {
             _ => return Ok(true),
         };
         for (index, decision) in pending.into_iter().zip(decisions) {
-            let Plan::Ask(prepared, rule) =
+            let Plan::Ask(prepared, verdict) =
                 std::mem::replace(&mut plans[index], Plan::Done(Box::new(empty())))
             else {
                 unreachable!("pending holds only Ask plans")
             };
             plans[index] = match decision {
-                ToolDecision::Approve => Plan::Run(prepared, rule),
+                ToolDecision::Approve => {
+                    let auth = AuthorizedCall::from_operator_approval(verdict, true)
+                        .expect("operator approval on Ask mints AuthorizedCall");
+                    Plan::Run(prepared, auth)
+                }
                 ToolDecision::ApproveForSession => {
+                    let auth = AuthorizedCall::from_operator_approval(verdict, true)
+                        .expect("operator session approval on Ask mints AuthorizedCall");
                     // A whole-workspace grant is never offered for a path
                     // tool; treat one as once. A command grant is the asking
                     // rule's argv prefix under the call's directory, which
@@ -544,7 +557,7 @@ impl ToolRuntime {
                     let prefix = prepared.grant_prefix();
                     let argv = self
                         .policy
-                        .rule(&rule)
+                        .rule(auth.rule_id())
                         .and_then(|rule| rule.argv.clone())
                         .unwrap_or_default();
                     // A skill grant is the name alone (`argv`), under the
@@ -573,7 +586,7 @@ impl ToolRuntime {
                             });
                         }
                     }
-                    Plan::Run(prepared, rule)
+                    Plan::Run(prepared, auth)
                 }
                 ToolDecision::Deny => {
                     Plan::Done(Box::new(denied(&prepared, "denied by the operator")))
@@ -590,7 +603,7 @@ impl ToolRuntime {
     fn run(
         &self,
         prepared: &PreparedCall,
-        rule_id: &str,
+        auth: &AuthorizedCall,
         command_update: impl FnMut(tools::CommandUpdate),
     ) -> Outcome {
         // A cancelled turn runs nothing more. The stream reader and the
@@ -599,7 +612,7 @@ impl ToolRuntime {
         if self.turn.cancel.load(Ordering::Relaxed) {
             return denied(prepared, "turn cancelled before this call started");
         }
-        let toolchain_env = self.toolchain_env(rule_id);
+        let toolchain_env = self.toolchain_env(auth.rule_id());
         let started = Instant::now();
         // The turn's deadline bounds every call: nothing starts past it, and a
         // program gets at most the time that remains, so a timeout means what
@@ -626,6 +639,7 @@ impl ToolRuntime {
             profile.execute(task, &self.turn.cancel, self.turn.deadline)
         } else {
             tools::execute(
+                auth,
                 &bounded,
                 &self.workspace,
                 &self.catalog,

@@ -7,6 +7,8 @@
 //! The file is operator policy. Model output, tool results, and transcript text
 //! never write it and never create a grant.
 
+mod authorization;
+pub(crate) use authorization::AuthorizedCall;
 mod builtin;
 pub(crate) use builtin::{BuiltinTool, BUILTIN, LOCAL_DELEGATION_SELECTOR, PROTECTED};
 mod capabilities;

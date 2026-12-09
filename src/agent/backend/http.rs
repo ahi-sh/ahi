@@ -552,7 +552,7 @@ fn send(
                         .build();
                 }
                 for (name, value) in headers {
-                    call = call.header(name, value);
+                    call = call.header(name, value.expose());
                 }
                 match call.send(body) {
                     Ok(response) if response.status().as_u16() == 200 => return Ok(response),

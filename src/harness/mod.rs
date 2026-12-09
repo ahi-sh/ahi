@@ -17,6 +17,7 @@ use sha2::{Digest, Sha256};
 
 use crate::directories::Directories;
 use crate::error::{Error, Result};
+use crate::util::secret::SecretString;
 
 mod curation;
 mod gateway;
@@ -63,7 +64,7 @@ pub(crate) enum CompletionTransport {
     Gateway {
         tls: Option<ureq::tls::TlsConfig>,
         url: String,
-        headers: BTreeMap<String, String>,
+        headers: BTreeMap<String, SecretString>,
     },
     /// The built-in OpenAI browser-login credential. Destination is pinned
     /// inside `openai::inference_response`; protocol is always Responses.
@@ -179,16 +180,16 @@ fn credential_source(entry: &ProviderEntry) -> Credential {
 
 /// Resolve a gateway's authentication and extra headers. Secrets are read from
 /// the environment here and nowhere earlier.
-fn gateway_headers(entry: &ProviderEntry) -> Result<BTreeMap<String, String>> {
+fn gateway_headers(entry: &ProviderEntry) -> Result<BTreeMap<String, SecretString>> {
     let mut headers = BTreeMap::new();
     for (name, value) in entry.api.fixed_headers() {
-        headers.insert((*name).to_string(), (*value).to_string());
+        headers.insert((*name).to_string(), SecretString::new(*value));
     }
     if let Some(key) = &entry.api_key {
         let (name, prefix) = entry.api.api_key_header();
         headers.insert(
             name.to_string(),
-            format!("{prefix}{}", resolve_marker(key)?),
+            SecretString::new(format!("{prefix}{}", resolve_marker(key)?)),
         );
     }
     for (name, value) in &entry.headers {
@@ -209,7 +210,10 @@ fn gateway_headers(entry: &ProviderEntry) -> Result<BTreeMap<String, String>> {
         {
             return Err(Error::new("invalid or reserved inference header name"));
         }
-        if headers.insert(name, resolve_marker(value)?).is_some() {
+        if headers
+            .insert(name, SecretString::new(resolve_marker(value)?))
+            .is_some()
+        {
             return Err(Error::new("duplicate inference header"));
         }
     }
@@ -618,7 +622,7 @@ fn standard_models_url(base_url: &str) -> String {
 /// with `has_more`/`last_id`; a bounded number of pages is followed.
 fn fetch_standard_models(
     base_url: &str,
-    headers: &BTreeMap<String, String>,
+    headers: &BTreeMap<String, SecretString>,
     tls: Option<&ureq::tls::TlsConfig>,
 ) -> Result<(Vec<String>, BTreeMap<String, ModelMetadata>)> {
     #[derive(Deserialize)]
@@ -794,7 +798,7 @@ fn fetch_gateway_catalog(
 /// error text can carry upstream content, so transport errors are generic.
 fn http_get_with_headers(
     url: &str,
-    headers: &BTreeMap<String, String>,
+    headers: &BTreeMap<String, SecretString>,
     tls: Option<&ureq::tls::TlsConfig>,
 ) -> Result<Vec<u8>> {
     let mut config = ureq::Agent::config_builder()
@@ -809,7 +813,7 @@ fn http_get_with_headers(
     let agent = config.build().new_agent();
     let mut request = agent.get(url).header("Accept", "application/json");
     for (name, value) in headers {
-        request = request.header(name, value);
+        request = request.header(name, value.expose());
     }
     let authenticated = !headers.is_empty();
     let response = match request.call() {
@@ -1524,8 +1528,8 @@ mod tests {
         };
         assert_eq!(url, "https://anthropic.example/v1/messages");
         assert_eq!(claude.destination(), url);
-        assert_eq!(headers["x-api-key"], "gateway");
-        assert_eq!(headers["anthropic-version"], "2023-06-01");
+        assert_eq!(headers["x-api-key"].expose(), "gateway");
+        assert_eq!(headers["anthropic-version"].expose(), "2023-06-01");
         assert!(!headers.contains_key("authorization"));
 
         let proxy =
@@ -1535,8 +1539,8 @@ mod tests {
             panic!("gateway transport");
         };
         assert_eq!(url, "https://proxy.example/v1/responses");
-        assert_eq!(headers["authorization"], "Bearer gateway");
-        assert_eq!(headers["x-team"], "gateway");
+        assert_eq!(headers["authorization"].expose(), "Bearer gateway");
+        assert_eq!(headers["x-team"].expose(), "gateway");
 
         let home = completion_connection(&Directories::single_root(&dir), "home", "qwen").unwrap();
         assert_eq!(home.protocol, Protocol::OpenAiCompletions);

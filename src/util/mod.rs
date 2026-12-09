@@ -9,3 +9,4 @@ pub(crate) mod localtime;
 pub(crate) mod nofollow;
 pub(crate) mod rfc3339;
 pub(crate) mod rule_id;
+pub(crate) mod secret;
