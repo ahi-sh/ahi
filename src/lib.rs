@@ -5,6 +5,7 @@
 //! The package, the library target, and the binary are all named `ahi`.
 
 #![forbid(unsafe_code)]
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
 pub mod chat;
 pub mod cli;

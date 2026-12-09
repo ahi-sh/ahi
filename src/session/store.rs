@@ -132,7 +132,9 @@ impl Store {
         }
         let line = format!("{}\n", header.to_json());
         file.write_all(line.as_bytes())
+            .and_then(|()| file.sync_data())
             .map_err(|err| io(&path, "cannot write", err))?;
+        sync_dir(&self.dir).map_err(|err| io(&self.dir, "cannot sync session directory", err))?;
         Ok(Session {
             path,
             header,
@@ -227,7 +229,7 @@ impl Store {
             let session = self.create(incoming.header.clone())?;
             let added = incoming.entries.len();
             let mut session = session;
-            session.write_lines(&incoming.entries)?;
+            session.write_lines(&incoming.entries, true)?;
             session.entries = incoming.entries;
             return Ok((session, added));
         }
@@ -242,7 +244,7 @@ impl Store {
             )));
         }
         let tail = &incoming.entries[stored.entries.len()..];
-        stored.write_lines(tail)?;
+        stored.write_lines(tail, true)?;
         let added = tail.len();
         stored.entries.extend_from_slice(tail);
         Ok((stored, added))
@@ -386,12 +388,19 @@ impl Session {
             });
             previous = Some(seq);
         }
-        self.write_lines(&new)?;
+        let durable_boundary = new.iter().any(|entry| matches!(entry.kind, Kind::Turn(_)));
+        debug_assert!(
+            new.iter()
+                .enumerate()
+                .all(|(i, e)| e.seq == (first + i) as u64 + 1),
+            "appended session entries must have contiguous monotonic sequence numbers"
+        );
+        self.write_lines(&new, durable_boundary)?;
         self.entries.extend(new);
         Ok(&self.entries[first..])
     }
 
-    fn write_lines(&mut self, entries: &[Entry]) -> Result<(), StoreError> {
+    fn write_lines(&mut self, entries: &[Entry], sync: bool) -> Result<(), StoreError> {
         let mut bytes = Vec::new();
         for entry in entries {
             bytes.extend_from_slice(entry.to_json().to_string().as_bytes());
@@ -419,6 +428,10 @@ impl Session {
             .map_err(|err| io(&self.path, "cannot seek", err))?;
         file.write_all(&bytes)
             .map_err(|err| io(&self.path, "cannot write", err))?;
+        if sync {
+            file.sync_data()
+                .map_err(|err| io(&self.path, "cannot sync", err))?;
+        }
         self.complete += bytes.len() as u64;
         Ok(())
     }
@@ -617,6 +630,29 @@ impl Session {
 fn parse_line(path: &Path, line: &str) -> Result<serde_json::Value, StoreError> {
     serde_json::from_str(line)
         .map_err(|err| StoreError::Corrupt(format!("{}: not JSON: {err}", path.display())))
+}
+
+fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        match File::open(dir)?.sync_all() {
+            Ok(()) => Ok(()),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::InvalidInput | std::io::ErrorKind::Unsupported
+                ) =>
+            {
+                Ok(())
+            }
+            Err(err) => Err(err),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        Ok(())
+    }
 }
 
 fn io(path: &Path, what: &str, err: std::io::Error) -> StoreError {

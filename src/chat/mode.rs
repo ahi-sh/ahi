@@ -280,7 +280,9 @@ pub(super) fn remember(state: &Path, root: &Path, trust: bool) -> Result<()> {
             Err(e) => Err(Error::new(e.to_string())),
         };
     }
-    std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| Error::new(e.to_string()))?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| Error::new(e.to_string()))?;
+    }
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]

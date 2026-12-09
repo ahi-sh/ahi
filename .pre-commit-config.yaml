@@ -7,13 +7,13 @@ repos:
     hooks:
       - id: cargo-clippy
         name: cargo clippy
-        entry: cargo clippy --all-targets --all-features -- -D warnings
+        entry: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
         language: system
         pass_filenames: false
         always_run: true
       - id: cargo-test
         name: cargo test
-        entry: cargo test --all-features
+        entry: cargo test --workspace --all-features --locked
         language: system
         pass_filenames: false
         always_run: true

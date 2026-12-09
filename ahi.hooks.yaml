@@ -7,9 +7,9 @@ default: deny
 rules:
   - id: cargo-clippy
     action: hook
-    match: {id: cargo-clippy, entry: cargo clippy --all-targets --all-features -- -D warnings}
+    match: {id: cargo-clippy, entry: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings}
     effect: approve
   - id: cargo-test
     action: hook
-    match: {id: cargo-test, entry: cargo test --all-features}
+    match: {id: cargo-test, entry: cargo test --workspace --all-features --locked}
     effect: approve

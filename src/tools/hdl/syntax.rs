@@ -19,9 +19,10 @@ static TOKENS: LazyLock<Regex> = LazyLock::new(|| {
             r"\+:|-:|::|##|:=|:/|[+*/%&^|-]=|\S"
         ),
     )
-    .unwrap()
+    .expect("valid static regex")
 });
-static VARIABLE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\$[A-Z][A-Z0-9_]*").unwrap());
+static VARIABLE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\$[A-Z][A-Z0-9_]*").expect("valid static regex"));
 
 const ELLIPSIS: &str = "$$$";
 const PATTERN: &str = "HDL pattern requires one module instance statement with named connections, for example Child $INSTANCE(.clk($SIGNAL));";

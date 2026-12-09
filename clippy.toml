@@ -1,0 +1,7 @@
+# Clippy configuration shared across the workspace.
+# Tests may use unwrap/expect/panic/dbg freely while production code forbids
+# unwrap_used, dbg_macro, todo, and unimplemented via [workspace.lints.clippy].
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-dbg-in-tests = true
+allow-panic-in-tests = true

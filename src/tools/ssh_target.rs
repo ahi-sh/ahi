@@ -35,8 +35,10 @@ pub(super) struct SourceMapping {
     pub(super) files: Vec<String>,
 }
 
+const DEFAULT_SSH_PORT: NonZeroU16 = NonZeroU16::new(22).expect("22 is non-zero");
+
 fn default_port() -> NonZeroU16 {
-    NonZeroU16::new(22).unwrap()
+    DEFAULT_SSH_PORT
 }
 
 pub(crate) fn load(config: &Path, names: &[String]) -> Result<Targets> {
