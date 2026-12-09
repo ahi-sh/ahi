@@ -233,7 +233,7 @@ pub(crate) fn turn_request(params: &Value) -> ServiceResult<TurnRequest> {
         .map(|value| {
             let name = value
                 .as_str()
-                .filter(|name| crate::precommit::policy::valid_rule_id(name))
+                .filter(|name| crate::util::rule_id::valid_rule_id(name))
                 .ok_or_else(|| usage("mode must be a valid built-in or workspace mode name"))?;
             serde_json::from_value(serde_json::Value::String(name.into()))
                 .map_err(|_| usage("invalid execution mode"))

@@ -208,31 +208,8 @@ pub fn parse_policy_str(src: &str, origin: &str) -> Result<Policy> {
     })
 }
 
-/// The rule id grammar shared with `ahi.tools.yaml`.
-pub fn valid_rule_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= 64
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-}
-
-pub(crate) fn parse_toolchain_names(
-    names: &[String],
-    origin: &str,
-    what: &str,
-) -> Result<Vec<String>> {
-    let mut out = Vec::new();
-    for name in names {
-        if let Some(err) = crate::precommit::local_hook::toolchain_name_error(name) {
-            return Err(Error::new(format!("{origin}: {what}: {err}")));
-        }
-        if !out.iter().any(|existing| existing == name) {
-            out.push(name.clone());
-        }
-    }
-    Ok(out)
-}
+pub(crate) use crate::execution::environment::parse_toolchain_names;
+pub use crate::util::rule_id::valid_rule_id;
 
 pub fn policy_snippet(hook_id: &str, entry: &str, language: &str) -> String {
     format!(

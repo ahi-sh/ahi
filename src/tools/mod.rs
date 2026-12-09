@@ -841,7 +841,7 @@ pub(super) fn prepare_with_targets(
         DELEGATE => {
             only(path.is_empty() && no_paging && no_search && no_write)?;
             let worker = raw.worker.ok_or(INVALID)?;
-            if !crate::precommit::policy::valid_rule_id(&worker) {
+            if !crate::util::rule_id::valid_rule_id(&worker) {
                 return Err("worker is a label of 1 to 64 letters, digits, '-', '_', or '.'");
             }
             let prompt = raw.prompt.ok_or(INVALID)?;

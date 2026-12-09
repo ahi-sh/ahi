@@ -89,7 +89,7 @@ fn sensitive_option(arg: &str) -> bool {
     let name = arg.trim_start_matches('-').to_ascii_lowercase();
     arg.starts_with('-')
         && !name.contains('=')
-        && (crate::precommit::local_hook::is_secret_env_name(&name)
+        && (crate::execution::environment::is_secret_env_name(&name)
             || matches!(name.as_str(), "passwd" | "user" | "u" | "proxy-user"))
 }
 

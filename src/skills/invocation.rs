@@ -2,7 +2,7 @@
 
 pub(crate) fn valid_id(id: &str) -> bool {
     id.split_once('/').is_some_and(|(scope, name)| {
-        matches!(scope, "repo" | "operator") && crate::precommit::policy::valid_rule_id(name)
+        matches!(scope, "repo" | "operator") && crate::util::rule_id::valid_rule_id(name)
     })
 }
 

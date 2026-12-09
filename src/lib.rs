@@ -15,6 +15,7 @@ pub mod dev;
 pub mod directories;
 pub mod error;
 pub mod exec;
+pub(crate) mod execution;
 pub mod harness;
 pub mod osc7501;
 pub mod precommit;
@@ -39,7 +40,7 @@ mod yaml_safe;
 mod fixture_directory;
 
 pub use error::{Error, Result};
-pub use precommit::local_hook::{base_env_names, default_toolchain_names};
+pub use execution::environment::{base_env_names, default_toolchain_names};
 
 /// Version baked in from the library package. The `ahi` binary uses the same number.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

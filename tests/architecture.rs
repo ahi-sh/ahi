@@ -31,19 +31,6 @@ const KNOWN_MIGRATION_DEBT: &[(&str, &str)] = &[
     ("src/session/mod.rs", "chat"),
     ("src/session/recorder.rs", "chat"),
     ("src/session/store.rs", "chat"),
-    // Rule 2: shared audit, env-scrub, rule-id, and atomic-write helpers still live under `precommit`.
-    ("src/chat/backend/tool_loop.rs", "precommit"),
-    ("src/service/client.rs", "precommit"),
-    ("src/service/wire.rs", "precommit"),
-    ("src/skills/invocation.rs", "precommit"),
-    ("src/skills/mod.rs", "precommit"),
-    ("src/tool_policy/config.rs", "precommit"),
-    ("src/tool_policy/config/compact.rs", "precommit"),
-    ("src/tools/diagnostics.rs", "precommit"),
-    ("src/tools/mod.rs", "precommit"),
-    ("src/tools/run_command.rs", "precommit"),
-    ("src/tools/ssh_target.rs", "precommit"),
-    ("src/tools/write_file.rs", "precommit"),
     // Rule 3: `tool_policy` must not depend back on `tools` or `delegation`.
     ("src/tool_policy/capabilities.rs", "tools"),
     ("src/tool_policy/config.rs", "delegation"),
@@ -79,6 +66,7 @@ const NON_UI_MODULES: &[&str] = &[
 const LEAF_MODULES: &[&str] = &[
     "directories",
     "error",
+    "execution",
     "osc7501",
     "shlex",
     "system_prompt",

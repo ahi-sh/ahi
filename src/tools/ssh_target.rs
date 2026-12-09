@@ -6,7 +6,7 @@ use std::path::Path;
 use serde::Deserialize;
 
 use crate::error::{Error, Result};
-use crate::precommit::policy::valid_rule_id;
+use crate::util::rule_id::valid_rule_id;
 
 pub(crate) type Targets = BTreeMap<String, Target>;
 

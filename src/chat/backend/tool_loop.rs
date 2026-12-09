@@ -829,9 +829,9 @@ impl ToolRuntime {
                 after,
                 lines_added,
                 lines_removed,
-            } => crate::precommit::audit::append_write(
+            } => crate::execution::audit::append_write(
                 &self.state_dir,
-                &crate::precommit::audit::WriteEvent {
+                &crate::execution::audit::WriteEvent {
                     origin: caller.origin,
                     run_id: caller.run_id.as_deref(),
                     tool,
@@ -851,9 +851,9 @@ impl ToolRuntime {
                 exit_code,
                 duration_ms,
                 ran: _,
-            } => crate::precommit::audit::append_command(
+            } => crate::execution::audit::append_command(
                 &self.state_dir,
-                &crate::precommit::audit::CommandEvent {
+                &crate::execution::audit::CommandEvent {
                     origin: caller.origin,
                     run_id: caller.run_id.as_deref(),
                     repo: self.workspace.root(),
@@ -872,9 +872,9 @@ impl ToolRuntime {
                 outcome,
                 sha256,
                 bytes,
-            } => crate::precommit::audit::append_skill(
+            } => crate::execution::audit::append_skill(
                 &self.state_dir,
-                &crate::precommit::audit::SkillEvent {
+                &crate::execution::audit::SkillEvent {
                     origin: caller.origin,
                     run_id: caller.run_id.as_deref(),
                     repo: self.workspace.root(),
@@ -895,9 +895,9 @@ impl ToolRuntime {
                 status,
                 effects,
                 duration_ms,
-            } => crate::precommit::audit::append_delegate(
+            } => crate::execution::audit::append_delegate(
                 &self.state_dir,
-                &crate::precommit::audit::DelegateEvent {
+                &crate::execution::audit::DelegateEvent {
                     origin: caller.origin,
                     run_id: caller.run_id.as_deref(),
                     repo: self.workspace.root(),
