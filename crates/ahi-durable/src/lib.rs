@@ -1,13 +1,23 @@
-//! Execution records shared by ahi's tool executor and session service.
+//! Durable session storage, execution records, and effect accounting shared by
+//! `ahi`'s tool executor, chat TUI, headless runner, and session service.
 //!
-//! This initial extraction preserves existing effect accounting. It does not
-//! yet persist execution checkpoints or recover unfinished runs after a crash.
+//! This crate is UI-free, HTTP-free, and forbids `unsafe` code.
+
+#![forbid(unsafe_code)]
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
 mod ledger;
+pub mod session;
+pub mod store;
 mod tool_presentation;
 mod tool_record;
 
 pub use ledger::Ledger;
+pub use session::{
+    valid_id, valid_run_id, Entry, Header, Kind, Role, Settings, Status, StoreError, StoredMessage,
+    StoredNativeReplay, StoredToolCall, StoredToolPayload, Turn, SCHEMA,
+};
+pub use store::{HeldSession, ReadSession, Store, Summary, SESSION_BUDGET};
 pub use tool_presentation::{
     ToolDetail, ToolOmissionReason, ToolPresentation, MAX_TOOL_DETAIL_BYTES,
 };

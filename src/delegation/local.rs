@@ -7,7 +7,7 @@ use crate::tool_policy::ExecutionMode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-pub(crate) const SELECTOR: &str = "local:rex-scratch";
+pub(crate) use crate::tool_policy::LOCAL_DELEGATION_SELECTOR as SELECTOR;
 pub(crate) fn selector() -> &'static [String] {
     static KEY: std::sync::LazyLock<[String; 1]> =
         std::sync::LazyLock::new(|| [SELECTOR.to_owned()]);

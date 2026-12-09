@@ -12,11 +12,11 @@ use std::time::{Duration, Instant};
 
 use super::broker::Admission;
 use super::{Failure, Observed, Outcome, Status, Usage, MAX_RESULT_TEXT_BYTES};
-use crate::chat::backend::{
+use crate::agent::backend::{
     Caller, ChatRequest, CompletionBackend, HttpBackend, ResponseEvent, Selection,
 };
-use crate::chat::thinking::ThinkingLevel;
-use crate::chat::transcript::{ChatMessage, ToolPayload, TranscriptRole};
+use crate::agent::message::{ChatMessage, ToolPayload, TranscriptRole};
+use crate::agent::ThinkingLevel;
 use crate::service::client::Client;
 use serde_json::{json, Value};
 
@@ -328,7 +328,7 @@ fn execute(
     .map(|c| c.protocol);
     let mut history = rec
         .session()
-        .map(|s| s.active_messages(protocol))
+        .map(|s| crate::session::active_messages(s, protocol))
         .unwrap_or_default();
     rec.begin_turn_as(receipt.id.clone(), &prompt);
     if rec.failure().is_some() || rec.over_budget() {
@@ -371,7 +371,7 @@ fn execute(
     }
     .with_deadline(deadline)
     .with_caller(Caller {
-        origin: "delegate",
+        origin: crate::agent::Origin::Delegate,
         run_id: Some(receipt.id.clone()),
     });
     let mut follow_ups = admission.follow_ups.into_iter();
@@ -448,7 +448,7 @@ fn execute(
                 });
             }
             ResponseEvent::ToolApprovalRequested(request) => request.reply.send(vec![
-                    crate::chat::backend::ToolDecision::Unattended;
+                    crate::agent::backend::ToolDecision::Unattended;
                     request.calls.len()
                 ]),
             ResponseEvent::Completed => {

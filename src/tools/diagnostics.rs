@@ -79,15 +79,17 @@ impl Capture {
 static SECRETS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
     r#"(?i)((?:basic|bearer)\s+|--(?:user|proxy-user)=|(?:--[\w-]*(?:password|passwd|token|secret|api[-_]?key|access[-_]?key)[\w-]*\s+)|(?:[\w-]*(?:password|passwd|token|secret|api[-_]?key|access[-_]?key)[\w-]*)\s*[=:]\s*)("[^"]*"|'[^']*'|[^\s,;&]+)"#
-).unwrap()
+)
+    .expect("valid static regex")
 });
-static USERINFO: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(://)([^/\s@]+)@").unwrap());
+static USERINFO: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(://)([^/\s@]+)@").expect("valid static regex"));
 
 fn sensitive_option(arg: &str) -> bool {
     let name = arg.trim_start_matches('-').to_ascii_lowercase();
     arg.starts_with('-')
         && !name.contains('=')
-        && (crate::precommit::local_hook::is_secret_env_name(&name)
+        && (crate::execution::environment::is_secret_env_name(&name)
             || matches!(name.as_str(), "passwd" | "user" | "u" | "proxy-user"))
 }
 
@@ -158,10 +160,11 @@ fn scrub_text(value: &mut String, credentials: &[String]) {
         {
             value.push_str("[redacted]");
             remaining = rest;
-        } else {
-            let ch = remaining.chars().next().unwrap();
+        } else if let Some(ch) = remaining.chars().next() {
             value.push(ch);
             remaining = &remaining[ch.len_utf8()..];
+        } else {
+            break;
         }
     }
 }
@@ -183,31 +186,41 @@ static LOCATION: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"^(.+?):(\d+)(?::(\d+))?:\s*(?:(fatal error|error|warning|note|ERROR|Warning):\s*)?(.+)$",
     )
-    .unwrap()
+    .expect("valid static regex")
 });
-static PYTHON_FRAME: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"^\s*File "([^"]+)", line (\d+)(?:, in (.+))?"#).unwrap());
-static VERILATOR: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^%(Error|Warning)(?:-([\w]+))?:\s*(.+)$").unwrap());
-static HDL: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^(?:\[(\d+)\]\s*)?(FATAL|ERROR|WARNING):\s*(.+)$").unwrap());
+static PYTHON_FRAME: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"^\s*File "([^"]+)", line (\d+)(?:, in (.+))?"#).expect("valid static regex")
+});
+static VERILATOR: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^%(Error|Warning)(?:-([\w]+))?:\s*(.+)$").expect("valid static regex")
+});
+static HDL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:\[(\d+)\]\s*)?(FATAL|ERROR|WARNING):\s*(.+)$").expect("valid static regex")
+});
 static PANIC: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^thread '([^']+)'(?: \(\d+\))? panicked at (.+?):(\d+):(\d+):?").unwrap()
+    Regex::new(r"^thread '([^']+)'(?: \(\d+\))? panicked at (.+?):(\d+):(\d+):?")
+        .expect("valid static regex")
 });
 static DARWIN_ASSERTION: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^Assertion failed: .+, function .+, file (.+), line (\d+)\.$").unwrap()
+    Regex::new(r"^Assertion failed: .+, function .+, file (.+), line (\d+)\.$")
+        .expect("valid static regex")
 });
-static POSIX_ASSERTION: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^.+?: (.+?):(\d+): .*Assertion .+ failed\.$").unwrap());
+static POSIX_ASSERTION: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^.+?: (.+?):(\d+): .*Assertion .+ failed\.$").expect("valid static regex")
+});
 static FPGA_MESSAGE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(ERROR|CRITICAL WARNING|WARNING):\s+\[([^\]]+)\]\s+(.+)$").unwrap()
+    Regex::new(r"^(ERROR|CRITICAL WARNING|WARNING):\s+\[([^\]]+)\]\s+(.+)$")
+        .expect("valid static regex")
 });
-static RUST_SPAN: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^\s*(?:-->|:::)\s+(.+?):(\d+):(\d+)").unwrap());
-static RUST_ERROR: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^(error|warning)(?:\[([^]]+)\])?:\s+(.+)$").unwrap());
+static RUST_SPAN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^\s*(?:-->|:::)\s+(.+?):(\d+):(\d+)").expect("valid static regex")
+});
+static RUST_ERROR: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(error|warning)(?:\[([^]]+)\])?:\s+(.+)$").expect("valid static regex")
+});
 static EMITTER: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(?:[\w.-]+-)?(?:g(?:cc|\+\+)|clang(?:\+\+)?|cc|c\+\+|ld|rustc|cargo|python(?:3(?:\.\d+)?)?|pytest|iverilog|vvp|verilator|yosys|ctest)(?:-\d+)?(?:\.exe)?$").unwrap()
+    Regex::new(r"^(?:[\w.-]+-)?(?:g(?:cc|\+\+)|clang(?:\+\+)?|cc|c\+\+|ld|rustc|cargo|python(?:3(?:\.\d+)?)?|pytest|iverilog|vvp|verilator|yosys|ctest)(?:-\d+)?(?:\.exe)?$")
+        .expect("valid static regex")
 });
 
 fn number(text: &str) -> u64 {

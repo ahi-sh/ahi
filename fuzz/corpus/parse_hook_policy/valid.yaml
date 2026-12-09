@@ -1,0 +1,7 @@
+version: 1
+default: deny
+rules:
+  - id: fmt
+    action: hook
+    match: {id: cargo-fmt, entry: "cargo fmt --all -- --check"}
+    effect: approve

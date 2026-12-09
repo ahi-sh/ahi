@@ -100,7 +100,10 @@ pub(super) fn run(
             out.push_str(&footer);
             return Ok((out, shown));
         }
-        body_bytes -= page.pop().unwrap().len();
+        let Some(dropped) = page.pop() else {
+            break;
+        };
+        body_bytes -= dropped.len();
     }
     Err("requested line exceeds the 64 KiB page limit with framing; skip it with a later offset")
 }

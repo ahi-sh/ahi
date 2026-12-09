@@ -182,12 +182,13 @@ impl TranscriptLayout {
 
     pub(in crate::chat) fn set_hidden(&mut self, index: Option<usize>, dirty: &mut Dirty) {
         if self.hidden != index {
-            let from = self.hidden.into_iter().chain(index).min().unwrap();
-            let previous = match *dirty {
-                Dirty::From(i) => i,
-                Dirty::AppendedLast => self.starts.len().saturating_sub(1),
-            };
-            *dirty = Dirty::From(from.min(previous));
+            if let Some(from) = self.hidden.into_iter().chain(index).min() {
+                let previous = match *dirty {
+                    Dirty::From(i) => i,
+                    Dirty::AppendedLast => self.starts.len().saturating_sub(1),
+                };
+                *dirty = Dirty::From(from.min(previous));
+            }
             self.hidden = index;
         }
     }

@@ -15,19 +15,45 @@ fmt-check:
 
 # lint the code without writing changes
 lint:
-    cargo clippy --all-targets --all-features -- -D warnings
+    cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
 # apply automatic clippy fixes
 lint-fix:
-    cargo clippy --all-targets --all-features --fix -- -D warnings
+    cargo clippy --workspace --all-targets --all-features --locked --fix -- -D warnings
 
 # run tests
 test:
-    cargo test --all-features
+    cargo test --workspace --all-features --locked
+
+# run the architecture boundary checks only
+check-arch:
+    cargo test --locked --test architecture
+
+# run mutation testing on the pure ahi-policy crate (requires cargo-mutants)
+mutants *args:
+    cargo mutants --package ahi-policy --exclude '**/kani_proofs.rs' {{args}} -- --locked
+
+# run targeted mutation testing on policy and YAML safety boundaries
+mutants-security *args:
+    cargo mutants --package ahi-policy --exclude '**/kani_proofs.rs' {{args}} -- --locked
+    cargo mutants --file src/precommit/policy.rs --file src/yaml_safe.rs {{args}} -- --locked
+
+# verify markdown links across docs/ and .agents/skills/
+check-links:
+    python3 scripts/check-doc-links.py
+
+# run offline Python helper tests
+test-python:
+    pytest -q
+
+# run deterministic offline core-prompt eval (no live inference)
+eval-offline:
+    cargo build --locked --bin ahi
+    python3 scripts/eval-core-prompt.py --candidate target/debug/ahi
 
 # check documentation with rustdoc warnings denied
 doc-check:
-    RUSTDOCFLAGS="-D warnings" cargo doc --all-features --no-deps
+    RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps --locked
 
 # verify package contents without publishing (the member crates are packaged with ahi)
 package:
@@ -39,10 +65,10 @@ check-published:
 
 # build the crate
 build:
-    cargo build --release
+    cargo build --release --locked
 
-# format, lint, test, document, and package like CI
-check: fmt-check lint test doc-check package check-published
+# format, lint, test, document, verify doc links, and package like CI
+check: fmt-check lint test doc-check check-links package check-published
 
 # run the same checks and build mirrored by CI, plus supply-chain checks and the version smoke
 ci: check build

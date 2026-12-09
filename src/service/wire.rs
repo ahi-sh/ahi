@@ -20,7 +20,7 @@ use std::time::Duration;
 use serde_json::{json, Value};
 
 use super::{Event, Service, ServiceError, ServiceResult, Submitted, TurnRequest};
-use crate::session::Status;
+use crate::agent::Origin;
 
 /// Compatibility of the session wire, independent of the ahi release. Bump
 /// for incompatible message or required behavior changes in either direction;
@@ -40,26 +40,26 @@ pub(crate) const MAX_LINE: usize = 2 * 1024 * 1024;
 pub(crate) const MAX_ERROR_LEN: usize = 4 * 1024;
 
 /// A client's message.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Request {
+    #[serde(default)]
     pub(crate) id: Value,
     pub(crate) method: String,
+    #[serde(default = "empty_object")]
     pub(crate) params: Value,
+}
+
+fn empty_object() -> Value {
+    json!({})
 }
 
 impl Request {
     pub(crate) fn parse(line: &str) -> Result<Self, String> {
-        let value: Value = serde_json::from_str(line).map_err(|err| format!("not JSON: {err}"))?;
-        let method = value["method"].as_str().ok_or("no method")?.to_string();
-        Ok(Self {
-            id: value.get("id").cloned().unwrap_or(Value::Null),
-            method,
-            params: value.get("params").cloned().unwrap_or(json!({})),
-        })
+        serde_json::from_str(line).map_err(|err| format!("invalid request JSON: {err}"))
     }
 
     pub(crate) fn to_json(&self) -> Value {
-        json!({"id": self.id, "method": self.method, "params": self.params})
+        serde_json::to_value(self).expect("Request serializes to JSON")
     }
 }
 
@@ -73,87 +73,11 @@ pub(crate) fn response(id: &Value, result: ServiceResult<Value>) -> Value {
 
 impl Event {
     pub(crate) fn to_json(&self) -> Value {
-        match self {
-            Self::CommandStdout {
-                session,
-                run_id,
-                call_id,
-                bytes,
-            } => {
-                json!({"event":"command_stdout","session":session,"run_id":run_id,"call_id":call_id,"bytes":bytes})
-            }
-            Self::Entry { session, entry } => {
-                json!({"event": "entry", "session": session, "entry": entry})
-            }
-            Self::Text {
-                session,
-                run_id,
-                delta,
-            } => json!({"event": "text", "session": session, "run_id": run_id, "delta": delta}),
-            Self::Ask {
-                session,
-                run_id,
-                ask_id,
-                calls,
-            } => json!({
-                "event": "ask", "session": session, "run_id": run_id, "ask_id": ask_id, "calls": calls
-            }),
-            Self::Turn {
-                session,
-                run_id,
-                status,
-                result,
-            } => json!({
-                "event": "turn", "session": session, "run_id": run_id,
-                "status": status.as_str(), "result": result
-            }),
-            Self::Keepalive => json!({"event": "keepalive"}),
-            Self::Lagged { session } => json!({"event": "lagged", "session": session}),
-        }
+        serde_json::to_value(self).expect("Event serializes to JSON")
     }
 
     pub(crate) fn from_json(value: &Value) -> Option<Self> {
-        let text = |key: &str| value[key].as_str().map(str::to_string);
-        Some(match value["event"].as_str()? {
-            "command_stdout" => Self::CommandStdout {
-                session: text("session")?,
-                run_id: text("run_id")?,
-                call_id: text("call_id")?,
-                bytes: serde_json::from_value(value.get("bytes")?.clone()).ok()?,
-            },
-            "entry" => Self::Entry {
-                session: text("session")?,
-                entry: value.get("entry")?.clone(),
-            },
-            "text" => Self::Text {
-                session: text("session")?,
-                run_id: text("run_id")?,
-                delta: text("delta")?,
-            },
-            "ask" => Self::Ask {
-                session: text("session")?,
-                run_id: text("run_id")?,
-                ask_id: text("ask_id")?,
-                calls: value["calls"].as_array()?.clone(),
-            },
-            "turn" => Self::Turn {
-                session: text("session")?,
-                run_id: text("run_id")?,
-                status: match value["status"].as_str()? {
-                    "ok" => Status::Ok,
-                    "failed" => Status::Failed,
-                    "cancelled" => Status::Cancelled,
-                    "timeout" => Status::Timeout,
-                    _ => return None,
-                },
-                result: value.get("result")?.clone(),
-            },
-            "keepalive" => Self::Keepalive,
-            "lagged" => Self::Lagged {
-                session: text("session")?,
-            },
-            _ => return None,
-        })
+        serde_json::from_value(value.clone()).ok()
     }
 }
 
@@ -162,11 +86,7 @@ impl Event {
 /// audit log.
 pub(crate) fn turn_request(params: &Value) -> ServiceResult<TurnRequest> {
     let text = |key: &str| params[key].as_str().map(str::to_string);
-    let origin = match params["origin"].as_str() {
-        Some("exec") => "exec",
-        Some("tui") => "tui",
-        _ => "serve",
-    };
+    let origin = Origin::from_wire(params["origin"].as_str());
     let prompt = text("prompt").ok_or_else(|| usage("turn.submit needs a prompt"))?;
     if prompt.trim().is_empty() {
         return Err(usage("the prompt is empty"));
@@ -233,7 +153,7 @@ pub(crate) fn turn_request(params: &Value) -> ServiceResult<TurnRequest> {
         .map(|value| {
             let name = value
                 .as_str()
-                .filter(|name| crate::precommit::policy::valid_rule_id(name))
+                .filter(|name| crate::util::rule_id::valid_rule_id(name))
                 .ok_or_else(|| usage("mode must be a valid built-in or workspace mode name"))?;
             serde_json::from_value(serde_json::Value::String(name.into()))
                 .map_err(|_| usage("invalid execution mode"))
@@ -296,7 +216,7 @@ pub(crate) fn turn_params(session: &str, request: &TurnRequest) -> Value {
         "timeout": request.timeout.map(|timeout| timeout.as_secs()),
         "thinking": request.thinking,
         "unattended": request.unattended,
-        "origin": request.origin,
+        "origin": request.origin.as_str(),
         "client": request.client,
     })
 }
@@ -515,5 +435,85 @@ mod tests {
             "usage"
         );
         assert_eq!(request(json!({"prompt": "  "})).unwrap_err().kind, "usage");
+    }
+
+    #[test]
+    fn wire_event_and_request_variants_round_trip_exact_contract() {
+        let cases = vec![
+            (
+                "command_stdout",
+                Event::CommandStdout {
+                    session: "s1".into(),
+                    run_id: "r1".into(),
+                    call_id: "c1".into(),
+                    bytes: b"hello".to_vec(),
+                },
+            ),
+            (
+                "entry",
+                Event::Entry {
+                    session: "s1".into(),
+                    entry: json!({"seq": 1}),
+                },
+            ),
+            (
+                "text",
+                Event::Text {
+                    session: "s1".into(),
+                    run_id: "r1".into(),
+                    delta: "hi".into(),
+                },
+            ),
+            (
+                "ask",
+                Event::Ask {
+                    session: "s1".into(),
+                    run_id: "r1".into(),
+                    ask_id: "a1".into(),
+                    calls: vec![json!({"tool": "write_file"})],
+                },
+            ),
+            (
+                "turn",
+                Event::Turn {
+                    session: "s1".into(),
+                    run_id: "r1".into(),
+                    status: crate::session::Status::Ok,
+                    result: json!({"status": "ok"}),
+                },
+            ),
+            (
+                "turn",
+                Event::Turn {
+                    session: "s1".into(),
+                    run_id: "r2".into(),
+                    status: crate::session::Status::Timeout,
+                    result: json!({"status": "timeout"}),
+                },
+            ),
+            ("keepalive", Event::Keepalive),
+            (
+                "lagged",
+                Event::Lagged {
+                    session: "s1".into(),
+                },
+            ),
+        ];
+
+        for (expected_tag, event) in cases {
+            let encoded = event.to_json();
+            assert_eq!(encoded["event"], expected_tag);
+            let decoded = Event::from_json(&encoded).expect("wire event decodes");
+            assert_eq!(decoded, event);
+        }
+
+        let req = Request {
+            id: json!(7),
+            method: "turn.submit".into(),
+            params: json!({"session": "s1", "prompt": "hi"}),
+        };
+        let reparsed = Request::parse(&req.to_json().to_string()).expect("request round-trips");
+        assert_eq!(reparsed, req);
+        assert!(Request::parse(r#"{"id":1}"#).is_err());
     }
 }

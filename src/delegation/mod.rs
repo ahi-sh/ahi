@@ -326,7 +326,7 @@ fn validate(spec: &Spec) -> Result<()> {
             "the gateway id must not contain `/` or controls",
         ));
     }
-    if crate::chat::thinking::ThinkingLevel::parse(&spec.thinking).is_none() {
+    if crate::agent::ThinkingLevel::parse(&spec.thinking).is_none() {
         return Err(Error::input(format!(
             "unknown thinking level `{}`",
             spec.thinking

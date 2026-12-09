@@ -1,0 +1,8 @@
+repos:
+  - repo: local
+    hooks:
+      - id: cargo-test
+        name: cargo test
+        entry: cargo test --workspace --all-features --locked
+        language: system
+        pass_filenames: false

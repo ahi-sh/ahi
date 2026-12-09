@@ -1,31 +1,24 @@
-//! Optional `ahi.tools.yaml`: which builtin tools the chat model may call, and where.
+//! Application-side `ahi.modes.yaml` / `ahi.tools.yaml` loading, workspace
+//! resolution, and shipped policy examples.
 //!
-//! Absence denies every tool call and disables tool advertisement. The file
-//! shares its rule grammar with `ahi.hooks.yaml`. Only the
-//! `tool_call` kind is implemented, and only for tools compiled into ahi; the
-//! file selects and bounds builtin tools, it never defines or fetches one.
-//! The file is operator policy. Model output, tool results, and transcript text
-//! never write it and never create a grant.
+//! Pure policy evaluation, execution modes, scoped session grants, and
+//! `AuthorizedCall` capability tokens live in the `ahi-policy` workspace crate.
 
-mod capabilities;
-pub(crate) use capabilities::CommandCatalog;
 mod config;
-mod evaluate;
-mod mode;
-pub(crate) use mode::ExecutionMode;
 pub(crate) mod examples;
-pub(crate) mod grants;
+
+pub(crate) use ahi_policy::{
+    grants, normalize_host_path, normalize_relative_path, path_within, ActionKind, ActionPolicy,
+    AuthorizedCall, CommandCatalog, Effect, ExecutionMode, ToolRule, Verdict, BUILTIN,
+    COMMAND_TOOL, DELEGATE_TOOL, FILE_NAME, LEGACY_FILE_NAME, LOCAL_DELEGATION_SELECTOR, PROTECTED,
+    RETIRED_FILE_NAME, SKILL_TOOL, WRITE_TOOLS,
+};
 
 #[cfg(test)]
 pub(crate) use config::parse;
 pub(crate) use config::{load, load_file};
 
-use std::path::{Component, Path};
-
-use serde::{Deserialize, Serialize};
-
-pub(crate) const FILE_NAME: &str = "ahi.modes.yaml";
-pub(crate) const LEGACY_FILE_NAME: &str = "ahi.tools.yaml";
+use std::path::Path;
 
 pub(crate) fn workspace_file(root: &Path) -> std::path::PathBuf {
     let primary = root.join(FILE_NAME);
@@ -36,224 +29,33 @@ pub(crate) fn workspace_file(root: &Path) -> std::path::PathBuf {
         primary
     }
 }
-/// The name this file had before 0.7.0. Its presence is an error, never silence.
-pub(crate) const RETIRED_FILE_NAME: &str = "ahi.actions.yaml";
 
-/// Builtin tools that change files. They are governed by `action: file_write`
-/// rules, never by `tool_call`, so the filename states the trust boundary.
-pub(crate) const WRITE_TOOLS: [&str; 3] = ["edit_file", "edit_lines", "write_file"];
-/// The builtin tool that runs a program. Governed by `action: command`
-/// rules, matched on an argv prefix and a working directory.
-pub(crate) const COMMAND_TOOL: &str = "run_command";
-/// The builtin tool that hands a task to a worker. Governed by
-/// `action: delegate` rules, matched on the worker's label.
-pub(crate) const DELEGATE_TOOL: &str = "delegate";
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-pub(crate) enum ActionKind {
-    ToolCall,
-    FileWrite,
-    Command,
-    SshCommand,
-    SkillCommand,
-    Delegate,
-    /// `action: skill`: the model may read the named skill's text through
-    /// `load_skill`. Matched on the name alone.
-    Skill,
+pub(crate) fn resolve_policy(
+    directory: &Path,
+    explicit: Option<&Path>,
+    mode: &ExecutionMode,
+) -> crate::error::Result<ActionPolicy> {
+    let installed = match explicit {
+        Some(path) => Some(load_file(path, &BUILTIN)?),
+        None => load(directory, &BUILTIN)?,
+    };
+    from_installed_policy(installed, mode)
 }
 
-/// The builtin tool `action: skill` rules govern. The tool is advertised
-/// only when an approved skill exists and validates; the runtime decides.
-pub(crate) const SKILL_TOOL: &str = "load_skill";
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-pub(crate) struct ToolRule {
-    pub(crate) id: String,
-    pub(crate) action: ActionKind,
-    /// The tools this rule governs. One for `tool_call`; one or both write
-    /// tools for `file_write` (`match.tool` omitted means both).
-    pub(crate) tools: Vec<String>,
-    /// Normalized workspace-relative prefix. Empty means the whole workspace.
-    /// For `command`, the working directory the command may run in.
-    pub(crate) path: Option<String>,
-    /// `command` only: the argv prefix the command must start with, compared
-    /// token by token, exactly. For `delegate`, the one worker label the rule
-    /// names, matched the same way against the call's label; for `skill`,
-    /// the one skill name.
-    pub(crate) argv: Option<Vec<String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) ssh_target: Option<String>,
-    /// Skill identity and script selectors for a skill-relative command.
-    pub(crate) skill_script: Option<(String, String)>,
-    /// `command` only: toolchain variable names passed through to the
-    /// process in addition to the base set, as in `ahi.hooks.yaml`.
-    pub(crate) toolchain_env: Vec<String>,
-    pub(crate) effect: Effect,
-    pub(crate) ask: bool,
+pub(crate) fn from_installed_policy(
+    installed: Option<ActionPolicy>,
+    mode: &ExecutionMode,
+) -> crate::error::Result<ActionPolicy> {
+    ActionPolicy::from_installed_mode(installed, mode).map_err(crate::error::Error::new)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum Effect {
-    Approve,
-    Deny,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
-pub(crate) struct ActionPolicy {
-    pub(crate) rules: Vec<ToolRule>,
-    pub(crate) default_mode: Option<String>,
-    pub(crate) named: std::collections::BTreeMap<String, Vec<ToolRule>>,
-}
-
-impl ActionPolicy {
-    pub(crate) fn resolve(
-        directory: &std::path::Path,
-        explicit: Option<&std::path::Path>,
-        mode: &ExecutionMode,
-    ) -> crate::error::Result<Self> {
-        let installed = match explicit {
-            Some(path) => Some(load_file(path, &crate::tools::BUILTIN)?),
-            None => load(directory, &crate::tools::BUILTIN)?,
-        };
-        Self::from_installed(installed, mode)
-    }
-    pub(crate) fn from_installed(
-        installed: Option<Self>,
-        mode: &ExecutionMode,
-    ) -> crate::error::Result<Self> {
-        match mode {
-            ExecutionMode::ReadOnly => Ok(Self::plan()),
-            ExecutionMode::ReadWrite | ExecutionMode::FullAccess => {
-                let mut policy = Self::trusted();
-                if let Some(installed) = installed {
-                    policy.named = installed.named;
-                }
-                Ok(policy)
-            }
-            ExecutionMode::Policy => Ok(installed.unwrap_or_default()),
-            ExecutionMode::Named(_) => installed
-                .ok_or_else(|| crate::error::Error::new("workspace modes file missing"))?
-                .select(mode),
-        }
-    }
-
-    pub(crate) fn select(mut self, mode: &ExecutionMode) -> crate::error::Result<Self> {
-        if let ExecutionMode::Named(name) = mode {
-            self.rules = self.named.remove(name).ok_or_else(|| {
-                crate::error::Error::new(format!("workspace mode `{name}` is unavailable"))
-            })?;
-        }
-        Ok(self)
-    }
-}
-
-/// The verdict from declared rules alone. Operator grants are applied by the
-/// caller between `Approve` and `Ask`; a matching deny rule beats any grant.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Verdict {
-    Approve { rule_id: String },
-    Ask { rule_id: String },
-    Deny { rule_id: Option<String> },
-}
-
-/// Component-wise prefix test on normalized relative paths.
-pub(crate) fn path_within(prefix: &str, path: &str) -> bool {
-    prefix.is_empty()
-        || path == prefix
-        || path
-            .strip_prefix(prefix)
-            .is_some_and(|rest| rest.starts_with('/'))
-}
-
-/// Lexically normalize a workspace-relative path to `a/b/c` form.
-///
-/// Refuses absolute paths, `..`, backslashes, drive prefixes, NUL, control
-/// characters, and invisible formatting characters that could make an
-/// approval prompt show a different path than the one used. `.` and empty components are dropped, so `.` becomes `""`.
-/// This is a policy key, not a containment proof: callers that touch the
-/// filesystem must still check the canonical path.
-pub(crate) fn normalize_relative_path(path: &str) -> Option<String> {
-    if path.starts_with('/')
-        || path.contains('\\')
-        || path
-            .chars()
-            .any(|c| c.is_control() || is_invisible_format(c))
-    {
-        return None;
-    }
-    let mut parts = Vec::new();
-    for part in path.split('/') {
-        if part.is_empty() || part == "." {
-            continue;
-        }
-        let mut components = Path::new(part).components();
-        match (components.next(), components.next()) {
-            (Some(Component::Normal(_)), None) => parts.push(part),
-            _ => return None,
-        }
-    }
-    Some(parts.join("/"))
-}
-
-/// Lexically normalize an absolute host path to `/a/b/c` form (on Windows,
-/// `C:/a/b/c`). Only Full Access accepts these; every other mode never calls
-/// this. Refuses relative paths, `..` components, backslashes on
-/// Unix, NUL, control characters, and invisible formatting characters, for
-/// the same reasons as `normalize_relative_path`. Duplicate separators are
-/// collapsed. A policy key, not a containment proof: the caller still checks
-/// the canonical path before touching the filesystem.
-pub(crate) fn normalize_host_path(path: &str) -> Option<String> {
-    if path
-        .chars()
-        .any(|c| c.is_control() || is_invisible_format(c))
-    {
-        return None;
-    }
-    if cfg!(not(windows)) && path.contains('\\') {
-        return None;
-    }
-    let mut components = Path::new(path).components();
-    let mut out = String::new();
-    match components.next()? {
-        Component::RootDir if !cfg!(windows) => {}
-        #[cfg(windows)]
-        Component::Prefix(prefix) => {
-            use std::path::Prefix;
-            let (Prefix::Disk(drive) | Prefix::VerbatimDisk(drive)) = prefix.kind() else {
-                return None;
-            };
-            out.push(char::from(drive));
-            out.push(':');
-            if !matches!(components.next(), Some(Component::RootDir)) {
-                return None;
-            }
-        }
-        _ => return None,
-    }
-    for part in components {
-        let Component::Normal(name) = part else {
-            return None;
-        };
-        let name = name.to_str()?;
-        #[cfg(windows)]
-        if name.contains([':', '/', '\\']) || name.ends_with(['.', ' ']) {
-            return None;
-        }
-        out.push('/');
-        out.push_str(name);
-    }
-    if out.is_empty() || (cfg!(windows) && out.ends_with(':')) {
-        out.push('/');
-    }
-    Some(out)
-}
-
-/// Bidirectional controls, zero-width characters, and similar `Cf` code points.
-fn is_invisible_format(c: char) -> bool {
-    matches!(c,
-        '\u{00AD}' | '\u{061C}' | '\u{180E}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}'
-        | '\u{2060}'..='\u{2069}' | '\u{FEFF}' | '\u{FFF9}'..='\u{FFFB}')
+pub(crate) fn command_catalog_for_skills<'a>(
+    policy: &ActionPolicy,
+    skills: impl Iterator<Item = &'a crate::skills::Skill>,
+) -> CommandCatalog {
+    policy.command_catalog_from_scripts(
+        skills.map(|skill| (skill.id(), crate::skills::runnable_scripts(skill))),
+    )
 }
 
 #[cfg(test)]
@@ -285,7 +87,7 @@ mod tests {
         let p = parse(
             include_str!("../../examples/modes/scoped-development.yaml"),
             "scoped-development",
-            &crate::tools::BUILTIN,
+            &BUILTIN,
         )
         .unwrap();
         assert!(matches!(
@@ -357,7 +159,7 @@ mod tests {
             remote.evaluate("run_command", "crates/api", &args),
             Verdict::Deny { .. }
         ));
-        let catalog = remote.command_catalog(std::iter::empty());
+        let catalog = command_catalog_for_skills(&remote, std::iter::empty());
         assert!(!catalog.argv);
         assert_eq!(catalog.ssh_targets, ["build-arm"]);
         for mode in [
@@ -365,7 +167,7 @@ mod tests {
             ExecutionMode::ReadWrite,
             ExecutionMode::FullAccess,
         ] {
-            let built_in = ActionPolicy::from_installed(Some(remote.clone()), &mode).unwrap();
+            let built_in = from_installed_policy(Some(remote.clone()), &mode).unwrap();
             assert!(matches!(
                 built_in.evaluate_ssh("build-arm", "crates/api", &args),
                 Verdict::Deny { .. }
@@ -818,11 +620,7 @@ mod delegate_tests {
     use crate::error::Result;
 
     fn parse_rules(rules: &str) -> Result<ActionPolicy> {
-        parse(
-            &format!("version: 1\nrules:\n{rules}"),
-            "test",
-            &crate::tools::BUILTIN,
-        )
+        parse(&format!("version: 1\nrules:\n{rules}"), "test", &BUILTIN)
     }
 
     #[test]

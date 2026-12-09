@@ -6,7 +6,7 @@ use std::path::Path;
 use serde::Deserialize;
 
 use crate::error::{Error, Result};
-use crate::precommit::policy::valid_rule_id;
+use crate::util::rule_id::valid_rule_id;
 
 pub(crate) type Targets = BTreeMap<String, Target>;
 
@@ -14,6 +14,23 @@ pub(crate) type Targets = BTreeMap<String, Target>;
 pub(crate) struct Destination {
     pub(crate) name: String,
     pub(crate) endpoint: Target,
+}
+
+impl Destination {
+    pub(crate) fn grant_scope(&self) -> crate::tool_policy::grants::SshGrantScope {
+        crate::tool_policy::grants::SshGrantScope {
+            name: self.name.clone(),
+            host: self.endpoint.host.clone(),
+            user: self.endpoint.user.clone(),
+            port: self.endpoint.port,
+            directory: self.endpoint.directory.clone(),
+            source_mapping: self
+                .endpoint
+                .source_mapping
+                .as_ref()
+                .map(|m| (m.local_directory.clone(), m.files.clone())),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
@@ -35,8 +52,10 @@ pub(super) struct SourceMapping {
     pub(super) files: Vec<String>,
 }
 
+const DEFAULT_SSH_PORT: NonZeroU16 = NonZeroU16::new(22).expect("22 is non-zero");
+
 fn default_port() -> NonZeroU16 {
-    NonZeroU16::new(22).unwrap()
+    DEFAULT_SSH_PORT
 }
 
 pub(crate) fn load(config: &Path, names: &[String]) -> Result<Targets> {

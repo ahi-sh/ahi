@@ -219,7 +219,7 @@ pub(super) fn follow(
     let (current, policy, frozen) = if let Some(p) = parent {
         (p.mode, p.current, Some(p.frozen))
     } else {
-        let (m, p) = crate::chat::operator_authority(cwd, &dirs.state).map_err(denied)?;
+        let (m, p) = crate::agent::operator_authority(cwd, &dirs.state).map_err(denied)?;
         (m, p, None)
     };
     let (mode, new) = restrict(
@@ -306,9 +306,9 @@ fn live(_: &Path) -> bool {
 pub(super) fn recorder(dir: &Path, r: &Receipt) -> Result<crate::session::recorder::Recorder> {
     let child = child_id(dir, r)?;
     let root = assignment_dir(&r.directories.to_directories(), &child)?;
-    let store = crate::session::Store::new(&Directories::single_root(root));
+    let store = crate::session::open_store(&Directories::single_root(root));
     let session = if child == r.id {
-        let mut h = crate::session::Header::new(
+        let mut h = crate::session::new_header(
             &r.scratch.to_string_lossy(),
             &r.gateway,
             &r.model,
@@ -321,7 +321,8 @@ pub(super) fn recorder(dir: &Path, r: &Receipt) -> Result<crate::session::record
     }
     .map_err(|e| Error::conflict(e.to_string()))?;
     Ok(crate::session::recorder::Recorder::resumed(
-        session, "delegate",
+        session,
+        crate::agent::Origin::Delegate,
     ))
 }
 

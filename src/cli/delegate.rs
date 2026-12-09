@@ -198,7 +198,7 @@ fn launch(dirs: &Directories, args: &LaunchArgs) -> Result<serde_json::Value, Fa
     if args.follow_up.len() > 15 {
         return Err(Failure::Other(2, "at most 15 follow-up files".into()));
     }
-    let selection = crate::chat::backend::parse_selection(&args.model);
+    let selection = crate::agent::backend::parse_selection(&args.model);
     if selection.gateway.is_empty() || selection.model.is_empty() {
         return Err(Failure::Other(2, "--model takes gateway/model-id".into()));
     }

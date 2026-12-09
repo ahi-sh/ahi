@@ -1,4 +1,5 @@
 //! Operator-owned workspace trust and a small, draft-preserving mode chooser.
+use crate::agent::authority::workspace_mode;
 use crate::error::{Error, Result};
 use crate::tool_policy::ExecutionMode;
 use ahi_widgets::{Block, Borders, Clear, Paragraph, Wrap};
@@ -55,8 +56,7 @@ impl Modes {
         installed: Option<&crate::tool_policy::ActionPolicy>,
     ) -> Self {
         let has_policy = installed.is_some();
-        let trusted = std::fs::read_to_string(trust_path(state, root))
-            .is_ok_and(|text| text == root.to_string_lossy());
+        let trusted = crate::agent::authority::is_workspace_trusted(state, root);
         Self {
             has_policy,
             trusted,
@@ -65,15 +65,7 @@ impl Modes {
                 .iter()
                 .flat_map(|p| p.named.keys().cloned().map(ExecutionMode::Named))
                 .collect(),
-            selected: if has_policy {
-                installed
-                    .and_then(|p| p.default_mode.clone())
-                    .map_or(ExecutionMode::Policy, workspace_mode)
-            } else if trusted {
-                ExecutionMode::ReadWrite
-            } else {
-                ExecutionMode::ReadOnly
-            },
+            selected: crate::agent::authority::default_workspace_mode(installed, trusted),
             dialog: None,
             ..Self::default()
         }
@@ -257,19 +249,8 @@ impl Modes {
         );
     }
 }
-fn workspace_mode(name: String) -> ExecutionMode {
-    if name == "plan" {
-        ExecutionMode::ReadOnly
-    } else {
-        ExecutionMode::Named(name)
-    }
-}
 fn trust_path(state: &Path, root: &Path) -> PathBuf {
-    state
-        .join("workspace-trust")
-        .join(crate::session::sha256_hex(
-            root.to_string_lossy().as_bytes(),
-        ))
+    crate::agent::authority::workspace_trust_path(state, root)
 }
 pub(super) fn remember(state: &Path, root: &Path, trust: bool) -> Result<()> {
     let path = trust_path(state, root);
@@ -280,7 +261,9 @@ pub(super) fn remember(state: &Path, root: &Path, trust: bool) -> Result<()> {
             Err(e) => Err(Error::new(e.to_string())),
         };
     }
-    std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| Error::new(e.to_string()))?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| Error::new(e.to_string()))?;
+    }
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]

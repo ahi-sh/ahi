@@ -15,8 +15,8 @@ const CATALOG_FORBIDDEN: &str = "OpenAI catalog permission denied (HTTP 403): th
 
 #[derive(Deserialize, Serialize)]
 struct Credential {
-    access_token: String,
-    refresh_token: String,
+    access_token: SecretString,
+    refresh_token: SecretString,
     expires_in: u64,
     // Unix seconds, including Pi's three-minute safety margin.
     expires_at: i64,
@@ -177,12 +177,12 @@ fn authenticated<T>(
         write_credential(state, &credential)?;
         renewed = true;
     }
-    match operation(&credential.access_token) {
+    match operation(credential.access_token.expose()) {
         Ok(models) => Ok(models),
         Err(FetchError::Unauthorized) if !renewed => {
             credential = renew_token(token_url, &credential)?;
             write_credential(state, &credential)?;
-            operation(&credential.access_token).map_err(FetchError::into_error)
+            operation(credential.access_token.expose()).map_err(FetchError::into_error)
         }
         Err(error) => Err(error.into_error()),
     }
@@ -208,8 +208,8 @@ fn read_credential(state: &Path) -> Result<Credential> {
     }
     let credential: Credential = serde_json::from_value(value)
         .map_err(|_| Error::auth("invalid OpenAI credential: run ahi login"))?;
-    if !valid_secret(&credential.access_token)
-        || !valid_secret(&credential.refresh_token)
+    if !valid_secret(credential.access_token.expose())
+        || !valid_secret(credential.refresh_token.expose())
         || !valid_secret(&credential.client_id)
         || credential.resource != OPENAI_ORIGIN
         || !credential.scopes.iter().any(|scope| scope == DIRECT_SCOPE)
@@ -389,8 +389,8 @@ fn credential_from_token(
         .and_then(|expiry| expiry.checked_sub(180))
         .ok_or_else(invalid)?;
     Ok(Credential {
-        access_token: access.to_string(),
-        refresh_token: refresh.to_string(),
+        access_token: SecretString::new(access),
+        refresh_token: SecretString::new(refresh),
         expires_in,
         expires_at,
         client_id: client_id.to_string(),
@@ -406,14 +406,14 @@ fn renew_token(url: &str, credential: &Credential) -> Result<Credential> {
         &[
             ("grant_type", "refresh_token"),
             ("client_id", &credential.client_id),
-            ("refresh_token", &credential.refresh_token),
+            ("refresh_token", credential.refresh_token.expose()),
             ("resource", OPENAI_ORIGIN),
         ],
     )?;
     credential_from_token(
         &token,
         &credential.client_id,
-        Some(&credential.refresh_token),
+        Some(credential.refresh_token.expose()),
     )
 }
 
@@ -1082,7 +1082,7 @@ mod tests {
         assert_eq!(credential.client_id, "issued-fixture-client");
         assert_eq!(credential.expires_in, 3600);
         assert!((now() + 3418..=now() + 3420).contains(&credential.expires_at));
-        assert_eq!(credential.refresh_token, "rotated-secret");
+        assert_eq!(credential.refresh_token.expose(), "rotated-secret");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -1147,8 +1147,8 @@ mod tests {
             credential_from_token(&serde_json::from_str(TOKEN).unwrap(), "client", None).unwrap();
         write_credential(&dir, &credential).unwrap();
         let stored = read_credential(&dir).unwrap();
-        assert_eq!(stored.access_token, "new-secret");
-        assert_eq!(stored.refresh_token, "rotated-secret");
+        assert_eq!(stored.access_token.expose(), "new-secret");
+        assert_eq!(stored.refresh_token.expose(), "rotated-secret");
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1245,7 +1245,7 @@ mod tests {
             .to_ascii_lowercase()
             .contains("authorization: bearer new-secret"));
         assert_eq!(
-            read_credential(&dir).unwrap().refresh_token,
+            read_credential(&dir).unwrap().refresh_token.expose(),
             "rotated-secret"
         );
         fs::remove_dir_all(dir).unwrap();
@@ -1295,7 +1295,7 @@ mod tests {
                     .contains("authorization: bearer new-secret"));
                 assert!(inference.ends_with("{\"store\":false}"));
                 assert_eq!(
-                    read_credential(&dir).unwrap().refresh_token,
+                    read_credential(&dir).unwrap().refresh_token.expose(),
                     "rotated-secret"
                 );
                 fs::remove_dir_all(dir).unwrap();
@@ -1465,7 +1465,7 @@ mod tests {
                 assert!(requests[0].starts_with("POST /token"));
             }
             assert_eq!(
-                read_credential(&dir).unwrap().refresh_token,
+                read_credential(&dir).unwrap().refresh_token.expose(),
                 "refresh-secret"
             );
             fs::remove_dir_all(dir).unwrap();

@@ -77,7 +77,7 @@ pub(crate) fn editor_argv(
     let Some(template) = template else {
         return Editor::None;
     };
-    let tokens: Vec<String> = match crate::shlex::split(&template) {
+    let tokens: Vec<String> = match crate::util::argv_split::split(&template) {
         Ok(tokens) if !tokens.is_empty() => tokens,
         _ => return Editor::None,
     };

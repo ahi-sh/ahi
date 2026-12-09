@@ -1,12 +1,9 @@
-# Local development tracks the latest stable Rust (rustup resolves
-# "stable" to the most recently installed stable toolchain; run
-# `rustup update` to move it forward). CI, publish, and the release
-# asset workflows pin an exact recent stable with RUSTUP_TOOLCHAIN
-# (bump deliberately when adopting a new stable); the env var outranks
-# this file in rustup's precedence. The MSRV floor (rust-version = "1.88"
-# in Cargo.toml) is verified only by the publish workflow's pre-publish
-# MSRV gate.
+# Pin local development to the same exact stable Rust toolchain that CI,
+# publish, and release workflows use (RUSTUP_TOOLCHAIN still outranks this
+# file if explicitly set). Bump this file and the workflow pins together when
+# adopting a new stable. The MSRV floor (rust-version = "1.88" in Cargo.toml)
+# is verified by the publish workflow's pre-publish MSRV gate.
 [toolchain]
-channel = "stable"
+channel = "1.99.1"
 profile = "minimal"
 components = ["clippy", "rustfmt"]

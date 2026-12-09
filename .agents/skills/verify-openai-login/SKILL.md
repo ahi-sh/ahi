@@ -9,7 +9,7 @@ description: Verify ahi's OpenAI browser-login lifecycle, Responses chat transpo
 
 Work from the ahi repository root with its pinned Rust toolchain and `uv` available. The terminal smoke runner requires POSIX, Git, and free local TCP port 1455. Do not install missing tools or stop a process occupying the port without authorization.
 
-Read `docs/OPENAI_LOGIN.md` and `docs/OPENAI_INFERENCE.md` for ownership, request/stream contracts, and operational limits; consult `docs/TOOL_CALLS.md` for the execution-disabled boundary. Keep tokens and callback URLs out of logs and repository files. Use the existing `scripts/smoke-model-picker.py` runner; do not duplicate its PTY implementation or introduce configurable production OAuth endpoints merely for verification.
+Consult `src/harness/openai.rs`, `src/agent/backend/protocol/responses.rs`, and `src/agent/backend/tool_loop.rs` for OAuth ownership, Responses request/stream contracts, and the execution-disabled boundary. Keep tokens and callback URLs out of logs and repository files. Use the existing `scripts/smoke-model-picker.py` runner; do not duplicate its PTY implementation or introduce configurable production OAuth endpoints merely for verification.
 
 ## Sequence
 
@@ -42,7 +42,7 @@ Read `docs/OPENAI_LOGIN.md` and `docs/OPENAI_INFERENCE.md` for ownership, reques
 - **Port unavailable:** determine whether another login is pending. Cancel that session deliberately or wait for the port to become available, then rerun. Never terminate an unrelated process automatically.
 - **Stale executable:** use the isolated build directory and explicit binary above; do not infer source correctness from an installed executable or default target artifact.
 - **PTY timeout:** inspect the reported reconstructed terminal screen and command sequence before changing application behavior. The runner interprets terminal cell differences, not plain output lines.
-- **Gateway retry timing:** run the three existing real-HTTP cases listed in [Gateway retry validation](../../../docs/release.md#gateway-retry-validation), then require native Windows CI for cross-platform evidence. Recovery must start its listener after a reconnect event, not a fixed sleep; total elapsed time includes operating-system TCP failure detection as well as backoff. Inspect failed runner output rather than repeatedly rerunning a race. Keep the reconnect-count, terminal failure, streamed recovery, and cancellation assertions intact.
+- **Gateway retry timing:** run the three existing real-HTTP retry cases in [http/tests.rs](../../../src/agent/backend/http/tests.rs), then require native Windows CI for cross-platform evidence. Recovery must start its listener after a reconnect event, not a fixed sleep; total elapsed time includes operating-system TCP failure detection as well as backoff. Inspect failed runner output rather than repeatedly rerunning a race. Keep the reconnect-count, terminal failure, streamed recovery, and cancellation assertions intact.
 - **Unsupported environment:** report POSIX coverage as unavailable; Rust checks alone do not establish terminal behavior on Windows.
 - **Live acceptance unverified:** leave that limitation explicit. A separately authorized live check may finish `/login` in a private state directory and observe the success notice and screen return. Catalog refresh is a separate explicit action. Do not print credentials, reuse production state for destructive experiments, or remove any directory not created for the check.
 

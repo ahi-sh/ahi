@@ -291,7 +291,12 @@ impl Analyzer<'_> {
                 Value::Array(matches.into_iter().map(|(value, _, _)| value).collect());
             return Ok(report);
         }
-        let (definition, source, record) = matches.pop().unwrap();
+        let Some((definition, source, record)) = matches.pop() else {
+            return Ok(unresolved(
+                evidence,
+                "No unique externally linked entry definition across selected translation units",
+            ));
+        };
         if query
             .source
             .as_ref()

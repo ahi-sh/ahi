@@ -66,6 +66,11 @@ jobs:
       - name: Build project
         run: cargo build --release --locked
 
+      - name: Check documentation links
+        if: runner.os == 'Linux'
+        shell: bash
+        run: python3 scripts/check-doc-links.py
+
       - name: Offline Python tests
         if: runner.os == 'Linux'
         shell: bash

@@ -138,7 +138,7 @@ fn compile_rules(raw: RawPolicy, origin: &str, builtin_tools: &[&str]) -> Result
     for mut rule in raw.rules {
         let id = rule.id;
         let fail = |message: String| Error::new(format!("{origin}: rule `{id}`: {message}"));
-        if !crate::precommit::policy::valid_rule_id(&id) {
+        if !crate::util::rule_id::valid_rule_id(&id) {
             return Err(Error::new(format!(
                 "{origin}: rule ids must be 1-64 ASCII letters, digits, '-', '_', or '.'"
             )));
@@ -180,7 +180,7 @@ fn compile_rules(raw: RawPolicy, origin: &str, builtin_tools: &[&str]) -> Result
                     "match.ssh_target applies only to action: command".into(),
                 ));
             }
-            if !crate::precommit::policy::valid_rule_id(name) {
+            if !crate::util::rule_id::valid_rule_id(name) {
                 return Err(fail("match.ssh_target must be one exact saved target name (1-64 ASCII letters, digits, '-', '_', or '.')".into()));
             }
             if rule
@@ -248,7 +248,7 @@ fn compile_rules(raw: RawPolicy, origin: &str, builtin_tools: &[&str]) -> Result
                     ));
                 }
                 argv = prefix;
-                toolchain_env = crate::precommit::policy::parse_toolchain_names(
+                toolchain_env = crate::execution::environment::parse_toolchain_names(
                     &rule.toolchain_env.unwrap_or_default(),
                     origin,
                     &format!("rule `{id}`: toolchain_env"),
@@ -280,8 +280,8 @@ fn compile_rules(raw: RawPolicy, origin: &str, builtin_tools: &[&str]) -> Result
                     ));
                 }
                 let selector=match (rule.matcher.worker.take(),rule.matcher.local_profile.take()) {
-                    (Some(w),None) if crate::precommit::policy::valid_rule_id(&w)=>w,
-                    (None,Some(p)) if p=="rex-scratch"=>crate::delegation::local::SELECTOR.to_owned(),
+                    (Some(w),None) if crate::util::rule_id::valid_rule_id(&w)=>w,
+                    (None,Some(p)) if p=="rex-scratch"=>super::LOCAL_DELEGATION_SELECTOR.to_owned(),
                     _=>return Err(fail("match.worker must be a valid remote label, or set only match.local_profile: rex-scratch".into()))
                 };
                 argv = Some(vec![selector]);

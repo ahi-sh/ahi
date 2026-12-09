@@ -5,7 +5,9 @@
 //! The package, the library target, and the binary are all named `ahi`.
 
 #![forbid(unsafe_code)]
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
+pub(crate) mod agent;
 pub mod chat;
 pub mod cli;
 mod clipboard;
@@ -14,6 +16,7 @@ pub mod dev;
 pub mod directories;
 pub mod error;
 pub mod exec;
+pub(crate) mod execution;
 pub mod harness;
 pub mod osc7501;
 pub mod precommit;
@@ -21,7 +24,6 @@ pub mod sandbox;
 pub mod serve;
 pub mod service;
 pub mod session;
-mod shlex;
 pub mod skills;
 mod system_prompt;
 pub mod term;
@@ -38,7 +40,7 @@ mod yaml_safe;
 mod fixture_directory;
 
 pub use error::{Error, Result};
-pub use precommit::local_hook::{base_env_names, default_toolchain_names};
+pub use execution::environment::{base_env_names, default_toolchain_names};
 
 /// Version baked in from the library package. The `ahi` binary uses the same number.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

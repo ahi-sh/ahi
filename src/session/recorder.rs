@@ -19,16 +19,51 @@ const CHECKPOINT_BYTES: usize = 8 * 1024;
 
 use serde_json::json;
 
-use super::{Header, Kind, Role, Session, Status, Store, StoredMessage, Turn};
-use crate::chat::backend::Selection;
-use crate::chat::transcript::{NativeReplay, ToolPayload};
+use super::{HeldSession, Kind, ReadSession, Role, Status, Store, StoredMessage, Turn};
+use crate::agent::backend::Selection;
+use crate::agent::{NativeReplay, Origin, ToolPayload};
 use crate::tools::ToolCall;
+
+/// Write-failure lifecycle of a `Recorder`: either healthy, failed and not yet
+/// surfaced to the operator, or already surfaced once.
+enum RecordFailure {
+    None,
+    Pending(String),
+    Reported(String),
+}
+
+impl RecordFailure {
+    fn is_failed(&self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    fn message(&self) -> Option<&str> {
+        match self {
+            Self::None => None,
+            Self::Pending(msg) | Self::Reported(msg) => Some(msg.as_str()),
+        }
+    }
+
+    fn take_once(&mut self) -> Option<String> {
+        match std::mem::replace(self, Self::None) {
+            Self::None => None,
+            Self::Pending(msg) => {
+                *self = Self::Reported(msg.clone());
+                Some(msg)
+            }
+            Self::Reported(msg) => {
+                *self = Self::Reported(msg);
+                None
+            }
+        }
+    }
+}
 
 pub(crate) struct Recorder {
     enabled: bool,
-    /// Named in every `turn` result: `tui`, `exec`, or `serve`.
-    origin: &'static str,
-    session: Option<Session>,
+    /// Named in every `turn` result.
+    origin: Origin,
+    session: Option<HeldSession>,
     /// Where the next entry hangs.
     parent: Option<u64>,
     /// Changes announced before the session exists; written with its first
@@ -39,8 +74,7 @@ pub(crate) struct Recorder {
     checkpointed: usize,
     checkpoint_due: Option<Instant>,
     turn: Option<OpenTurn>,
-    failed: Option<String>,
-    failure_reported: bool,
+    failure: RecordFailure,
     /// Next entry to publish to service subscribers. Standalone TUI sessions
     /// do not need a second in-memory copy of the journal.
     published: usize,
@@ -54,7 +88,7 @@ struct OpenTurn {
 impl Recorder {
     /// Records into the store from the first turn on; `enabled = false` is
     /// `--no-history`.
-    pub(crate) fn new(enabled: bool, origin: &'static str) -> Self {
+    pub(crate) fn new(enabled: bool, origin: Origin) -> Self {
         Self {
             enabled,
             origin,
@@ -65,14 +99,13 @@ impl Recorder {
             checkpointed: 0,
             checkpoint_due: None,
             turn: None,
-            failed: None,
-            failure_reported: false,
+            failure: RecordFailure::None,
             published: 0,
         }
     }
 
     /// Continues an existing session: new turns hang off its active parent.
-    pub(crate) fn resumed(session: Session, origin: &'static str) -> Self {
+    pub(crate) fn resumed(session: HeldSession, origin: Origin) -> Self {
         let parent = session.active_parent();
         Self {
             published: session.entries().len(),
@@ -84,12 +117,12 @@ impl Recorder {
 
     /// The session being written, once it exists.
     pub(crate) fn session_id(&self) -> Option<&str> {
-        self.session.as_ref().map(Session::id)
+        self.session.as_deref().map(ReadSession::id)
     }
 
     /// The session being written, for readers that share the recorder.
-    pub(crate) fn session(&self) -> Option<&Session> {
-        self.session.as_ref()
+    pub(crate) fn session(&self) -> Option<&ReadSession> {
+        self.session.as_deref()
     }
 
     /// Entries written since the last call, in write order.
@@ -109,22 +142,17 @@ impl Recorder {
         self.pending.clear();
         self.segment.clear();
         self.turn = None;
-        self.failed = None;
-        self.failure_reported = false;
+        self.failure = RecordFailure::None;
         self.published = 0;
     }
 
     /// The first write failure, once. The screen shows it as an alert.
     pub(crate) fn take_failure(&mut self) -> Option<String> {
-        if self.failure_reported {
-            return None;
-        }
-        self.failure_reported = self.failed.is_some();
-        self.failed.clone()
+        self.failure.take_once()
     }
 
     pub(crate) fn failure(&self) -> Option<&str> {
-        self.failed.as_deref()
+        self.failure.message()
     }
 
     /// The operator sent `prompt`: open the session when this is its first
@@ -148,11 +176,11 @@ impl Recorder {
         selection: &Selection,
         thinking: &str,
     ) {
-        if !self.enabled || self.failed.is_some() {
+        if !self.enabled || self.failure.is_failed() {
             return;
         }
         if self.session.is_none() {
-            let header = Header::new(
+            let header = super::new_header(
                 &cwd.display().to_string(),
                 &selection.gateway,
                 &selection.model,
@@ -166,7 +194,7 @@ impl Recorder {
                     // announcements before the first turn have nothing to add.
                     self.pending.clear();
                 }
-                Err(err) => self.failed = Some(err.to_string()),
+                Err(err) => self.failure = RecordFailure::Pending(err.to_string()),
             }
         }
     }
@@ -174,7 +202,7 @@ impl Recorder {
     /// Open a turn with a caller's run id on a session that already exists.
     /// Nothing is written when there is no session or recording stopped.
     pub(crate) fn begin_turn_as(&mut self, run_id: String, prompt: &str) {
-        if !self.enabled || self.failed.is_some() || self.session.is_none() {
+        if !self.enabled || self.failure.is_failed() || self.session.is_none() {
             return;
         }
         self.checkpointed = 0;
@@ -219,7 +247,7 @@ impl Recorder {
     }
 
     pub(crate) fn checkpoint(&mut self) {
-        if self.turn.is_none() || self.failed.is_some() {
+        if self.turn.is_none() || self.failure.is_failed() {
             return;
         }
         while self.checkpointed < self.segment.len() {
@@ -238,7 +266,7 @@ impl Recorder {
             self.checkpointed += end;
             self.checkpoint_due = (self.checkpointed < self.segment.len())
                 .then(|| Instant::now() + CHECKPOINT_INTERVAL);
-            if self.failed.is_some() {
+            if self.failure.is_failed() {
                 break;
             }
         }
@@ -261,10 +289,13 @@ impl Recorder {
         self.record(Kind::Message(StoredMessage {
             role: Role::Assistant,
             text,
-            tool: Some(ToolPayload::Calls {
-                calls: calls.to_vec(),
-                native: native.cloned(),
-            }),
+            tool: Some(
+                ToolPayload::Calls {
+                    calls: calls.to_vec(),
+                    native: native.cloned(),
+                }
+                .into(),
+            ),
             presentation: None,
         }));
     }
@@ -284,7 +315,7 @@ impl Recorder {
         self.record(Kind::Message(StoredMessage {
             role: Role::Tool { exit_code },
             text: output.to_string(),
-            tool: Some(ToolPayload::Result {
+            tool: Some(super::StoredToolPayload::Result {
                 call_id: call_id.to_string(),
                 name: name.to_string(),
                 content: content.to_string(),
@@ -330,14 +361,17 @@ impl Recorder {
 
     /// The turn completed.
     pub(crate) fn end_turn(&mut self) {
-        self.close(Status::Ok, json!({"status": "ok", "origin": self.origin}));
+        self.close(
+            Status::Ok,
+            json!({"status": "ok", "origin": self.origin.as_str()}),
+        );
     }
 
     /// The turn failed with an error of `kind`.
     pub(crate) fn fail_turn(&mut self, kind: &str, message: &str) {
         self.close(
             Status::Failed,
-            json!({"status": "failed", "origin": self.origin, "error": {"kind": kind, "message": message}}),
+            json!({"status": "failed", "origin": self.origin.as_str(), "error": {"kind": kind, "message": message}}),
         );
     }
 
@@ -346,7 +380,7 @@ impl Recorder {
     pub(crate) fn cancel_turn(&mut self) {
         self.close(
             Status::Cancelled,
-            json!({"status": "cancelled", "origin": self.origin}),
+            json!({"status": "cancelled", "origin": self.origin.as_str()}),
         );
     }
 
@@ -410,7 +444,7 @@ impl Recorder {
 
     /// The one place entries are written.
     fn record(&mut self, kind: Kind) {
-        if self.failed.is_some() {
+        if self.failure.is_failed() {
             return;
         }
         let Some(session) = self.session.as_mut() else {
@@ -418,11 +452,11 @@ impl Recorder {
         };
         let mut kinds = std::mem::take(&mut self.pending);
         kinds.push(kind);
-        match session.append(self.parent, kinds) {
+        match super::append_now(session, self.parent, kinds) {
             Ok(entries) => {
                 self.parent = entries.last().map(|entry| entry.seq);
             }
-            Err(err) => self.failed = Some(err.to_string()),
+            Err(err) => self.failure = RecordFailure::Pending(err.to_string()),
         }
     }
 }
@@ -440,7 +474,7 @@ mod tests {
         }
     }
 
-    fn kinds(session: &Session) -> Vec<String> {
+    fn kinds(session: &ReadSession) -> Vec<String> {
         session
             .entries()
             .iter()
@@ -461,19 +495,19 @@ mod tests {
     fn checkpoint_bytes_cross_unicode_without_duplicating_the_final_message() {
         let dir = crate::fixture_directory::create_unique_fixture_directory("checkpoint");
         let state = Directories::single_root(dir.join("state"));
-        let store = Store::new(&state);
-        let mut recorder = Recorder::new(true, "tui");
+        let store = crate::session::open_store(&state);
+        let mut recorder = Recorder::new(true, Origin::Tui);
         recorder.begin_turn(&store, &dir, &selection("m"), "off", "write");
         let prefix = "x".repeat(CHECKPOINT_BYTES - 1);
         recorder.text(&format!("{prefix}界"));
         let id = recorder.session_id().unwrap().to_string();
         let pending = store.open(&id).unwrap();
         assert!(pending.partial_notice().unwrap().ends_with(&prefix));
-        assert!(pending.active_messages(None).is_empty());
+        assert!(crate::session::active_messages(&pending, None).is_empty());
         recorder.text(" final-marker");
         recorder.end_turn();
         let session = store.open(&id).unwrap();
-        let messages = session.active_messages(None);
+        let messages = crate::session::active_messages(&session, None);
         assert_eq!(messages.len(), 2);
         assert_eq!(messages[1].text, format!("{prefix}界 final-marker"));
         assert!(session.partial_notice().is_none());
@@ -485,8 +519,8 @@ mod tests {
     #[test]
     fn a_chat_turn_is_recorded_step_by_step_and_a_clear_starts_a_new_session() {
         let dir = crate::fixture_directory::create_unique_fixture_directory("recorder");
-        let store = Store::new(&Directories::single_root(dir.join("state")));
-        let mut recorder = Recorder::new(true, "tui");
+        let store = crate::session::open_store(&Directories::single_root(dir.join("state")));
+        let mut recorder = Recorder::new(true, Origin::Tui);
         // Announcements before the first turn add nothing: the header says so.
         recorder.thinking_changed("low");
         assert!(recorder.session_id().is_none());
@@ -561,12 +595,12 @@ mod tests {
         assert_ne!(recorder.session_id(), Some(id.as_str()), "a new session");
         assert_eq!(store.list().unwrap().0.len(), 2);
 
-        let mut off = Recorder::new(false, "tui");
+        let mut off = Recorder::new(false, Origin::Tui);
         off.begin_turn(&store, &dir, &selection("m"), "off", "never");
         off.end_turn();
         assert_eq!(store.list().unwrap().0.len(), 2);
 
-        let mut resumed = Recorder::resumed(store.hold(&id).unwrap(), "tui");
+        let mut resumed = Recorder::resumed(store.hold(&id).unwrap(), Origin::Tui);
         resumed.begin_turn(&store, &dir, &selection("m2"), "low", "q4");
         resumed.end_turn();
         let session = store.open(&id).unwrap();

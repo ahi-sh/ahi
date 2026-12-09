@@ -1,0 +1,18 @@
+[package]
+name = "ahi-agent"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+license = "MIT"
+repository = "https://github.com/ahi-sh/ahi"
+description = "UI-free, HTTP-free agent runtime contracts, messages, protocols, and deterministic ports for ahi"
+readme = "README.md"
+
+[dependencies]
+ahi-durable = { path = "../ahi-durable", version = "=0.2.0" }
+ahi-policy = { path = "../ahi-policy", version = "=0.1.0" }
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = { version = "=1.0.157", features = ["preserve_order"] }
+
+[lints]
+workspace = true

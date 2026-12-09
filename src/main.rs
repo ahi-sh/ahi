@@ -1,3 +1,6 @@
+#![forbid(unsafe_code)]
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+
 fn main() -> std::process::ExitCode {
     // This is the single-threaded entry point. Take the terminal capability
     // out of the environment before any worker or subprocess can inherit it.

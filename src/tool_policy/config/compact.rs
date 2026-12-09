@@ -80,7 +80,7 @@ impl Modes {
     pub(super) fn compile(self, origin: &str, builtin: &[&str]) -> Result<ActionPolicy> {
         let mut named = BTreeMap::new();
         for (name, mode) in self.modes {
-            if !crate::precommit::policy::valid_rule_id(&name)
+            if !crate::util::rule_id::valid_rule_id(&name)
                 || matches!(
                     name.as_str(),
                     "plan" | "trusted" | "full-access" | "read-only" | "read-write" | "policy"

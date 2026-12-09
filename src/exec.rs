@@ -137,7 +137,7 @@ fn usage(message: impl Into<String>) -> (Exit, String) {
 }
 
 fn execute(state: &Directories, options: &Options) -> Outcome<Exit> {
-    let selection = crate::chat::backend::parse_selection(&options.model);
+    let selection = crate::agent::backend::parse_selection(&options.model);
     if selection.gateway.is_empty() || selection.model.is_empty() {
         return Err(usage("--model takes gateway/model-id"));
     }
@@ -154,7 +154,7 @@ fn execute(state: &Directories, options: &Options) -> Outcome<Exit> {
         )));
     }
     if let Some(level) = &options.thinking {
-        if crate::chat::thinking::ThinkingLevel::parse(level).is_none() {
+        if crate::agent::ThinkingLevel::parse(level).is_none() {
             return Err(usage(format!("unknown thinking level `{level}`")));
         }
     }
@@ -216,7 +216,7 @@ fn execute(state: &Directories, options: &Options) -> Outcome<Exit> {
         }
     }
     if let Some(tools) = &options.tools {
-        crate::chat::check_actions_file(tools).map_err(|err| (Exit::Policy, err.to_string()))?;
+        crate::agent::check_actions_file(tools).map_err(|err| (Exit::Policy, err.to_string()))?;
     }
     if options.check {
         crate::harness::completion_connection(state, &selection.gateway, &selection.model)
@@ -323,7 +323,7 @@ fn execute(state: &Directories, options: &Options) -> Outcome<Exit> {
         timeout: Some(timeout),
         thinking: options.thinking.clone(),
         unattended: !attended,
-        origin: "exec",
+        origin: crate::agent::Origin::Exec,
         client: "ahi exec".to_string(),
     };
     // Subscribe before submitting so no event is missed.
@@ -477,7 +477,7 @@ fn follow(
                     // The preview's first line is `<tool> <target>`, with
                     // `: <reason>` after it for a denial or an error.
                     let target = first
-                        .strip_prefix(crate::chat::transcript::MODEL_CUT_PREFIX)
+                        .strip_prefix(crate::agent::MODEL_CUT_PREFIX)
                         .unwrap_or(first)
                         .lines()
                         .next()

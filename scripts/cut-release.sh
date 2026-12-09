@@ -197,9 +197,9 @@ cargo metadata --locked --no-deps --format-version 1 >/dev/null
 
 bash scripts/check-published-members.sh
 cargo fmt --all -- --check
-cargo clippy --all-targets --all-features -- -D warnings
-cargo test --all-features
-RUSTDOCFLAGS="-D warnings" cargo doc --all-features --no-deps
+cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+cargo test --workspace --all-features --locked
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps --locked
 # Package in a fresh target directory: reused package archives can contain
 # older contents for an unchanged member version and fail verification even
 # when the published-member check and workspace build both pass.
