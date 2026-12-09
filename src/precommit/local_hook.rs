@@ -13,7 +13,7 @@ use std::process::Command;
 use crate::error::{Error, Result};
 use crate::precommit::filter::{self, command_budget};
 use crate::precommit::paths::join_inside;
-use crate::shlex;
+use crate::util::argv_split;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalOutput {
@@ -52,7 +52,7 @@ pub(crate) fn plan(
     request: &LocalRequest<'_>,
     max_length: Option<usize>,
 ) -> Result<Vec<Vec<String>>> {
-    let mut argv = shlex::split(request.entry)?;
+    let mut argv = argv_split::split(request.entry)?;
     if request.script {
         argv[0] = resolve_script(request.root, &argv[0])?;
     }

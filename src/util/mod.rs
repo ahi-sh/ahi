@@ -4,6 +4,7 @@
 //! published vectors, which is cheaper to review than the crate it replaced
 //! was to audit.
 
+pub(crate) mod argv_split;
 pub(crate) mod base64;
 pub(crate) mod localtime;
 pub(crate) mod nofollow;

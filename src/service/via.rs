@@ -16,7 +16,7 @@ pub(crate) fn split(command: &str) -> Result<Vec<String>, String> {
             "the connect command is longer than {MAX_BYTES} bytes"
         ));
     }
-    let argv = crate::shlex::split(command).map_err(|err| {
+    let argv = crate::util::argv_split::split(command).map_err(|err| {
         format!(
             "the connect command: {}",
             err.to_string().replace("entry ", "")

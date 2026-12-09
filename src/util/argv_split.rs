@@ -1,7 +1,11 @@
-//! Split a hook `entry` the way POSIX `shlex.split` does.
+//! Split a configured command string (hook `entry`, `AHI_DELEGATE_VIA`,
+//! external editor/picker template) into literal argv tokens without a shell.
 //!
-//! This does not invoke a shell. `$VAR`, backticks, and `$(...)` stay literal
-//! text. Operators such as `|`, `>`, and `;` stay literal arguments.
+//! `$VAR`, backticks, `$(...)`, `#`, and operators such as `|`, `>`, and `;`
+//! stay literal text. Unlike the external `shlex` crate (used for POSIX shell
+//! quoting in `tools::ssh_target` and shell-like compilation databases), this
+//! splitter never strips `# ...` comments, rejects empty results and embedded
+//! NULs, and returns descriptive `Error` messages.
 
 use crate::error::{Error, Result};
 
@@ -131,6 +135,10 @@ mod tests {
         assert_eq!(
             split("echo hello > out").unwrap(),
             vec!["echo", "hello", ">", "out"]
+        );
+        assert_eq!(
+            split("echo #not-a-comment").unwrap(),
+            vec!["echo", "#not-a-comment"]
         );
     }
 

@@ -1094,7 +1094,7 @@ fn run_editor(state: &Directories, command: Option<&str>) -> Result<std::process
         None if cfg!(windows) => "notepad",
         None => return Err(Error::new("set VISUAL or EDITOR to edit models.json")),
     };
-    let args = crate::shlex::split(command)?;
+    let args = crate::util::argv_split::split(command)?;
     crate::directories::create_private_dir(&state.config)
         .map_err(|err| Error::new(format!("{}: {err}", state.config.display())))?;
     let path = state.config.join("models.json");
