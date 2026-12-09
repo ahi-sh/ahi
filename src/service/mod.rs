@@ -199,12 +199,141 @@ impl Inner {
 struct Live {
     scratch: crate::tools::Scratch,
     recorder: Recorder,
-    open: Option<OpenTurn>,
+    turn: LiveTurn,
     subscribers: Vec<SyncSender<Event>>,
-    /// Approvals waiting on a client, by ask id.
-    asks: HashMap<String, PendingAsk>,
     /// Result documents of turns this process closed, by run id.
     results: HashMap<String, Value>,
+}
+
+/// Single-session turn concurrency statechart mirroring
+/// `specs/ServiceTurnProtocol.tla` 1-to-1:
+/// - `Idle`: no active turn and no pending asks (orphaned asks are unrepresentable).
+/// - `Running`: turn executing with zero pending asks.
+/// - `AwaitingAsk`: turn paused waiting on one or more pending asks (`asks` is
+///   always non-empty; removing the last ask transitions back to `Running`).
+/// - `Cancelling`: cancellation requested; any asks open at cancel time are
+///   immediately settled `Unattended` so `Cancelling` holds zero asks.
+enum LiveTurn {
+    Idle,
+    Running(Box<OpenTurn>),
+    AwaitingAsk {
+        turn: Box<OpenTurn>,
+        asks: HashMap<String, PendingAsk>,
+    },
+    Cancelling(Box<OpenTurn>),
+}
+
+impl LiveTurn {
+    fn is_open(&self) -> bool {
+        !matches!(self, Self::Idle)
+    }
+
+    fn is_cancelled(&self) -> bool {
+        matches!(self, Self::Cancelling(_))
+    }
+
+    fn open_turn(&self) -> Option<&OpenTurn> {
+        match self {
+            Self::Idle => None,
+            Self::Running(turn) | Self::AwaitingAsk { turn, .. } | Self::Cancelling(turn) => {
+                Some(turn)
+            }
+        }
+    }
+
+    fn open_run_id(&self) -> Option<&str> {
+        self.open_turn().map(|turn| turn.run_id.as_str())
+    }
+
+    fn is_run_open(&self, run_id: &str) -> bool {
+        self.open_run_id() == Some(run_id)
+    }
+
+    fn asks(&self) -> Option<&HashMap<String, PendingAsk>> {
+        match self {
+            Self::AwaitingAsk { asks, .. } => Some(asks),
+            Self::Idle | Self::Running(_) | Self::Cancelling(_) => None,
+        }
+    }
+
+    fn start(&mut self, turn: OpenTurn) {
+        debug_assert!(
+            matches!(self, Self::Idle),
+            "LiveTurn::start called while a turn is already open"
+        );
+        *self = Self::Running(Box::new(turn));
+    }
+
+    /// Record a pending ask if the turn is still running/awaiting asks.
+    /// Returns `false` (and immediately answers `Unattended`) if the turn is
+    /// already cancelling or idle.
+    fn insert_ask(&mut self, ask_id: String, ask: PendingAsk) -> bool {
+        match std::mem::replace(self, Self::Idle) {
+            Self::Running(turn) => {
+                let mut asks = HashMap::new();
+                asks.insert(ask_id, ask);
+                *self = Self::AwaitingAsk { turn, asks };
+                true
+            }
+            Self::AwaitingAsk { turn, mut asks } => {
+                asks.insert(ask_id, ask);
+                *self = Self::AwaitingAsk { turn, asks };
+                true
+            }
+            other => {
+                *self = other;
+                ask.reply.send(vec![ToolDecision::Unattended; ask.calls]);
+                false
+            }
+        }
+    }
+
+    fn take_ask(&mut self, ask_id: &str) -> Option<PendingAsk> {
+        let Self::AwaitingAsk { turn, mut asks } = std::mem::replace(self, Self::Idle) else {
+            return None;
+        };
+        let removed = asks.remove(ask_id);
+        *self = if asks.is_empty() {
+            Self::Running(turn)
+        } else {
+            Self::AwaitingAsk { turn, asks }
+        };
+        removed
+    }
+
+    /// Transition an active turn to `Cancelling`, immediately settling any
+    /// waiting asks as `Unattended` and returning the backend handle to cancel.
+    fn cancel(&mut self) -> Option<Arc<Mutex<HttpBackend>>> {
+        match std::mem::replace(self, Self::Idle) {
+            Self::Idle => None,
+            Self::Running(turn) => {
+                let backend = Arc::clone(&turn.backend);
+                *self = Self::Cancelling(turn);
+                Some(backend)
+            }
+            Self::AwaitingAsk { turn, asks } => {
+                for (_, ask) in asks {
+                    ask.reply.send(vec![ToolDecision::Unattended; ask.calls]);
+                }
+                let backend = Arc::clone(&turn.backend);
+                *self = Self::Cancelling(turn);
+                Some(backend)
+            }
+            Self::Cancelling(turn) => {
+                let backend = Arc::clone(&turn.backend);
+                *self = Self::Cancelling(turn);
+                Some(backend)
+            }
+        }
+    }
+
+    /// Close the turn back to `Idle`, returning any pending asks to drain.
+    fn close(&mut self) -> Vec<PendingAsk> {
+        match std::mem::replace(self, Self::Idle) {
+            Self::AwaitingAsk { asks, .. } => asks.into_values().collect(),
+            Self::Idle | Self::Running(_) | Self::Cancelling(_) => Vec::new(),
+        }
+    }
 }
 
 pub(crate) struct ParentAuthority {
@@ -222,7 +351,6 @@ struct OpenTurn {
     ),
     run_id: String,
     backend: Arc<Mutex<HttpBackend>>,
-    cancelled: bool,
 }
 
 /// An `ask` a client has not answered yet.
@@ -315,9 +443,9 @@ impl Service {
             ));
         }
         let turn = live
-            .open
-            .as_ref()
-            .filter(|turn| turn.run_id == run && !turn.cancelled)
+            .turn
+            .open_turn()
+            .filter(|turn| turn.run_id == run && !live.turn.is_cancelled())
             .ok_or_else(|| ServiceError::new("conflict", "parent turn is not running"))?;
         let (mode, prior) = turn.authority.clone();
         let current =
@@ -340,7 +468,7 @@ impl Service {
     pub(crate) fn open_turns(&self) -> usize {
         lock(&self.inner.lives)
             .values()
-            .filter(|live| lock(live).open.is_some())
+            .filter(|live| lock(live).turn.is_open())
             .count()
     }
 
@@ -430,7 +558,7 @@ impl Service {
             "tip": session.tip(),
             "active_parent": session.active_parent(),
             "settings": {"gateway": settings.gateway, "model": settings.model, "thinking": settings.thinking},
-            "open_run_id": live.open.as_ref().map(|open| open.run_id.clone()),
+            "open_run_id": live.turn.open_run_id(),
         }))
     }
 
@@ -492,7 +620,7 @@ impl Service {
     ) -> ServiceResult<Settings> {
         let live = self.live(id)?;
         let mut live = lock(&live);
-        if live.open.is_some() {
+        if live.turn.is_open() {
             return Err(ServiceError::new(
                 "conflict",
                 "a turn is running; settings change between turns",
@@ -569,14 +697,14 @@ impl Service {
                 }
                 return Ok(Submitted::Replayed(found));
             }
-            if live.open.as_ref().is_some_and(|open| open.run_id == run_id) {
+            if live.turn.is_run_open(run_id) {
                 return Err(ServiceError::new(
                     "conflict",
                     format!("run_id {run_id} is running"),
                 ));
             }
         }
-        if live.open.is_some() {
+        if live.turn.is_open() {
             return Err(ServiceError::new(
                 "conflict",
                 "a turn is running on this session",
@@ -682,13 +810,12 @@ impl Service {
             None => backend,
         };
         let backend = Arc::new(Mutex::new(backend));
-        live.open = Some(OpenTurn {
+        live.turn.start(OpenTurn {
             workspace: workdir,
             actions: request.tools.clone(),
             authority: (request.mode.clone(), policy),
             run_id: run_id.clone(),
             backend: Arc::clone(&backend),
-            cancelled: false,
         });
         let origin = request.origin;
         let turn = Turn {
@@ -725,7 +852,7 @@ impl Service {
     pub(crate) fn turn(&self, id: &str, run_id: &str) -> ServiceResult<Option<Value>> {
         let live = self.live(id)?;
         let live = lock(&live);
-        if live.open.as_ref().is_some_and(|open| open.run_id == run_id) {
+        if live.turn.is_run_open(run_id) {
             return Ok(None);
         }
         live.result_of(run_id).map(Some).ok_or_else(|| {
@@ -737,14 +864,15 @@ impl Service {
     pub(crate) fn cancel(&self, id: &str, run_id: &str) -> ServiceResult<()> {
         let live = self.live(id)?;
         let mut live = lock(&live);
-        let Some(open) = live.open.as_mut().filter(|open| open.run_id == run_id) else {
+        if !live.turn.is_run_open(run_id) {
             return Err(ServiceError::new(
                 "not_found",
                 format!("no turn {run_id} is running on session {id}"),
             ));
-        };
-        open.cancelled = true;
-        lock(&open.backend).cancel();
+        }
+        if let Some(backend) = live.turn.cancel() {
+            lock(&backend).cancel();
+        }
         Ok(())
     }
 
@@ -752,7 +880,7 @@ impl Service {
     pub(crate) fn answer(&self, id: &str, ask_id: &str, allow: &[bool]) -> ServiceResult<()> {
         let live = self.live(id)?;
         let mut live = lock(&live);
-        let Some(ask) = live.asks.remove(ask_id) else {
+        let Some(ask) = live.turn.take_ask(ask_id) else {
             return Err(ServiceError::new(
                 "not_found",
                 format!("no ask {ask_id} is waiting on session {id}"),
@@ -783,7 +911,7 @@ impl Service {
         let before = lives.len();
         lives.retain(|_, live| {
             let mut live = lock(live);
-            if live.open.is_some() {
+            if live.turn.is_open() {
                 return true;
             }
             live.emit(Event::Keepalive);
@@ -798,10 +926,9 @@ impl Service {
         let mut cancelled_turns = 0usize;
         for live in &lives {
             let mut live = lock(live);
-            if let Some(open) = live.open.as_mut() {
-                open.cancelled = true;
+            if let Some(backend) = live.turn.cancel() {
                 cancelled_turns += 1;
-                lock(&open.backend).cancel();
+                lock(&backend).cancel();
             }
         }
         self.inner.emit_trace(
@@ -811,7 +938,7 @@ impl Service {
         );
         let deadline = self.inner.clock.now() + grace;
         while self.inner.clock.now() < deadline
-            && lives.iter().any(|live| lock(live).open.is_some())
+            && lives.iter().any(|live| lock(live).turn.is_open())
         {
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -837,9 +964,8 @@ impl Live {
         Self {
             recorder,
             scratch: Default::default(),
-            open: None,
+            turn: LiveTurn::Idle,
             subscribers: Vec::new(),
-            asks: HashMap::new(),
             results: HashMap::new(),
         }
     }
@@ -978,10 +1104,7 @@ impl Turn {
             }
             self.settle_asks(&mut ledger, &mut probe_at);
             if closing_at.is_none() {
-                let cancelled = lock(&self.live)
-                    .open
-                    .as_ref()
-                    .is_some_and(|open| open.cancelled);
+                let cancelled = lock(&self.live).turn.is_cancelled();
                 let past_deadline = self
                     .deadline
                     .is_some_and(|deadline| self.service.clock.now() >= deadline);
@@ -996,7 +1119,7 @@ impl Turn {
         drop(receiver);
         ledger.close();
         let mut live = lock(&self.live);
-        let cancelled = live.open.as_ref().is_some_and(|open| open.cancelled);
+        let cancelled = live.turn.is_cancelled();
         let (status, error) = match outcome.expect("the loop ends with an outcome") {
             Ok(()) => (Status::Ok, None),
             Err(_) if cancelled => (Status::Cancelled, None),
@@ -1048,8 +1171,7 @@ impl Turn {
         }
         doc["prompt_sha256"] = json!(self.digest);
         live.results.insert(self.run_id.clone(), doc.clone());
-        live.asks.clear();
-        live.open = None;
+        let _ = live.turn.close();
         live.emit(Event::Turn {
             session: self.session.clone(),
             run_id: self.run_id.clone(),
@@ -1124,14 +1246,17 @@ impl Turn {
                             })
                         })
                         .collect();
-                    live.asks.insert(
+                    if !live.turn.insert_ask(
                         ask_id.clone(),
                         PendingAsk {
                             reply: request.reply,
                             calls: count,
                             since: self.service.clock.now(),
                         },
-                    );
+                    ) {
+                        ledger.unattended(count);
+                        return;
+                    }
                     self.service.emit_trace(
                         self.service
                             .trace_event("turn.ask_opened")
@@ -1215,7 +1340,7 @@ impl Turn {
     /// once the last subscriber has left, and any older than `ASK_CEILING`.
     fn settle_asks(&self, ledger: &mut Ledger, probe_at: &mut Instant) {
         let mut live = lock(&self.live);
-        if live.asks.is_empty() {
+        if live.turn.asks().is_none() {
             return;
         }
         let now = self.service.clock.now();
@@ -1225,8 +1350,10 @@ impl Turn {
         }
         let orphaned = live.subscribers.is_empty();
         let settled: Vec<String> = live
-            .asks
-            .iter()
+            .turn
+            .asks()
+            .into_iter()
+            .flatten()
             .filter(|(_, ask)| orphaned || now.duration_since(ask.since) >= ASK_CEILING)
             .map(|(id, _)| id.clone())
             .collect();
@@ -1239,7 +1366,7 @@ impl Turn {
 impl Live {
     /// Answer one waiting ask `Unattended`, counting it in the ledger.
     fn settle_ask(&mut self, ask_id: &str, ledger: &mut Ledger) {
-        if let Some(ask) = self.asks.remove(ask_id) {
+        if let Some(ask) = self.turn.take_ask(ask_id) {
             ledger.unattended(ask.calls);
             ask.reply.send(vec![ToolDecision::Unattended; ask.calls]);
         }
@@ -1250,10 +1377,10 @@ impl Live {
 /// session takes the next turn. Waiting asks are answered `Unattended`.
 fn close_panicked(live: &Arc<Mutex<Live>>, session: &str, run_id: &str, skills: &[String]) {
     let mut live = lock(live);
-    if !live.open.as_ref().is_some_and(|open| open.run_id == run_id) {
+    if !live.turn.is_run_open(run_id) {
         return;
     }
-    for (_, ask) in live.asks.drain() {
+    for ask in live.turn.close() {
         ask.reply.send(vec![ToolDecision::Unattended; ask.calls]);
     }
     let mut doc = json!({
@@ -1278,7 +1405,6 @@ fn close_panicked(live: &Arc<Mutex<Live>>, session: &str, run_id: &str, skills: 
         }
     }
     live.results.insert(run_id.to_string(), doc.clone());
-    live.open = None;
     live.emit(Event::Turn {
         session: session.to_string(),
         run_id: run_id.to_string(),
@@ -1340,22 +1466,21 @@ mod tests {
         {
             let mut live = lock(&live);
             live.recorder.begin_turn_as("r1".into(), "hello");
-            live.asks.insert(
+            live.turn.start(OpenTurn {
+                workspace: PathBuf::new(),
+                actions: None,
+                authority: Default::default(),
+                run_id: "r1".into(),
+                backend: Arc::new(Mutex::new(HttpBackend::new(state.clone()))),
+            });
+            assert!(live.turn.insert_ask(
                 "r1-0".into(),
                 PendingAsk {
                     reply: ApprovalReply::new(0, reply),
                     calls: 2,
                     since: Instant::now(),
                 },
-            );
-            live.open = Some(OpenTurn {
-                workspace: PathBuf::new(),
-                actions: None,
-                authority: Default::default(),
-                run_id: "r1".into(),
-                backend: Arc::new(Mutex::new(HttpBackend::new(state.clone()))),
-                cancelled: false,
-            });
+            ));
         }
         assert_eq!(service.open_turns(), 1);
 
@@ -1367,7 +1492,7 @@ mod tests {
             "the waiting ask is answered"
         );
         assert_eq!(service.open_turns(), 0);
-        assert!(lock(&live).asks.is_empty());
+        assert!(lock(&live).turn.asks().is_none());
         let doc = service.turn(&header.id, "r1").unwrap().unwrap();
         assert_eq!(doc["status"], "failed");
         assert_eq!(doc["error"]["kind"], "turn");
