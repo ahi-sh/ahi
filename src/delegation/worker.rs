@@ -328,7 +328,7 @@ fn execute(
     .map(|c| c.protocol);
     let mut history = rec
         .session()
-        .map(|s| s.active_messages(protocol))
+        .map(|s| crate::session::active_messages(s, protocol))
         .unwrap_or_default();
     rec.begin_turn_as(receipt.id.clone(), &prompt);
     if rec.failure().is_some() || rec.over_budget() {

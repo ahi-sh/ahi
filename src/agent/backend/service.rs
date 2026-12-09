@@ -586,11 +586,26 @@ fn entry_event(entry: &Value) -> Option<Vec<ResponseEvent>> {
     match (message.role, message.tool) {
         (
             crate::session::Role::Assistant,
-            Some(crate::agent::message::ToolPayload::Calls { calls, native }),
-        ) => Some(vec![ResponseEvent::ToolCallsRequested { calls, native }]),
+            Some(crate::session::StoredToolPayload::Calls { calls, native }),
+        ) => Some(vec![ResponseEvent::ToolCallsRequested {
+            calls: calls
+                .into_iter()
+                .map(|c| ahi_agent::ToolCall {
+                    id: c.id,
+                    name: c.name,
+                    arguments: c.arguments,
+                })
+                .collect(),
+            native: native.and_then(|n| {
+                Some(ahi_agent::NativeReplay {
+                    protocol: ahi_agent::Protocol::parse(&n.protocol)?,
+                    items: n.items,
+                })
+            }),
+        }]),
         (
             crate::session::Role::Tool { exit_code },
-            Some(crate::agent::message::ToolPayload::Result {
+            Some(crate::session::StoredToolPayload::Result {
                 call_id,
                 name,
                 content,
@@ -793,7 +808,7 @@ mod tests {
             ]
         );
         let session = backend.session_id().unwrap().to_owned();
-        let store = crate::session::Store::new(&state);
+        let store = crate::session::open_store(&state);
         let stored = store.open(&session).unwrap();
         assert_eq!(
             stored.entries().len(),
@@ -812,7 +827,7 @@ mod tests {
                 lines: 1,
             })
         );
-        let replayed = tool.to_chat(None);
+        let replayed = crate::session::stored_to_chat(tool, None);
         assert_eq!(
             replayed.text,
             "read_file src/a.rs\n[lines 1-1 of 1]\n1 | source text"

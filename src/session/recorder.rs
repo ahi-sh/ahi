@@ -19,7 +19,7 @@ const CHECKPOINT_BYTES: usize = 8 * 1024;
 
 use serde_json::json;
 
-use super::{Header, HeldSession, Kind, ReadSession, Role, Status, Store, StoredMessage, Turn};
+use super::{HeldSession, Kind, ReadSession, Role, Status, Store, StoredMessage, Turn};
 use crate::agent::backend::Selection;
 use crate::agent::{NativeReplay, Origin, ToolPayload};
 use crate::tools::ToolCall;
@@ -180,7 +180,7 @@ impl Recorder {
             return;
         }
         if self.session.is_none() {
-            let header = Header::new(
+            let header = super::new_header(
                 &cwd.display().to_string(),
                 &selection.gateway,
                 &selection.model,
@@ -289,10 +289,13 @@ impl Recorder {
         self.record(Kind::Message(StoredMessage {
             role: Role::Assistant,
             text,
-            tool: Some(ToolPayload::Calls {
-                calls: calls.to_vec(),
-                native: native.cloned(),
-            }),
+            tool: Some(
+                ToolPayload::Calls {
+                    calls: calls.to_vec(),
+                    native: native.cloned(),
+                }
+                .into(),
+            ),
             presentation: None,
         }));
     }
@@ -312,7 +315,7 @@ impl Recorder {
         self.record(Kind::Message(StoredMessage {
             role: Role::Tool { exit_code },
             text: output.to_string(),
-            tool: Some(ToolPayload::Result {
+            tool: Some(super::StoredToolPayload::Result {
                 call_id: call_id.to_string(),
                 name: name.to_string(),
                 content: content.to_string(),
@@ -449,7 +452,7 @@ impl Recorder {
         };
         let mut kinds = std::mem::take(&mut self.pending);
         kinds.push(kind);
-        match session.append(self.parent, kinds) {
+        match super::append_now(session, self.parent, kinds) {
             Ok(entries) => {
                 self.parent = entries.last().map(|entry| entry.seq);
             }
@@ -492,7 +495,7 @@ mod tests {
     fn checkpoint_bytes_cross_unicode_without_duplicating_the_final_message() {
         let dir = crate::fixture_directory::create_unique_fixture_directory("checkpoint");
         let state = Directories::single_root(dir.join("state"));
-        let store = Store::new(&state);
+        let store = crate::session::open_store(&state);
         let mut recorder = Recorder::new(true, Origin::Tui);
         recorder.begin_turn(&store, &dir, &selection("m"), "off", "write");
         let prefix = "x".repeat(CHECKPOINT_BYTES - 1);
@@ -500,11 +503,11 @@ mod tests {
         let id = recorder.session_id().unwrap().to_string();
         let pending = store.open(&id).unwrap();
         assert!(pending.partial_notice().unwrap().ends_with(&prefix));
-        assert!(pending.active_messages(None).is_empty());
+        assert!(crate::session::active_messages(&pending, None).is_empty());
         recorder.text(" final-marker");
         recorder.end_turn();
         let session = store.open(&id).unwrap();
-        let messages = session.active_messages(None);
+        let messages = crate::session::active_messages(&session, None);
         assert_eq!(messages.len(), 2);
         assert_eq!(messages[1].text, format!("{prefix}界 final-marker"));
         assert!(session.partial_notice().is_none());
@@ -516,7 +519,7 @@ mod tests {
     #[test]
     fn a_chat_turn_is_recorded_step_by_step_and_a_clear_starts_a_new_session() {
         let dir = crate::fixture_directory::create_unique_fixture_directory("recorder");
-        let store = Store::new(&Directories::single_root(dir.join("state")));
+        let store = crate::session::open_store(&Directories::single_root(dir.join("state")));
         let mut recorder = Recorder::new(true, Origin::Tui);
         // Announcements before the first turn add nothing: the header says so.
         recorder.thinking_changed("low");

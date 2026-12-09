@@ -3,7 +3,9 @@
 
 use std::time::Duration;
 
-use ahi_durable::ToolDetail;
+use ahi_durable::{
+    Role, StoredMessage, StoredNativeReplay, StoredToolCall, StoredToolPayload, ToolDetail,
+};
 use serde_json::{Map, Value};
 
 use crate::Protocol;
@@ -89,6 +91,90 @@ impl ChatMessage {
             tool: None,
             detail: None,
             elapsed: None,
+        }
+    }
+
+    /// Reconstruct a runtime [`ChatMessage`] from a durable [`StoredMessage`].
+    /// Native replay items are preserved only when their recorded protocol
+    /// matches `protocol`.
+    pub fn from_stored(stored: &StoredMessage, protocol: Option<Protocol>) -> Self {
+        let role = match stored.role {
+            Role::Operator => TranscriptRole::Operator,
+            Role::Assistant => TranscriptRole::Assistant,
+            Role::Tool { exit_code } => TranscriptRole::Tool { exit_code },
+        };
+        let mut message = Self::new(role, stored.text.clone());
+        if let Some(presentation) = &stored.presentation {
+            message.detail = presentation.detail.clone();
+            message.elapsed = Some(presentation.elapsed);
+        }
+        message.tool = stored.tool.as_ref().map(|payload| match payload {
+            StoredToolPayload::Calls { calls, native } => ToolPayload::Calls {
+                calls: calls
+                    .iter()
+                    .map(|call| ToolCall {
+                        id: call.id.clone(),
+                        name: call.name.clone(),
+                        arguments: call.arguments.clone(),
+                    })
+                    .collect(),
+                native: native.as_ref().and_then(|native| {
+                    let parsed = Protocol::parse(&native.protocol)?;
+                    (protocol == Some(parsed)).then(|| NativeReplay {
+                        protocol: parsed,
+                        items: native.items.clone(),
+                    })
+                }),
+            },
+            StoredToolPayload::Result {
+                call_id,
+                name,
+                content,
+            } => ToolPayload::Result {
+                call_id: call_id.clone(),
+                name: name.clone(),
+                content: content.clone(),
+            },
+        });
+        message
+    }
+}
+
+impl From<ToolCall> for StoredToolCall {
+    fn from(call: ToolCall) -> Self {
+        Self {
+            id: call.id,
+            name: call.name,
+            arguments: call.arguments,
+        }
+    }
+}
+
+impl From<NativeReplay> for StoredNativeReplay {
+    fn from(native: NativeReplay) -> Self {
+        Self {
+            protocol: native.protocol.as_str().to_string(),
+            items: native.items,
+        }
+    }
+}
+
+impl From<ToolPayload> for StoredToolPayload {
+    fn from(payload: ToolPayload) -> Self {
+        match payload {
+            ToolPayload::Calls { calls, native } => Self::Calls {
+                calls: calls.into_iter().map(Into::into).collect(),
+                native: native.map(Into::into),
+            },
+            ToolPayload::Result {
+                call_id,
+                name,
+                content,
+            } => Self::Result {
+                call_id,
+                name,
+                content,
+            },
         }
     }
 }

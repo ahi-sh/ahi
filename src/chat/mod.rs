@@ -339,7 +339,7 @@ impl ChatScreen {
     /// last success.
     fn load_resumed(state_dir: &Directories, stored: session::HeldSession) -> Self {
         let settings = stored.settings();
-        let mut messages = stored.display_messages();
+        let mut messages = session::display_messages(&stored);
         if let Some(partial) = stored.partial_notice() {
             messages.push(ChatMessage::new(TranscriptRole::Notice, partial));
         }
@@ -361,7 +361,7 @@ impl ChatScreen {
             &format!("{}/{}", settings.gateway, settings.model),
             session::recorder::Recorder::new(false, crate::agent::Origin::Tui),
         );
-        let mut messages = stored.display_messages();
+        let mut messages = session::display_messages(stored);
         if let Some(partial) = stored.partial_notice() {
             messages.push(ChatMessage::new(TranscriptRole::Notice, partial));
         }
@@ -589,7 +589,7 @@ impl ChatScreen {
             return;
         }
         self.recorder.ensure_session(
-            &session::Store::new(&self.state_dir),
+            &session::open_store(&self.state_dir),
             &self.workspace_root,
             &self.selection,
             self.thinking.as_str(),
@@ -1673,7 +1673,7 @@ impl ChatScreen {
             .map(|message| message.text.clone());
         if let Some(prompt) = &prompt {
             self.recorder.begin_turn(
-                &session::Store::new(&self.state_dir),
+                &session::open_store(&self.state_dir),
                 &self.workspace_root,
                 &self.selection,
                 self.thinking.as_str(),
@@ -2382,7 +2382,7 @@ pub(crate) fn interact_resumed(
         Option<crate::harness::GatewayRegistration>,
     ) -> Result<PickerOutcome>,
 ) -> Result<ChatExit> {
-    let store = session::Store::new(state_dir);
+    let store = session::open_store(state_dir);
     let mut screen = match engine {
         // The server records; the screen only reads the session to start.
         Engine::Service(_) => {
@@ -2945,7 +2945,7 @@ mod tests {
         use crate::session::{Kind, Role, Status, StoredMessage};
         let state = crate::fixture_directory::create_unique_fixture_directory("chat-record");
         let dirs = Directories::single_root(&state);
-        let store = session::Store::new(&dirs);
+        let store = session::open_store(&dirs);
         let mut screen = screen_in(&state);
         assert!(
             store.list().unwrap().0.is_empty(),
@@ -3056,12 +3056,12 @@ mod tests {
 
     #[test]
     fn a_resumed_screen_takes_the_recorded_settings_and_conversation() {
-        use crate::session::{Header, Kind, Role, Status, StoredMessage, Turn};
+        use crate::session::{Kind, Role, Status, StoredMessage, Turn};
         let state = crate::fixture_directory::create_unique_fixture_directory("chat-resume");
         let dirs = Directories::single_root(&state);
-        let store = session::Store::new(&dirs);
+        let store = session::open_store(&dirs);
         let mut stored = store
-            .create(Header::new("/w", "openai", "gpt-4.1", "low"))
+            .create(session::new_header("/w", "openai", "gpt-4.1", "low"))
             .unwrap();
         let message = |role, text: &str| {
             Kind::Message(StoredMessage {
@@ -3079,33 +3079,33 @@ mod tests {
                 result: serde_json::json!({}),
             })
         };
-        stored
-            .append(
-                None,
-                vec![
-                    message(Role::Operator, "q1"),
-                    message(Role::Assistant, "a1"),
-                    turn("r1", Status::Ok),
-                ],
-            )
-            .unwrap();
-        stored
-            .append(
-                Some(3),
-                vec![
-                    Kind::ModelChange {
-                        gateway: "openai".into(),
-                        model: "gpt-5".into(),
-                    },
-                    Kind::ThinkingChange {
-                        level: "high".into(),
-                    },
-                    message(Role::Operator, "q2"),
-                    message(Role::Assistant, "partial"),
-                    turn("r2", Status::Cancelled),
-                ],
-            )
-            .unwrap();
+        session::append_now(
+            &mut stored,
+            None,
+            vec![
+                message(Role::Operator, "q1"),
+                message(Role::Assistant, "a1"),
+                turn("r1", Status::Ok),
+            ],
+        )
+        .unwrap();
+        session::append_now(
+            &mut stored,
+            Some(3),
+            vec![
+                Kind::ModelChange {
+                    gateway: "openai".into(),
+                    model: "gpt-5".into(),
+                },
+                Kind::ThinkingChange {
+                    level: "high".into(),
+                },
+                message(Role::Operator, "q2"),
+                message(Role::Assistant, "partial"),
+                turn("r2", Status::Cancelled),
+            ],
+        )
+        .unwrap();
         let id = stored.id().to_string();
         drop(stored);
 
@@ -3917,7 +3917,7 @@ mod tests {
             .iter()
             .any(|line| line.to_string().contains("cargo test · exit 1 · 3.8s")));
         drop(screen);
-        let stored = session::Store::new(&dirs).hold(&id).unwrap();
+        let stored = session::open_store(&dirs).hold(&id).unwrap();
         let resumed = ChatScreen::load_resumed(&dirs, stored);
         let restored = tools(&resumed);
         assert_eq!(restored.len(), 2);

@@ -10,14 +10,17 @@ use std::path::Path;
 
 use serde_json::{json, Value};
 
-use super::{Entry, Kind, ReadSession, Role, Store, StoreError, StoredMessage};
+use super::{
+    open_store, Entry, Kind, ReadSession, Role, StoreError, StoredMessage, StoredToolCall,
+    StoredToolPayload,
+};
 use crate::directories::Directories;
 use crate::error::{Error, Result};
 
 /// `ahi session list [--json]`: one row per session, newest first. Files
 /// this ahi cannot read are named on stderr by the caller.
 pub fn list(state: &Directories, json: bool) -> Result<(String, Vec<String>)> {
-    let store = Store::new(state);
+    let store = open_store(state);
     let (rows, skipped) = store.list().map_err(store_error)?;
     let mut out = String::new();
     if json {
@@ -133,7 +136,7 @@ fn render(entry: &Entry) -> String {
             if !text.trim().is_empty() {
                 out.push_str(&format!("\n{}\n", text.trim_end()));
             }
-            if let Some(super::ToolPayload::Calls { calls, .. }) = tool {
+            if let Some(StoredToolPayload::Calls { calls, .. }) = tool {
                 for call in calls {
                     out.push_str(&format!("  [call {} {}]\n", call.name, target_of(call)));
                 }
@@ -192,7 +195,7 @@ fn size(bytes: usize) -> String {
 
 /// The path or argv a call names, for `show`: never the whole argument
 /// object, which may hold file contents.
-fn target_of(call: &crate::tools::ToolCall) -> String {
+fn target_of(call: &StoredToolCall) -> String {
     if let Some(argv) = call.arguments.get("argv").and_then(Value::as_array) {
         return argv
             .iter()
@@ -210,7 +213,7 @@ fn target_of(call: &crate::tools::ToolCall) -> String {
 /// `ahi session export <id> --to <path>`: a copy of the session file.
 /// Refuses an existing destination.
 pub fn export(state: &Directories, id: &str, to: &Path) -> Result<String> {
-    let session = Store::new(state).export(id, to).map_err(store_error)?;
+    let session = open_store(state).export(id, to).map_err(store_error)?;
     Ok(format!(
         "exported session {} ({} entries) to {}\n",
         session.id(),
@@ -223,7 +226,7 @@ pub fn export(state: &Directories, id: &str, to: &Path) -> Result<String> {
 /// already present is extended by the file's new tail, or refused when the
 /// histories differ.
 pub fn import(state: &Directories, path: &Path) -> Result<String> {
-    let (session, added) = Store::new(state).import(path).map_err(store_error)?;
+    let (session, added) = open_store(state).import(path).map_err(store_error)?;
     Ok(format!(
         "imported session {} from {}: {added} new entr{}\n",
         session.id(),
@@ -234,7 +237,7 @@ pub fn import(state: &Directories, path: &Path) -> Result<String> {
 
 /// A session by id in the store, else a session file by path.
 fn open(state: &Directories, target: &str) -> Result<ReadSession> {
-    let store = Store::new(state);
+    let store = open_store(state);
     if super::valid_id(target) {
         return store.open(target).map_err(store_error);
     }

@@ -7,7 +7,7 @@
 - `src/` — main `ahi` library and binary (`#![forbid(unsafe_code)]`, production `clippy::unwrap_used` denied).
 - `crates/ahi-policy` — pure, zero-IO authorization policy model, evaluator, execution modes, session grants, and `AuthorizedCall` capability tokens (`forbid(unsafe_code)`).
 - `crates/ahi-agent` — UI-free, HTTP-free agent runtime contracts, messages, protocols, approval exchange, and deterministic `Clock` port (`forbid(unsafe_code)`).
-- `crates/ahi-durable` — persisted tool records, presentation details, and turn effect accounting (`forbid(unsafe_code)`).
+- `crates/ahi-durable` — durable JSONL session schema & lock-guarded store (`Header`, `Entry`, `Store`, `ReadSession`, `HeldSession`), persisted tool records, presentation details, and turn effect accounting (`forbid(unsafe_code)`).
 - `crates/ahi-widgets` — forked `ratatui-core` widgets (`forbid(unsafe_code)`).
 - `crates/ahi-unix`, `crates/ahi-win32` — the workspace's **only** `unsafe` code; zero external dependencies, every `unsafe` block carries a `SAFETY:` comment.
 - `tests/` — integration, golden, and architectural boundary (`tests/architecture.rs`) suites.

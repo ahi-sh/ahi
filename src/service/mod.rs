@@ -239,7 +239,7 @@ impl Service {
             inner: Arc::new(Inner {
                 rex,
                 state: state.clone(),
-                store: Store::new(state),
+                store: crate::session::open_store(state),
                 lives: Mutex::new(HashMap::new()),
             }),
         }
@@ -341,7 +341,8 @@ impl Service {
                 (selection.gateway, selection.model)
             }
         };
-        let header = Header::new(&cwd.display().to_string(), &gateway, &model, thinking);
+        let header =
+            crate::session::new_header(&cwd.display().to_string(), &gateway, &model, thinking);
         let session = self.inner.store.create(header.clone())?;
         lock(&self.inner.lives).insert(
             header.id.clone(),
@@ -849,7 +850,7 @@ impl Turn {
         let _ = &self.service;
         let receiver = {
             let mut live = lock(&self.live);
-            let mut messages = live.session().active_messages(None);
+            let mut messages = crate::session::active_messages(live.session(), None);
             messages.push(ChatMessage::new(
                 TranscriptRole::Operator,
                 self.request.prompt.clone(),
@@ -1288,7 +1289,7 @@ mod tests {
         }
         assert_eq!(closed, Some((Status::Failed, "r1".to_string())));
         // The record says the same to a fresh reader.
-        let session = Store::new(&state).open(&header.id).unwrap();
+        let session = crate::session::open_store(&state).open(&header.id).unwrap();
         let entry = session.find_turn("r1").unwrap();
         let crate::session::Kind::Turn(turn) = &entry.kind else {
             panic!("a turn entry");
@@ -1307,7 +1308,7 @@ mod tests {
         let header = service
             .create_session(Some(&root), Some("local"), Some("vendor/model"), "off")
             .unwrap();
-        let store = Store::new(&state);
+        let store = crate::session::open_store(&state);
         #[cfg(unix)]
         assert!(
             matches!(store.hold(&header.id), Err(StoreError::Conflict(_))),

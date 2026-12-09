@@ -306,9 +306,9 @@ fn live(_: &Path) -> bool {
 pub(super) fn recorder(dir: &Path, r: &Receipt) -> Result<crate::session::recorder::Recorder> {
     let child = child_id(dir, r)?;
     let root = assignment_dir(&r.directories.to_directories(), &child)?;
-    let store = crate::session::Store::new(&Directories::single_root(root));
+    let store = crate::session::open_store(&Directories::single_root(root));
     let session = if child == r.id {
-        let mut h = crate::session::Header::new(
+        let mut h = crate::session::new_header(
             &r.scratch.to_string_lossy(),
             &r.gateway,
             &r.model,

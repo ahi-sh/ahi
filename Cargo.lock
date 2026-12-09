@@ -58,8 +58,9 @@ dependencies = [
 
 [[package]]
 name = "ahi-durable"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
+ "ahi-unix",
  "serde",
  "serde_json",
 ]

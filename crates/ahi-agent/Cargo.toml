@@ -9,7 +9,7 @@ description = "UI-free, HTTP-free agent runtime contracts, messages, protocols, 
 readme = "README.md"
 
 [dependencies]
-ahi-durable = { path = "../ahi-durable", version = "=0.1.1" }
+ahi-durable = { path = "../ahi-durable", version = "=0.2.0" }
 ahi-policy = { path = "../ahi-policy", version = "=0.1.0" }
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = { version = "=1.0.154", features = ["preserve_order"] }

@@ -11,7 +11,5 @@ pub(crate) mod thinking;
 
 pub(crate) use ahi_agent::Origin;
 pub(crate) use authority::{check_actions_file, operator_authority, saved_selection};
-pub(crate) use message::{
-    ChatMessage, NativeReplay, ToolPayload, TranscriptRole, MODEL_CUT_PREFIX,
-};
+pub(crate) use message::{ChatMessage, NativeReplay, ToolPayload, MODEL_CUT_PREFIX};
 pub(crate) use thinking::ThinkingLevel;

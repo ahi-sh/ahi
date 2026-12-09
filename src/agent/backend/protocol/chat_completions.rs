@@ -336,7 +336,10 @@ mod tests {
             panic!("expected message")
         };
         let body = messages(
-            &[assistant("", &["a"]), stored.to_chat(None)],
+            &[
+                assistant("", &["a"]),
+                crate::session::stored_to_chat(&stored, None),
+            ],
             &CompletionCompatibility::default(),
             crate::system_prompt::CORE,
         );
