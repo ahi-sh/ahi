@@ -206,3 +206,306 @@ impl ActionPolicy {
         Verdict::Deny { rule_id: None }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rule(id: &str, action: ActionKind, tools: &[&str], effect: Effect, ask: bool) -> ToolRule {
+        ToolRule {
+            id: id.into(),
+            action,
+            tools: tools.iter().map(|s| (*s).into()).collect(),
+            path: None,
+            argv: None,
+            ssh_target: None,
+            skill_script: None,
+            toolchain_env: Vec::new(),
+            effect,
+            ask,
+        }
+    }
+
+    #[test]
+    fn evaluate_enforces_deny_over_approve_over_ask_and_case_folds_deny_paths() {
+        let mut ask_write = rule(
+            "ask-src",
+            ActionKind::FileWrite,
+            &["write_file"],
+            Effect::Approve,
+            true,
+        );
+        ask_write.path = Some("src".into());
+        let mut approve_sub = rule(
+            "ok-sub",
+            ActionKind::FileWrite,
+            &["write_file"],
+            Effect::Approve,
+            false,
+        );
+        approve_sub.path = Some("src/app".into());
+        let mut deny_secret = rule(
+            "deny-secret",
+            ActionKind::FileWrite,
+            &["write_file"],
+            Effect::Deny,
+            false,
+        );
+        deny_secret.path = Some("src/app/Secrets".into());
+
+        let policy = ActionPolicy {
+            rules: vec![ask_write, approve_sub, deny_secret],
+            ..Default::default()
+        };
+
+        assert_eq!(policy.advertised_tools(), vec!["write_file"]);
+        assert_eq!(policy.rule("ok-sub").map(|r| r.id.as_str()), Some("ok-sub"));
+        assert!(policy.rule("missing").is_none());
+
+        // Approve beats Ask when both match.
+        assert_eq!(
+            policy.evaluate("write_file", "src/app/main.rs", &[]),
+            Verdict::Approve {
+                rule_id: "ok-sub".into()
+            }
+        );
+        // Only Ask matches outside src/app.
+        assert_eq!(
+            policy.evaluate("write_file", "src/other.rs", &[]),
+            Verdict::Ask {
+                rule_id: "ask-src".into()
+            }
+        );
+        // Deny beats Approve even under different ASCII casing.
+        assert_eq!(
+            policy.evaluate("write_file", "SRC/APP/secrets/key.pem", &[]),
+            Verdict::Deny {
+                rule_id: Some("deny-secret".into())
+            }
+        );
+        // Unmatched path or tool defaults to Deny { rule_id: None }.
+        assert_eq!(
+            policy.evaluate("write_file", "docs/readme.md", &[]),
+            Verdict::Deny { rule_id: None }
+        );
+        assert_eq!(
+            policy.evaluate("read_file", "src/app/main.rs", &[]),
+            Verdict::Deny { rule_id: None }
+        );
+    }
+
+    #[test]
+    fn evaluate_command_and_ssh_isolate_targets_and_match_exact_argv_prefix() {
+        let mut local_cmd = rule(
+            "local-cargo",
+            ActionKind::Command,
+            &[COMMAND_TOOL],
+            Effect::Approve,
+            false,
+        );
+        local_cmd.argv = Some(vec!["cargo".into(), "test".into()]);
+        local_cmd.path = Some("crates".into());
+
+        let mut ssh_cmd = rule(
+            "ssh-status",
+            ActionKind::SshCommand,
+            &[COMMAND_TOOL],
+            Effect::Approve,
+            true,
+        );
+        ssh_cmd.ssh_target = Some("prod".into());
+        ssh_cmd.argv = Some(vec!["git".into(), "status".into()]);
+
+        let mut ssh_deny = rule(
+            "ssh-deny",
+            ActionKind::SshCommand,
+            &[COMMAND_TOOL],
+            Effect::Deny,
+            false,
+        );
+        ssh_deny.ssh_target = Some("prod".into());
+        ssh_deny.argv = Some(vec!["git".into(), "status".into(), "--ignored".into()]);
+
+        let policy = ActionPolicy {
+            rules: vec![local_cmd, ssh_cmd, ssh_deny],
+            ..Default::default()
+        };
+
+        assert_eq!(
+            policy.evaluate(
+                COMMAND_TOOL,
+                "crates/ahi-policy",
+                &["cargo".into(), "test".into(), "--locked".into()]
+            ),
+            Verdict::Approve {
+                rule_id: "local-cargo".into()
+            }
+        );
+        // Shorter argv does not match longer prefix.
+        assert_eq!(
+            policy.evaluate(COMMAND_TOOL, "crates/ahi-policy", &["cargo".into()]),
+            Verdict::Deny { rule_id: None }
+        );
+        // Local rule never authorizes SSH target, and SSH rule never authorizes local.
+        assert_eq!(
+            policy.evaluate_ssh("prod", "", &["cargo".into(), "test".into()]),
+            Verdict::Deny { rule_id: None }
+        );
+        assert_eq!(
+            policy.evaluate(COMMAND_TOOL, "", &["git".into(), "status".into()]),
+            Verdict::Deny { rule_id: None }
+        );
+        assert_eq!(
+            policy.evaluate_ssh("prod", "", &["git".into(), "status".into()]),
+            Verdict::Ask {
+                rule_id: "ssh-status".into()
+            }
+        );
+        assert_eq!(
+            policy.evaluate_ssh(
+                "prod",
+                "",
+                &["git".into(), "status".into(), "--ignored".into()]
+            ),
+            Verdict::Deny {
+                rule_id: Some("ssh-deny".into())
+            }
+        );
+        assert_eq!(
+            policy.evaluate_ssh("staging", "", &["git".into(), "status".into()]),
+            Verdict::Deny { rule_id: None }
+        );
+    }
+
+    #[test]
+    fn evaluate_skill_and_skill_command_enforce_selectors_and_case_folded_denies() {
+        let mut ask_scope = rule(
+            "ask-repo-skills",
+            ActionKind::Skill,
+            &["load_skill"],
+            Effect::Approve,
+            true,
+        );
+        ask_scope.argv = Some(vec!["repo/*".into()]);
+
+        let mut ok_exact = rule(
+            "ok-lint",
+            ActionKind::Skill,
+            &["load_skill"],
+            Effect::Approve,
+            false,
+        );
+        ok_exact.argv = Some(vec!["repo/lint".into()]);
+
+        let mut deny_deploy = rule(
+            "deny-deploy",
+            ActionKind::Skill,
+            &["load_skill"],
+            Effect::Deny,
+            false,
+        );
+        deny_deploy.argv = Some(vec!["repo/deploy".into()]);
+
+        let mut ok_script = rule(
+            "ok-script",
+            ActionKind::SkillCommand,
+            &[COMMAND_TOOL],
+            Effect::Approve,
+            false,
+        );
+        ok_script.skill_script = Some(("repo/*".into(), "scripts/**".into()));
+        ok_script.path = Some("work".into());
+
+        let mut ask_script = rule(
+            "ask-script",
+            ActionKind::SkillCommand,
+            &[COMMAND_TOOL],
+            Effect::Approve,
+            true,
+        );
+        ask_script.skill_script = Some(("operator/ops".into(), "scripts/check.py".into()));
+        ask_script.argv = Some(vec!["--dry-run".into()]);
+
+        let mut deny_script = rule(
+            "deny-script",
+            ActionKind::SkillCommand,
+            &[COMMAND_TOOL],
+            Effect::Deny,
+            false,
+        );
+        deny_script.skill_script = Some(("repo/lint".into(), "scripts/Danger.sh".into()));
+        deny_script.path = Some("work/Prod".into());
+
+        let policy = ActionPolicy {
+            rules: vec![
+                ask_scope,
+                ok_exact,
+                deny_deploy,
+                ok_script,
+                ask_script,
+                deny_script,
+            ],
+            ..Default::default()
+        };
+
+        assert_eq!(policy.approved_skills(), vec!["repo/*", "repo/lint"]);
+        assert_eq!(
+            policy.evaluate_skill("repo/lint"),
+            Verdict::Approve {
+                rule_id: "ok-lint".into()
+            }
+        );
+        // Exact approve is case-sensitive; wildcard repo/* still catches repo/Lint as Ask.
+        assert_eq!(
+            policy.evaluate_skill("repo/Lint"),
+            Verdict::Ask {
+                rule_id: "ask-repo-skills".into()
+            }
+        );
+        // Deny matches case-insensitively.
+        assert_eq!(
+            policy.evaluate_skill("REPO/DEPLOY"),
+            Verdict::Deny {
+                rule_id: Some("deny-deploy".into())
+            }
+        );
+        assert_eq!(
+            policy.evaluate_skill("other/tool"),
+            Verdict::Deny { rule_id: None }
+        );
+
+        // Skill commands: glob approval, exact ask with argv prefix, and case-folded deny.
+        assert_eq!(
+            policy.evaluate_skill_command("repo/lint", "scripts/check.sh", "work/sub", &[]),
+            Verdict::Approve {
+                rule_id: "ok-script".into()
+            }
+        );
+        assert_eq!(
+            policy.evaluate_skill_command("repo/lint", "scripts/danger.sh", "work/prod/a", &[]),
+            Verdict::Deny {
+                rule_id: Some("deny-script".into())
+            }
+        );
+        assert_eq!(
+            policy.evaluate_skill_command(
+                "operator/ops",
+                "scripts/check.py",
+                "",
+                &["--dry-run".into(), "--verbose".into()]
+            ),
+            Verdict::Ask {
+                rule_id: "ask-script".into()
+            }
+        );
+        assert_eq!(
+            policy.evaluate_skill_command("operator/ops", "scripts/check.py", "", &[]),
+            Verdict::Deny { rule_id: None }
+        );
+        // SkillCommand rule must not leak into ordinary evaluate().
+        assert_eq!(
+            policy.evaluate(COMMAND_TOOL, "work", &[]),
+            Verdict::Deny { rule_id: None }
+        );
+    }
+}

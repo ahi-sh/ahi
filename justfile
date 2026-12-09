@@ -31,11 +31,11 @@ check-arch:
 
 # run mutation testing on the pure ahi-policy crate (requires cargo-mutants)
 mutants *args:
-    cargo mutants --package ahi-policy --exclude '*/kani_proofs.rs' {{args}} -- --locked
+    cargo mutants --package ahi-policy --exclude '**/kani_proofs.rs' {{args}} -- --locked
 
 # run targeted mutation testing on policy and YAML safety boundaries
 mutants-security *args:
-    cargo mutants --package ahi-policy --exclude '*/kani_proofs.rs' {{args}} -- --locked
+    cargo mutants --package ahi-policy --exclude '**/kani_proofs.rs' {{args}} -- --locked
     cargo mutants --file src/precommit/policy.rs --file src/yaml_safe.rs {{args}} -- --locked
 
 # verify markdown links across docs/ and .agents/skills/

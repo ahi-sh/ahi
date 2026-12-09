@@ -163,4 +163,78 @@ mod tests {
             assert_eq!(mode, ExecutionMode::ReadWrite, "{legacy}");
         }
     }
+
+    #[test]
+    fn execution_mode_labels_and_plan_filtering_match_contract() {
+        assert_eq!(ExecutionMode::Policy.label(), "Policy");
+        assert_eq!(ExecutionMode::ReadOnly.label(), "Plan");
+        assert_eq!(ExecutionMode::ReadWrite.label(), "Trusted");
+        assert_eq!(ExecutionMode::Named("ci".into()).label(), "ci");
+
+        assert!(ExecutionMode::ReadOnly.allows("read_file"));
+        assert!(ExecutionMode::ReadOnly.allows("load_skill"));
+        assert!(!ExecutionMode::ReadOnly.allows("write_file"));
+        assert!(!ExecutionMode::ReadOnly.allows("run_command"));
+        assert!(!ExecutionMode::ReadOnly.allows("unknown_tool"));
+        assert!(ExecutionMode::ReadWrite.allows("write_file"));
+        assert!(ExecutionMode::Policy.allows("run_command"));
+    }
+
+    #[test]
+    fn plan_trusted_and_named_modes_construct_expected_policies() {
+        let plan = ActionPolicy::plan();
+        assert!(plan.advertised_tools().contains(&"read_file".to_string()));
+        assert!(!plan.advertised_tools().contains(&"write_file".to_string()));
+        assert!(!plan.advertised_tools().contains(&"run_command".to_string()));
+
+        let trusted = ActionPolicy::trusted();
+        assert!(trusted
+            .advertised_tools()
+            .contains(&"write_file".to_string()));
+        assert!(trusted
+            .advertised_tools()
+            .contains(&"run_command".to_string()));
+        assert!(trusted
+            .approved_skills()
+            .contains(&"operator/*".to_string()));
+        assert!(trusted.approved_skills().contains(&"repo/*".to_string()));
+        assert!(trusted.rule("trusted-load_skill").is_none());
+
+        let mut installed = ActionPolicy::default();
+        installed.named.insert("review".into(), plan.rules.clone());
+
+        let from_rw =
+            ActionPolicy::from_installed_mode(Some(installed.clone()), &ExecutionMode::ReadWrite)
+                .unwrap();
+        assert!(from_rw.named.contains_key("review"));
+        assert!(from_rw
+            .advertised_tools()
+            .contains(&"write_file".to_string()));
+
+        let from_plan = ActionPolicy::from_installed_mode(None, &ExecutionMode::ReadOnly).unwrap();
+        assert!(!from_plan
+            .advertised_tools()
+            .contains(&"write_file".to_string()));
+
+        let from_policy =
+            ActionPolicy::from_installed_mode(Some(installed.clone()), &ExecutionMode::Policy)
+                .unwrap();
+        assert!(from_policy.rules.is_empty());
+        assert!(from_policy.named.contains_key("review"));
+
+        let named_ok = ActionPolicy::from_installed_mode(
+            Some(installed),
+            &ExecutionMode::Named("review".into()),
+        )
+        .unwrap();
+        assert_eq!(named_ok.rules, plan.rules);
+
+        assert!(
+            ActionPolicy::from_installed_mode(None, &ExecutionMode::Named("review".into()))
+                .is_err()
+        );
+        assert!(ActionPolicy::default()
+            .select_named(&ExecutionMode::Named("missing".into()))
+            .is_err());
+    }
 }

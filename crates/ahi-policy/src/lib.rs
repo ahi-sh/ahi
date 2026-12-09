@@ -228,8 +228,46 @@ mod tests {
     fn valid_rule_id_bounds_characters_and_length() {
         assert!(valid_rule_id("cargo-test"));
         assert!(valid_rule_id("worker_1.local"));
+        assert!(valid_rule_id(&"a".repeat(64)));
         assert!(!valid_rule_id(""));
         assert!(!valid_rule_id(&"a".repeat(65)));
         assert!(!valid_rule_id("bad/name"));
+    }
+
+    #[test]
+    fn path_within_enforces_component_boundaries() {
+        assert!(path_within("", "src/lib.rs"));
+        assert!(path_within("src", "src"));
+        assert!(path_within("src", "src/lib.rs"));
+        assert!(!path_within("src", "src2/lib.rs"));
+        assert!(!path_within("src/lib", "src"));
+    }
+
+    #[test]
+    fn normalize_relative_path_cleans_and_rejects_unsafe_inputs() {
+        assert_eq!(normalize_relative_path("."), Some(String::new()));
+        assert_eq!(
+            normalize_relative_path("./src//lib.rs"),
+            Some("src/lib.rs".into())
+        );
+        assert_eq!(normalize_relative_path("a/./b/"), Some("a/b".into()));
+        assert_eq!(normalize_relative_path("/etc/passwd"), None);
+        assert_eq!(normalize_relative_path("../secret"), None);
+        assert_eq!(normalize_relative_path("src/../secret"), None);
+        assert_eq!(normalize_relative_path("src\\lib.rs"), None);
+        assert_eq!(normalize_relative_path("src/\0lib.rs"), None);
+        assert_eq!(normalize_relative_path("src/\u{202E}lib.rs"), None);
+        assert_eq!(normalize_relative_path("src/\u{200B}lib.rs"), None);
+    }
+
+    #[test]
+    fn normalize_host_path_handles_unix_roots_and_rejects_unsafe_inputs() {
+        assert_eq!(normalize_host_path("/"), Some("/".into()));
+        assert_eq!(normalize_host_path("/tmp/a/b"), Some("/tmp/a/b".into()));
+        assert_eq!(normalize_host_path("relative/path"), None);
+        assert_eq!(normalize_host_path("/tmp/../etc"), None);
+        assert_eq!(normalize_host_path("/tmp/a\\b"), None);
+        assert_eq!(normalize_host_path("/tmp/\nfoo"), None);
+        assert_eq!(normalize_host_path("/tmp/\u{FEFF}foo"), None);
     }
 }

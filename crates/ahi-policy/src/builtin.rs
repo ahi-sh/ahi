@@ -194,16 +194,16 @@ mod tests {
     #[test]
     fn plan_mode_never_allows_write_command_or_delegate_tools() {
         for tool in BuiltinTool::ALL {
-            if matches!(
+            let mutating = matches!(
                 tool.default_action(),
                 ActionKind::FileWrite | ActionKind::Command | ActionKind::Delegate
-            ) {
-                assert!(
-                    !tool.allowed_in_plan(),
-                    "{} must never be allowed in Plan mode",
-                    tool.as_str()
-                );
-            }
+            );
+            assert_eq!(
+                tool.allowed_in_plan(),
+                !mutating,
+                "unexpected plan allowance for {}",
+                tool.as_str()
+            );
         }
     }
 }
