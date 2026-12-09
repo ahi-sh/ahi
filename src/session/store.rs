@@ -1022,7 +1022,7 @@ mod tests {
                     timeout: None,
                     thinking: None,
                     unattended: true,
-                    origin: "exec",
+                    origin: crate::agent::Origin::Exec,
                     client: "test".into(),
                 },
             )

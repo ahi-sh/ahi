@@ -353,7 +353,7 @@ fn complete(
     let paths =
         crate::system_prompt::DiscoveryPaths::discover(&directory, operator_home.as_deref())?;
     let instruction_files = crate::system_prompt::Instructions::load(&paths)?;
-    let child = caller.origin == "delegate";
+    let child = caller.origin == crate::agent::Origin::Delegate;
     let mut tool_rounds = 0usize;
     let mode = request.mode.clone();
     let mut tools = if tools_enabled {

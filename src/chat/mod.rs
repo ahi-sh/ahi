@@ -167,13 +167,23 @@ const TOOL_MARKUP_NOTICE: &str =
 /// Queue management owns input while open, without replacing the composer.
 struct QueueView {
     selected: usize,
-    editing: Option<(u64, InputEditor)>,
-    confirm_clear: bool,
-    help: bool,
-    help_offset: usize,
+    mode: QueueMode,
     visible_rows: usize,
     editor_width: usize,
-    edit_error: Option<&'static str>,
+}
+
+/// Mutually exclusive modal sub-states of the pending-prompt queue manager.
+enum QueueMode {
+    Browse,
+    Edit {
+        id: u64,
+        editor: InputEditor,
+        error: Option<&'static str>,
+    },
+    ConfirmClear,
+    Help {
+        offset: usize,
+    },
 }
 
 /// Pending input; skills remain paired with the prompt during queue edits.
@@ -233,7 +243,7 @@ impl ChatScreen {
         Self::load_recording(
             state_dir,
             selection,
-            session::recorder::Recorder::new(true, "tui"),
+            session::recorder::Recorder::new(true, crate::agent::Origin::Tui),
         )
     }
 
@@ -250,7 +260,7 @@ impl ChatScreen {
         let screen = Self::load_recording(
             state_dir,
             &format!("{}/{}", settings.gateway, settings.model),
-            session::recorder::Recorder::resumed(stored, "tui"),
+            session::recorder::Recorder::resumed(stored, crate::agent::Origin::Tui),
         );
         Self::resumed_from(screen, &settings, messages, &id)
     }
@@ -262,7 +272,7 @@ impl ChatScreen {
         let screen = Self::load_recording(
             state_dir,
             &format!("{}/{}", settings.gateway, settings.model),
-            session::recorder::Recorder::new(false, "tui"),
+            session::recorder::Recorder::new(false, crate::agent::Origin::Tui),
         );
         let mut messages = stored.display_messages();
         if let Some(partial) = stored.partial_notice() {
@@ -590,13 +600,9 @@ impl ChatScreen {
         {
             self.queue_view = Some(QueueView {
                 selected: 0,
-                editing: None,
-                confirm_clear: false,
-                help: false,
-                help_offset: 0,
+                mode: QueueMode::Browse,
                 visible_rows: 1,
                 editor_width: self.transcript_width.max(1),
-                edit_error: None,
             });
             return Ok(ScreenAction::Continue);
         }
@@ -2250,7 +2256,7 @@ pub(crate) fn interact(
     let mut screen = ChatScreen::load_recording(
         state_dir,
         selection,
-        session::recorder::Recorder::new(record, "tui"),
+        session::recorder::Recorder::new(record, crate::agent::Origin::Tui),
     );
     screen.actions_file = actions.map(Path::to_path_buf);
     let resume = program_resume::Reporter::new(state_dir, &engine, actions);
@@ -2929,7 +2935,7 @@ mod tests {
         let mut quiet = ChatScreen::load_recording(
             &dirs,
             "openai/gpt-4.1",
-            session::recorder::Recorder::new(false, "tui"),
+            session::recorder::Recorder::new(false, crate::agent::Origin::Tui),
         );
         quiet.set_input_text("silent");
         press(&mut quiet, &mut backend, crossterm::event::KeyCode::Enter);
@@ -5780,18 +5786,10 @@ mod tests {
                 &mut backend,
             )
             .unwrap();
-        assert_eq!(
-            screen
-                .queue_view
-                .as_ref()
-                .unwrap()
-                .editing
-                .as_ref()
-                .unwrap()
-                .1
-                .contents(),
-            ""
-        );
+        let QueueMode::Edit { editor, .. } = &screen.queue_view.as_ref().unwrap().mode else {
+            panic!("expected queue editor mode");
+        };
+        assert_eq!(editor.contents(), "");
         assert_eq!(screen.prompt_queue[0].text, "saved queued text");
         screen
             .apply_terminal_event(Event::Paste("discard this".into()), &mut backend)

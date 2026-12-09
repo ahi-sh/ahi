@@ -2270,7 +2270,7 @@ fn cancelling_during_a_batch_kills_the_command_tree_and_runs_nothing_more() {
         - {id: new-src, action: file_write, match: {tool: write_file, path: src}, effect: approve}\n";
     let fixture = ToolFixture::new(&url, policy, json!({"id": "vendor/model"}));
     let mut backend = fixture.backend().with_caller(Caller {
-        origin: "exec",
+        origin: crate::agent::Origin::Exec,
         run_id: Some("run-7".into()),
     });
     let receiver = backend.submit(request());

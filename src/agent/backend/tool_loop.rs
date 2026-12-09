@@ -37,14 +37,14 @@ static NEXT_BATCH: AtomicU64 = AtomicU64::new(1);
 /// `audit.log` can be joined.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Caller {
-    pub(crate) origin: &'static str,
+    pub(crate) origin: crate::agent::Origin,
     pub(crate) run_id: Option<String>,
 }
 
 impl Default for Caller {
     fn default() -> Self {
         Self {
-            origin: "tui",
+            origin: crate::agent::Origin::Tui,
             run_id: None,
         }
     }
@@ -135,7 +135,7 @@ impl ToolRuntime {
         if mode.host_paths() {
             workspace.allow_host_paths();
         }
-        let catalog = if turn.caller.origin == "delegate" {
+        let catalog = if turn.caller.origin == crate::agent::Origin::Delegate {
             crate::skills::Catalog::default()
         } else {
             crate::skills::enumerate(paths.repository, paths.operator_home)
@@ -837,7 +837,7 @@ impl ToolRuntime {
             } => crate::execution::audit::append_write(
                 &self.state_dir,
                 &crate::execution::audit::WriteEvent {
-                    origin: caller.origin,
+                    origin: caller.origin.as_str(),
                     run_id: caller.run_id.as_deref(),
                     tool,
                     repo: self.workspace.root(),
@@ -859,7 +859,7 @@ impl ToolRuntime {
             } => crate::execution::audit::append_command(
                 &self.state_dir,
                 &crate::execution::audit::CommandEvent {
-                    origin: caller.origin,
+                    origin: caller.origin.as_str(),
                     run_id: caller.run_id.as_deref(),
                     repo: self.workspace.root(),
                     argv,
@@ -880,7 +880,7 @@ impl ToolRuntime {
             } => crate::execution::audit::append_skill(
                 &self.state_dir,
                 &crate::execution::audit::SkillEvent {
-                    origin: caller.origin,
+                    origin: caller.origin.as_str(),
                     run_id: caller.run_id.as_deref(),
                     repo: self.workspace.root(),
                     name,
@@ -903,7 +903,7 @@ impl ToolRuntime {
             } => crate::execution::audit::append_delegate(
                 &self.state_dir,
                 &crate::execution::audit::DelegateEvent {
-                    origin: caller.origin,
+                    origin: caller.origin.as_str(),
                     run_id: caller.run_id.as_deref(),
                     repo: self.workspace.root(),
                     via,

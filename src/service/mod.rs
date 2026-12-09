@@ -74,8 +74,8 @@ pub(crate) struct TurnRequest {
     pub(crate) thinking: Option<String>,
     /// Answer every `ask` as denied at once: no human is attached.
     pub(crate) unattended: bool,
-    /// The front end, for the result and the audit log: `exec` or `serve`.
-    pub(crate) origin: &'static str,
+    /// The front end, for the result and the audit log.
+    pub(crate) origin: crate::agent::Origin,
     /// A client-supplied name, for telling a space from a shell.
     pub(crate) client: String,
 }
@@ -92,7 +92,8 @@ pub(crate) enum Submitted {
 }
 
 /// What a subscriber receives.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
 pub(crate) enum Event {
     CommandStdout {
         session: String,
@@ -347,7 +348,10 @@ impl Service {
         let session = self.inner.store.create(header.clone())?;
         lock(&self.inner.lives).insert(
             header.id.clone(),
-            Arc::new(Mutex::new(Live::new(Recorder::resumed(session, "serve")))),
+            Arc::new(Mutex::new(Live::new(Recorder::resumed(
+                session,
+                crate::agent::Origin::Serve,
+            )))),
         );
         Ok(header)
     }
@@ -757,7 +761,10 @@ impl Service {
             return Ok(Arc::clone(live));
         }
         let session = self.inner.store.hold(id)?;
-        let live = Arc::new(Mutex::new(Live::new(Recorder::resumed(session, "serve"))));
+        let live = Arc::new(Mutex::new(Live::new(Recorder::resumed(
+            session,
+            crate::agent::Origin::Serve,
+        ))));
         lives.insert(id.to_string(), Arc::clone(&live));
         Ok(live)
     }

@@ -226,7 +226,7 @@ impl ServiceBackend {
             timeout: None,
             thinking: Some(request.thinking.as_str().to_string()),
             unattended: false,
-            origin: "tui",
+            origin: crate::agent::Origin::Tui,
             client: "ahi tui".to_string(),
         };
         let info = self.call("session.get", json!({"session": session}))?;

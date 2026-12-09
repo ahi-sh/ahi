@@ -321,7 +321,8 @@ pub(super) fn recorder(dir: &Path, r: &Receipt) -> Result<crate::session::record
     }
     .map_err(|e| Error::conflict(e.to_string()))?;
     Ok(crate::session::recorder::Recorder::resumed(
-        session, "delegate",
+        session,
+        crate::agent::Origin::Delegate,
     ))
 }
 

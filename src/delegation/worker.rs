@@ -371,7 +371,7 @@ fn execute(
     }
     .with_deadline(deadline)
     .with_caller(Caller {
-        origin: "delegate",
+        origin: crate::agent::Origin::Delegate,
         run_id: Some(receipt.id.clone()),
     });
     let mut follow_ups = admission.follow_ups.into_iter();

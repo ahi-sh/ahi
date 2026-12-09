@@ -323,7 +323,7 @@ fn execute(state: &Directories, options: &Options) -> Outcome<Exit> {
         timeout: Some(timeout),
         thinking: options.thinking.clone(),
         unattended: !attended,
-        origin: "exec",
+        origin: crate::agent::Origin::Exec,
         client: "ahi exec".to_string(),
     };
     // Subscribe before submitting so no event is missed.

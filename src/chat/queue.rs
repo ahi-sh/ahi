@@ -57,21 +57,20 @@ impl ChatScreen {
         let Some(view) = self.queue_view.as_mut() else {
             return;
         };
-        if let Some((id, editor)) = view.editing.as_mut() {
+        if let QueueMode::Edit { id, editor, error } = &mut view.mode {
             match event {
                 Event::Paste(text) => {
                     editor.insert_paste(&text);
-                    view.edit_error = None;
+                    *error = None;
                 }
                 Event::Key(key) if key.kind == KeyEventKind::Press => {
                     match key_binding::translate(key) {
                         KeyAction::Cancel => {
-                            view.editing = None;
-                            view.edit_error = None;
+                            view.mode = QueueMode::Browse;
                         }
                         KeyAction::Submit => {
                             let text = editor.contents();
-                            view.edit_error = if text.trim().is_empty() {
+                            let edit_error = if text.trim().is_empty() {
                                 Some("Prompt must contain text.")
                             } else if text.trim_start().starts_with('/') {
                                 Some("Slash commands cannot be queued.")
@@ -80,18 +79,23 @@ impl ChatScreen {
                             } else {
                                 None
                             };
-                            if view.edit_error.is_none() {
-                                if let Some(item) =
-                                    self.prompt_queue.iter_mut().find(|item| item.id == *id)
+                            if let Some(reason) = edit_error {
+                                *error = Some(reason);
+                            } else {
+                                let target_id = *id;
+                                if let Some(item) = self
+                                    .prompt_queue
+                                    .iter_mut()
+                                    .find(|item| item.id == target_id)
                                 {
                                     item.text = text;
                                 }
-                                view.editing = None;
+                                view.mode = QueueMode::Browse;
                             }
                         }
                         KeyAction::Edit(action) => {
                             editor.apply(action, view.editor_width.max(1));
-                            view.edit_error = None;
+                            *error = None;
                         }
                         _ => {}
                     }
@@ -107,12 +111,12 @@ impl ChatScreen {
         let plain = !key
             .modifiers
             .intersects(KeyModifiers::ALT | KeyModifiers::CONTROL);
-        if view.confirm_clear {
+        if matches!(view.mode, QueueMode::ConfirmClear) {
             if plain && key.code == KeyCode::Char('y') {
                 self.prompt_queue.clear();
                 view.selected = 0;
             }
-            view.confirm_clear = false;
+            view.mode = QueueMode::Browse;
             return;
         }
         if plain && key.code == KeyCode::Char('p') {
@@ -125,22 +129,21 @@ impl ChatScreen {
             self.queue_view = None;
             return;
         }
-        if view.help {
+        if let QueueMode::Help { offset } = &mut view.mode {
             match key.code {
-                KeyCode::Esc | KeyCode::Char('?') if plain => view.help = false,
-                KeyCode::Up if plain => view.help_offset = view.help_offset.saturating_sub(1),
-                KeyCode::Down if plain => view.help_offset += 1,
-                KeyCode::PageUp if plain => {
-                    view.help_offset = view.help_offset.saturating_sub(view.visible_rows)
+                KeyCode::Esc | KeyCode::Char('?') if plain => {
+                    view.mode = QueueMode::Browse;
+                    return;
                 }
-                KeyCode::PageDown if plain => view.help_offset += view.visible_rows,
-                KeyCode::Home if plain => view.help_offset = 0,
-                KeyCode::End if plain => view.help_offset = QUEUE_HELP.len(),
+                KeyCode::Up if plain => *offset = offset.saturating_sub(1),
+                KeyCode::Down if plain => *offset += 1,
+                KeyCode::PageUp if plain => *offset = offset.saturating_sub(view.visible_rows),
+                KeyCode::PageDown if plain => *offset += view.visible_rows,
+                KeyCode::Home if plain => *offset = 0,
+                KeyCode::End if plain => *offset = QUEUE_HELP.len(),
                 _ => {}
             }
-            view.help_offset = view
-                .help_offset
-                .min(QUEUE_HELP.len().saturating_sub(view.visible_rows));
+            *offset = (*offset).min(QUEUE_HELP.len().saturating_sub(view.visible_rows));
             return;
         }
         let last = self.prompt_queue.len().saturating_sub(1);
@@ -179,16 +182,18 @@ impl ChatScreen {
                     } else {
                         InputEditor::from_text(&item.text)
                     };
-                    view.editing = Some((item.id, editor));
-                    view.edit_error = None;
+                    view.mode = QueueMode::Edit {
+                        id: item.id,
+                        editor,
+                        error: None,
+                    };
                 }
             }
             KeyCode::Char('?') if plain => {
-                view.help = true;
-                view.help_offset = 0;
+                view.mode = QueueMode::Help { offset: 0 };
             }
             KeyCode::Char('c') if plain && !self.prompt_queue.is_empty() => {
-                view.confirm_clear = true
+                view.mode = QueueMode::ConfirmClear;
             }
             _ => {}
         }
@@ -236,16 +241,16 @@ impl ChatScreen {
         let available = bottom.saturating_sub(screen.y);
         let inset = u16::from(screen.width >= 40);
         let width = screen.width.saturating_sub(inset * 2);
-        let desired = if let Some((_, editor)) = &view.editing {
-            editor
-                .viewport(width.saturating_sub(2) as usize, 8)
-                .lines
-                .len()
-                + 4
-        } else if view.help {
-            QUEUE_HELP.len() + 3
-        } else {
-            self.prompt_queue.len().max(1) + 4
+        let desired = match &view.mode {
+            QueueMode::Edit { editor, .. } => {
+                editor
+                    .viewport(width.saturating_sub(2) as usize, 8)
+                    .lines
+                    .len()
+                    + 4
+            }
+            QueueMode::Help { .. } => QUEUE_HELP.len() + 3,
+            QueueMode::Browse | QueueMode::ConfirmClear => self.prompt_queue.len().max(1) + 4,
         };
         let height = (desired.min(u16::MAX as usize) as u16)
             .min((screen.height / 2).max(1))
@@ -259,19 +264,17 @@ impl ChatScreen {
         if popup.width < 3 || popup.height < 3 {
             return;
         }
-        let title = if view.help {
-            format!(
+        let title = match &view.mode {
+            QueueMode::Help { .. } => format!(
                 " Queue controls · {} ",
                 if self.prompt_queue_held {
                     "paused"
                 } else {
                     "ready"
                 }
-            )
-        } else if view.editing.is_some() {
-            " Queue editor ".to_owned()
-        } else {
-            format!(
+            ),
+            QueueMode::Edit { .. } => " Queue editor ".to_owned(),
+            QueueMode::Browse | QueueMode::ConfirmClear => format!(
                 " Queue {} · {} pending · {}/{} ",
                 if self.prompt_queue_held {
                     "paused"
@@ -285,10 +288,10 @@ impl ChatScreen {
                     view.selected + 1
                 },
                 self.prompt_queue.len()
-            )
+            ),
         };
         let mut block = Block::default().borders(Borders::ALL).title(title);
-        if view.editing.is_none() && !view.confirm_clear {
+        if matches!(view.mode, QueueMode::Browse | QueueMode::Help { .. }) {
             let controls = if popup.width >= 42 {
                 " p Pause · r Resume + close · Esc Close "
             } else {
@@ -306,7 +309,7 @@ impl ChatScreen {
         );
         frame.render_widget(block, popup);
         view.editor_width = area.width as usize;
-        if let Some((_, editor)) = &view.editing {
+        if let QueueMode::Edit { editor, error, .. } = &view.mode {
             let header_rows = usize::from(area.height > 1) + usize::from(area.height > 2);
             let input = editor.viewport(area.width as usize, area.height as usize - header_rows);
             let mut rows = Vec::new();
@@ -317,8 +320,8 @@ impl ChatScreen {
                 )));
             }
             if header_rows > 1 {
-                rows.push(match view.edit_error {
-                    Some(error) => Line::styled(error, Style::default().fg(Color::Red)),
+                rows.push(match error {
+                    Some(error) => Line::styled(*error, Style::default().fg(Color::Red)),
                     None => Line::from(if area.width >= 40 {
                         "Enter save · Esc discard · skills kept"
                     } else {
@@ -334,26 +337,26 @@ impl ChatScreen {
             ));
             return;
         }
-        if view.confirm_clear && area.height == 1 {
+        let is_confirm = matches!(view.mode, QueueMode::ConfirmClear);
+        let is_help = matches!(view.mode, QueueMode::Help { .. });
+        if is_confirm && area.height == 1 {
             frame.render_widget(Paragraph::new("y clear all · other key cancel"), area);
             frame.set_cursor_position((area.x, area.y));
             return;
         }
         let footer_rows = usize::from(area.height > 1);
-        let status_rows = usize::from(!view.help && area.height > 2 && !view.confirm_clear);
+        let status_rows = usize::from(!is_help && area.height > 2 && !is_confirm);
         view.visible_rows = (area.height as usize - footer_rows - status_rows).max(1);
         let mut rows = Vec::new();
         if status_rows > 0 {
             rows.push(Line::from(dispatch_hint));
         }
-        if view.help {
-            view.help_offset = view
-                .help_offset
-                .min(QUEUE_HELP.len().saturating_sub(view.visible_rows));
+        if let QueueMode::Help { offset } = &mut view.mode {
+            *offset = (*offset).min(QUEUE_HELP.len().saturating_sub(view.visible_rows));
             rows.extend(
                 QUEUE_HELP
                     .iter()
-                    .skip(view.help_offset)
+                    .skip(*offset)
                     .take(view.visible_rows)
                     .map(|text| Line::from(*text)),
             );
@@ -385,14 +388,16 @@ impl ChatScreen {
         }
         frame.render_widget(Paragraph::new(Text::from(rows)), area);
         if footer_rows > 0 {
-            let footer = if view.confirm_clear {
-                "Clear all? y confirm · any key cancel"
-            } else if view.help {
-                "↑/↓ scroll · ?/Esc back"
-            } else if area.width >= 64 {
-                "Enter edit · Option/Alt+Enter empty editor · ? help · Esc close"
-            } else {
-                "Option/Alt+Enter empty · ? help"
+            let footer = match &view.mode {
+                QueueMode::ConfirmClear => "Clear all? y confirm · any key cancel",
+                QueueMode::Help { .. } => "↑/↓ scroll · ?/Esc back",
+                QueueMode::Browse | QueueMode::Edit { .. } => {
+                    if area.width >= 64 {
+                        "Enter edit · Option/Alt+Enter empty editor · ? help · Esc close"
+                    } else {
+                        "Option/Alt+Enter empty · ? help"
+                    }
+                }
             };
             frame.render_widget(
                 Paragraph::new(footer),
