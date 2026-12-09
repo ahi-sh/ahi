@@ -436,4 +436,84 @@ mod tests {
         );
         assert_eq!(request(json!({"prompt": "  "})).unwrap_err().kind, "usage");
     }
+
+    #[test]
+    fn wire_event_and_request_variants_round_trip_exact_contract() {
+        let cases = vec![
+            (
+                "command_stdout",
+                Event::CommandStdout {
+                    session: "s1".into(),
+                    run_id: "r1".into(),
+                    call_id: "c1".into(),
+                    bytes: b"hello".to_vec(),
+                },
+            ),
+            (
+                "entry",
+                Event::Entry {
+                    session: "s1".into(),
+                    entry: json!({"seq": 1}),
+                },
+            ),
+            (
+                "text",
+                Event::Text {
+                    session: "s1".into(),
+                    run_id: "r1".into(),
+                    delta: "hi".into(),
+                },
+            ),
+            (
+                "ask",
+                Event::Ask {
+                    session: "s1".into(),
+                    run_id: "r1".into(),
+                    ask_id: "a1".into(),
+                    calls: vec![json!({"tool": "write_file"})],
+                },
+            ),
+            (
+                "turn",
+                Event::Turn {
+                    session: "s1".into(),
+                    run_id: "r1".into(),
+                    status: crate::session::Status::Ok,
+                    result: json!({"status": "ok"}),
+                },
+            ),
+            (
+                "turn",
+                Event::Turn {
+                    session: "s1".into(),
+                    run_id: "r2".into(),
+                    status: crate::session::Status::Timeout,
+                    result: json!({"status": "timeout"}),
+                },
+            ),
+            ("keepalive", Event::Keepalive),
+            (
+                "lagged",
+                Event::Lagged {
+                    session: "s1".into(),
+                },
+            ),
+        ];
+
+        for (expected_tag, event) in cases {
+            let encoded = event.to_json();
+            assert_eq!(encoded["event"], expected_tag);
+            let decoded = Event::from_json(&encoded).expect("wire event decodes");
+            assert_eq!(decoded, event);
+        }
+
+        let req = Request {
+            id: json!(7),
+            method: "turn.submit".into(),
+            params: json!({"session": "s1", "prompt": "hi"}),
+        };
+        let reparsed = Request::parse(&req.to_json().to_string()).expect("request round-trips");
+        assert_eq!(reparsed, req);
+        assert!(Request::parse(r#"{"id":1}"#).is_err());
+    }
 }

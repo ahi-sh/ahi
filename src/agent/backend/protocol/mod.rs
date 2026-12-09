@@ -175,3 +175,201 @@ pub(super) fn usage_event(
         cost_usd: metadata.usage_cost(input, output, cached),
     }
 }
+
+#[cfg(test)]
+mod differential_tests {
+    use std::io::Cursor;
+    use std::sync::mpsc;
+
+    use serde_json::{json, Map, Value};
+
+    use super::*;
+    use crate::agent::message::{ToolPayload, TranscriptRole};
+
+    fn canonical_transcript() -> Vec<ChatMessage> {
+        let mut args = Map::new();
+        args.insert("path".into(), json!("src/lib.rs"));
+        let mut calls_msg = ChatMessage::new(TranscriptRole::Assistant, "Checking lib.rs.");
+        calls_msg.tool = Some(ToolPayload::Calls {
+            calls: vec![ToolCall {
+                id: "call_diff_1".into(),
+                name: "read_file".into(),
+                arguments: args,
+            }],
+            native: None,
+        });
+        let mut result_msg = ChatMessage::new(TranscriptRole::Tool { exit_code: 0 }, "preview");
+        result_msg.tool = Some(ToolPayload::Result {
+            call_id: "call_diff_1".into(),
+            name: "read_file".into(),
+            content: "1 | pub mod cli;".into(),
+        });
+        vec![
+            ChatMessage::new(TranscriptRole::Operator, "Inspect src/lib.rs"),
+            calls_msg,
+            result_msg,
+        ]
+    }
+
+    fn text_fixture(protocol: Protocol) -> &'static str {
+        match protocol {
+            Protocol::OpenAiCompletions => concat!(
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello \"},\"finish_reason\":null}]}\n\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"world\"},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n",
+            ),
+            Protocol::OpenAiResponses => concat!(
+                "event: response.output_item.added\n",
+                "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"msg_1\",\"role\":\"assistant\",\"status\":\"in_progress\",\"content\":[]}}\n\n",
+                "event: response.output_text.delta\n",
+                "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"content_index\":0,\"item_id\":\"msg_1\",\"delta\":\"hello \"}\n\n",
+                "event: response.output_text.delta\n",
+                "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"content_index\":0,\"item_id\":\"msg_1\",\"delta\":\"world\"}\n\n",
+                "event: response.output_item.done\n",
+                "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"msg_1\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"hello world\"}]}}\n\n",
+                "event: response.completed\n",
+                "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"id\":\"msg_1\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"hello world\"}]}]}}\n\n",
+            ),
+            Protocol::AnthropicMessages => concat!(
+                "event: message_start\n",
+                "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"role\":\"assistant\",\"usage\":{\"input_tokens\":10}}}\n\n",
+                "event: content_block_start\n",
+                "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+                "event: content_block_delta\n",
+                "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hello \"}}\n\n",
+                "event: content_block_delta\n",
+                "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"world\"}}\n\n",
+                "event: content_block_stop\n",
+                "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+                "event: message_delta\n",
+                "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n",
+                "event: message_stop\n",
+                "data: {\"type\":\"message_stop\"}\n\n",
+            ),
+        }
+    }
+
+    fn tool_call_fixture(protocol: Protocol) -> &'static str {
+        match protocol {
+            Protocol::OpenAiCompletions => concat!(
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_42\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"src/lib.rs\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                "data: [DONE]\n\n",
+            ),
+            Protocol::OpenAiResponses => concat!(
+                "event: response.output_item.added\n",
+                "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_42\",\"name\":\"read_file\",\"arguments\":\"\",\"status\":\"in_progress\"}}\n\n",
+                "event: response.function_call_arguments.delta\n",
+                "data: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":0,\"item_id\":\"fc_1\",\"delta\":\"{\\\"path\\\":\\\"src/lib.rs\\\"}\"}\n\n",
+                "event: response.function_call_arguments.done\n",
+                "data: {\"type\":\"response.function_call_arguments.done\",\"output_index\":0,\"item_id\":\"fc_1\",\"arguments\":\"{\\\"path\\\":\\\"src/lib.rs\\\"}\"}\n\n",
+                "event: response.output_item.done\n",
+                "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_42\",\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"src/lib.rs\\\"}\",\"status\":\"completed\"}}\n\n",
+                "event: response.completed\n",
+                "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_2\",\"status\":\"completed\",\"output\":[{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_42\",\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"src/lib.rs\\\"}\",\"status\":\"completed\"}]}}\n\n",
+            ),
+            Protocol::AnthropicMessages => concat!(
+                "event: message_start\n",
+                "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"role\":\"assistant\",\"usage\":{\"input_tokens\":10}}}\n\n",
+                "event: content_block_start\n",
+                "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"call_42\",\"name\":\"read_file\",\"input\":{}}}\n\n",
+                "event: content_block_delta\n",
+                "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\\\"src/lib.rs\\\"}\"}}\n\n",
+                "event: content_block_stop\n",
+                "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+                "event: message_delta\n",
+                "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":4}}\n\n",
+                "event: message_stop\n",
+                "data: {\"type\":\"message_stop\"}\n\n",
+            ),
+        }
+    }
+
+    #[test]
+    fn all_three_protocols_preserve_instructions_call_ids_and_results_in_requests() {
+        let messages = canonical_transcript();
+        let metadata = ModelMetadata {
+            max_tokens: std::num::NonZeroU64::new(1024),
+            ..ModelMetadata::default()
+        };
+        let context = RequestContext::new(
+            "test-model",
+            ThinkingLevel::Off,
+            &metadata,
+            &messages,
+            None,
+            false,
+        );
+
+        for protocol in Protocol::ALL {
+            let bytes = request_body(protocol, &context).expect("valid request body");
+            let json: Value = serde_json::from_slice(&bytes).expect("valid JSON");
+            let serialized = json.to_string();
+            assert!(
+                serialized.contains("call_diff_1"),
+                "{protocol:?} dropped call_id correlation"
+            );
+            assert!(
+                serialized.contains("1 | pub mod cli;"),
+                "{protocol:?} dropped tool result content"
+            );
+            assert!(
+                serialized.contains("You are ahi"),
+                "{protocol:?} dropped core system instructions"
+            );
+        }
+    }
+
+    #[test]
+    fn all_three_protocols_decode_equivalent_text_and_tool_streams_identically() {
+        let messages = canonical_transcript();
+        let metadata = ModelMetadata {
+            max_tokens: std::num::NonZeroU64::new(1024),
+            ..ModelMetadata::default()
+        };
+        let context = RequestContext::new(
+            "test-model",
+            ThinkingLevel::Off,
+            &metadata,
+            &messages,
+            None,
+            false,
+        );
+
+        for protocol in Protocol::ALL {
+            let (tx, rx) = mpsc::channel();
+            let outcome = read_stream(
+                protocol,
+                Cursor::new(text_fixture(protocol).as_bytes().to_vec()),
+                &tx,
+                &context,
+            )
+            .unwrap_or_else(|err| panic!("{protocol:?} text stream failed: {err}"));
+            assert_eq!(outcome, StreamOutcome::Stopped, "{protocol:?}");
+            drop(tx);
+            let combined: String = rx
+                .into_iter()
+                .filter_map(|event| match event {
+                    ResponseEvent::TextDelta(delta) => Some(delta),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(combined, "hello world", "{protocol:?}");
+
+            let (tx, _rx) = mpsc::channel();
+            let outcome = read_stream(
+                protocol,
+                Cursor::new(tool_call_fixture(protocol).as_bytes().to_vec()),
+                &tx,
+                &context,
+            )
+            .unwrap_or_else(|err| panic!("{protocol:?} tool stream failed: {err}"));
+            let StreamOutcome::ToolCalls { calls, .. } = outcome else {
+                panic!("{protocol:?} expected ToolCalls outcome, got {outcome:?}");
+            };
+            assert_eq!(calls.len(), 1, "{protocol:?}");
+            assert_eq!(calls[0].id, "call_42", "{protocol:?}");
+            assert_eq!(calls[0].name, "read_file", "{protocol:?}");
+            assert_eq!(calls[0].arguments["path"], "src/lib.rs", "{protocol:?}");
+        }
+    }
+}
