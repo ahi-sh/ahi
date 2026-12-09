@@ -16,6 +16,23 @@ pub(crate) struct Destination {
     pub(crate) endpoint: Target,
 }
 
+impl Destination {
+    pub(crate) fn grant_scope(&self) -> crate::tool_policy::grants::SshGrantScope {
+        crate::tool_policy::grants::SshGrantScope {
+            name: self.name.clone(),
+            host: self.endpoint.host.clone(),
+            user: self.endpoint.user.clone(),
+            port: self.endpoint.port,
+            directory: self.endpoint.directory.clone(),
+            source_mapping: self
+                .endpoint
+                .source_mapping
+                .as_ref()
+                .map(|m| (m.local_directory.clone(), m.files.clone())),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Target {

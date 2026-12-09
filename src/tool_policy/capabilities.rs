@@ -133,7 +133,7 @@ impl ActionPolicy {
         {
             details.push_str(&format!(
                 "\nFile writes exclude protected names {}, Git metadata, skill roots and ahi state.",
-                json!(crate::tools::PROTECTED),
+                json!(super::PROTECTED),
             ));
         }
         if mode.host_paths() {

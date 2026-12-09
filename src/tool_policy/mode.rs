@@ -1,5 +1,5 @@
 //! Per-turn restrictions are independent of workspace trust and presentation.
-use super::{ActionKind, ActionPolicy, Effect, ToolRule};
+use super::{ActionKind, ActionPolicy, BuiltinTool, Effect, ToolRule};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,21 +38,7 @@ impl ExecutionMode {
     }
     pub(crate) fn allows(&self, tool: &str) -> bool {
         self != &Self::ReadOnly
-            || matches!(
-                tool,
-                "read_file"
-                    | "list_dir"
-                    | "find_files"
-                    | "search_files"
-                    | "search_code"
-                    | "preview_replacement"
-                    | "lookup_symbol"
-                    | "inspect_build_context"
-                    | "inspect_source"
-                    | "load_skill"
-                    | "git_inspect"
-                    | "plan_scratch"
-            )
+            || BuiltinTool::parse(tool).is_some_and(BuiltinTool::allowed_in_plan)
     }
 }
 
@@ -68,20 +54,15 @@ impl ActionPolicy {
     /// Existing policy files are still parsed before this choice can be used.
     pub(crate) fn trusted() -> Self {
         let mut rules = Vec::new();
-        for tool in crate::tools::BUILTIN {
-            if tool == "load_skill" {
+        for tool in BuiltinTool::ALL {
+            if tool == BuiltinTool::LoadSkill {
                 continue;
             }
-            let action = match tool {
-                "run_command" => ActionKind::Command,
-                "delegate" => ActionKind::Delegate,
-                "edit_file" | "edit_lines" | "write_file" => ActionKind::FileWrite,
-                _ => ActionKind::ToolCall,
-            };
+            let name = tool.as_str();
             rules.push(ToolRule {
-                id: format!("trusted-{tool}"),
-                action,
-                tools: vec![tool.into()],
+                id: format!("trusted-{name}"),
+                action: tool.default_action(),
+                tools: vec![name.into()],
                 path: None,
                 argv: None,
                 ssh_target: None,

@@ -281,7 +281,7 @@ fn compile_rules(raw: RawPolicy, origin: &str, builtin_tools: &[&str]) -> Result
                 }
                 let selector=match (rule.matcher.worker.take(),rule.matcher.local_profile.take()) {
                     (Some(w),None) if crate::util::rule_id::valid_rule_id(&w)=>w,
-                    (None,Some(p)) if p=="rex-scratch"=>crate::delegation::local::SELECTOR.to_owned(),
+                    (None,Some(p)) if p=="rex-scratch"=>super::LOCAL_DELEGATION_SELECTOR.to_owned(),
                     _=>return Err(fail("match.worker must be a valid remote label, or set only match.local_profile: rex-scratch".into()))
                 };
                 argv = Some(vec![selector]);

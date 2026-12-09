@@ -7,6 +7,8 @@
 //! The file is operator policy. Model output, tool results, and transcript text
 //! never write it and never create a grant.
 
+mod builtin;
+pub(crate) use builtin::{BuiltinTool, BUILTIN, LOCAL_DELEGATION_SELECTOR, PROTECTED};
 mod capabilities;
 pub(crate) use capabilities::CommandCatalog;
 mod config;
@@ -113,8 +115,8 @@ impl ActionPolicy {
         mode: &ExecutionMode,
     ) -> crate::error::Result<Self> {
         let installed = match explicit {
-            Some(path) => Some(load_file(path, &crate::tools::BUILTIN)?),
-            None => load(directory, &crate::tools::BUILTIN)?,
+            Some(path) => Some(load_file(path, &BUILTIN)?),
+            None => load(directory, &BUILTIN)?,
         };
         Self::from_installed(installed, mode)
     }
@@ -285,7 +287,7 @@ mod tests {
         let p = parse(
             include_str!("../../examples/modes/scoped-development.yaml"),
             "scoped-development",
-            &crate::tools::BUILTIN,
+            &BUILTIN,
         )
         .unwrap();
         assert!(matches!(
@@ -818,11 +820,7 @@ mod delegate_tests {
     use crate::error::Result;
 
     fn parse_rules(rules: &str) -> Result<ActionPolicy> {
-        parse(
-            &format!("version: 1\nrules:\n{rules}"),
-            "test",
-            &crate::tools::BUILTIN,
-        )
+        parse(&format!("version: 1\nrules:\n{rules}"), "test", &BUILTIN)
     }
 
     #[test]

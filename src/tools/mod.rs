@@ -86,40 +86,7 @@ pub(crate) const DELEGATE: &str = "delegate";
 /// rules matched on the skill's scoped ID. Text, never authority.
 pub(crate) const LOAD_SKILL: &str = crate::tool_policy::SKILL_TOOL;
 
-pub(crate) const BUILTIN: [&str; 17] = [
-    "inspect_build_context",
-    "inspect_source",
-    "git_inspect",
-    "plan_scratch",
-    READ_FILE,
-    LIST_DIR,
-    FIND_FILES,
-    SEARCH_FILES,
-    SEARCH_CODE,
-    PREVIEW_REPLACEMENT,
-    LOOKUP_SYMBOL,
-    EDIT_FILE,
-    EDIT_LINES,
-    WRITE_FILE,
-    RUN_COMMAND,
-    DELEGATE,
-    LOAD_SKILL,
-];
-
-/// Files the model may never change, whatever `ahi.tools.yaml` says: the
-/// policy files themselves, the hook configuration, the ignore file the walk
-/// trusts, and everything under `.git`. Matched on the normalized path.
-pub(crate) const PROTECTED: [&str; 9] = [
-    "AGENTS.md",
-    crate::tool_policy::FILE_NAME,
-    "ahi.tools.yaml",
-    "ahi.hooks.yaml",
-    "ahi.dev.yaml",
-    "ahi.actions.yaml",
-    "ahi.policy.yaml",
-    ".pre-commit-config.yaml",
-    ".gitignore",
-];
+pub(crate) use crate::tool_policy::{BUILTIN, PROTECTED};
 
 /// The file tools that accept an absolute host path under Full Access.
 /// Commands keep a workspace working directory; Git inspection and the

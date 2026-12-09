@@ -31,12 +31,6 @@ const KNOWN_MIGRATION_DEBT: &[(&str, &str)] = &[
     ("src/session/mod.rs", "chat"),
     ("src/session/recorder.rs", "chat"),
     ("src/session/store.rs", "chat"),
-    // Rule 3: `tool_policy` must not depend back on `tools` or `delegation`.
-    ("src/tool_policy/capabilities.rs", "tools"),
-    ("src/tool_policy/config.rs", "delegation"),
-    ("src/tool_policy/grants.rs", "tools"),
-    ("src/tool_policy/mod.rs", "tools"),
-    ("src/tool_policy/mode.rs", "tools"),
 ];
 
 const NON_UI_MODULES: &[&str] = &[

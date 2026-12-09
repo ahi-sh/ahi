@@ -469,7 +469,10 @@ impl ToolRuntime {
                     && grant.destination == self.destination
                     && grant.tool == prepared.tool
                     && path_within(&grant.prefix, &prepared.path)
-                    && grant.ssh.as_ref() == prepared.ssh()
+                    && grant.ssh
+                        == prepared
+                            .ssh()
+                            .map(tools::ssh_target::Destination::grant_scope)
                     && grant.skill_script == skill_script
                     && if skill_script {
                         prepared.argv() == grant.argv
@@ -559,7 +562,9 @@ impl ToolRuntime {
                                 tool: prepared.tool.to_string(),
                                 prefix,
                                 skill_script,
-                                ssh: prepared.ssh().cloned(),
+                                ssh: prepared
+                                    .ssh()
+                                    .map(tools::ssh_target::Destination::grant_scope),
                                 argv: if skill_script || prepared.tool == tools::LOAD_SKILL {
                                     prepared.argv().to_vec()
                                 } else {
