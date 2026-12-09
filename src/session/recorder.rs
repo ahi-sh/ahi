@@ -60,29 +60,90 @@ impl RecordFailure {
 }
 
 pub(crate) struct Recorder {
-    enabled: bool,
     /// Named in every `turn` result.
     origin: Origin,
-    session: Option<HeldSession>,
+    state: RecorderState,
+}
+
+/// Lifecycle statechart of a `Recorder`:
+/// - `Disabled`: `--no-history`; never opens or writes a session.
+/// - `Deferred`: enabled, waiting for the first turn to create a session file.
+/// - `Attached`: holds an exclusive session lock and optional active turn state.
+enum RecorderState {
+    Disabled,
+    Deferred { failure: RecordFailure },
+    Attached(Box<AttachedSession>),
+}
+
+struct AttachedSession {
+    session: HeldSession,
     /// Where the next entry hangs.
     parent: Option<u64>,
-    /// Changes announced before the session exists; written with its first
-    /// entry unless the header already says so.
-    pending: Vec<Kind>,
+    /// Next entry to publish to service subscribers. Standalone TUI sessions
+    /// do not need a second in-memory copy of the journal.
+    published: usize,
+    /// Active turn buffering assistant text and checkpoints. Dropping this
+    /// clears `segment`, `checkpointed`, and `checkpoint_due` automatically.
+    turn: Option<ActiveRecordTurn>,
+    failure: RecordFailure,
+}
+
+struct ActiveRecordTurn {
+    run_id: String,
+    prompt_sha256: String,
     /// Assistant text since the last tool round.
     segment: String,
     checkpointed: usize,
     checkpoint_due: Option<Instant>,
-    turn: Option<OpenTurn>,
-    failure: RecordFailure,
-    /// Next entry to publish to service subscribers. Standalone TUI sessions
-    /// do not need a second in-memory copy of the journal.
-    published: usize,
 }
 
-struct OpenTurn {
-    run_id: String,
-    prompt_sha256: String,
+impl ActiveRecordTurn {
+    fn new(run_id: String, prompt_sha256: String) -> Self {
+        Self {
+            run_id,
+            prompt_sha256,
+            segment: String::new(),
+            checkpointed: 0,
+            checkpoint_due: None,
+        }
+    }
+
+    fn take_segment(&mut self) -> String {
+        self.checkpointed = 0;
+        self.checkpoint_due = None;
+        std::mem::take(&mut self.segment)
+    }
+}
+
+impl AttachedSession {
+    fn record(&mut self, kind: Kind) {
+        if self.failure.is_failed() {
+            return;
+        }
+        match super::append_now(&mut self.session, self.parent, vec![kind]) {
+            Ok(entries) => {
+                self.parent = entries.last().map(|entry| entry.seq);
+            }
+            Err(err) => self.failure = RecordFailure::Pending(err.to_string()),
+        }
+    }
+
+    fn flush_assistant(&mut self) {
+        let Some(text) = self
+            .turn
+            .as_mut()
+            .filter(|turn| !turn.segment.is_empty())
+            .map(ActiveRecordTurn::take_segment)
+        else {
+            return;
+        };
+        self.record(Kind::Message(StoredMessage {
+            role: Role::Assistant,
+            text,
+            tool: None,
+            presentation: None,
+        }));
+    }
 }
 
 impl Recorder {
@@ -90,69 +151,91 @@ impl Recorder {
     /// `--no-history`.
     pub(crate) fn new(enabled: bool, origin: Origin) -> Self {
         Self {
-            enabled,
             origin,
-            session: None,
-            parent: None,
-            pending: Vec::new(),
-            segment: String::new(),
-            checkpointed: 0,
-            checkpoint_due: None,
-            turn: None,
-            failure: RecordFailure::None,
-            published: 0,
+            state: if enabled {
+                RecorderState::Deferred {
+                    failure: RecordFailure::None,
+                }
+            } else {
+                RecorderState::Disabled
+            },
         }
     }
 
     /// Continues an existing session: new turns hang off its active parent.
     pub(crate) fn resumed(session: HeldSession, origin: Origin) -> Self {
         let parent = session.active_parent();
+        let published = session.entries().len();
         Self {
-            published: session.entries().len(),
-            session: Some(session),
-            parent,
-            ..Self::new(true, origin)
+            origin,
+            state: RecorderState::Attached(Box::new(AttachedSession {
+                session,
+                parent,
+                published,
+                turn: None,
+                failure: RecordFailure::None,
+            })),
+        }
+    }
+
+    fn attached(&self) -> Option<&AttachedSession> {
+        match &self.state {
+            RecorderState::Attached(attached) => Some(attached),
+            RecorderState::Disabled | RecorderState::Deferred { .. } => None,
+        }
+    }
+
+    fn attached_mut(&mut self) -> Option<&mut AttachedSession> {
+        match &mut self.state {
+            RecorderState::Attached(attached) => Some(attached),
+            RecorderState::Disabled | RecorderState::Deferred { .. } => None,
         }
     }
 
     /// The session being written, once it exists.
     pub(crate) fn session_id(&self) -> Option<&str> {
-        self.session.as_deref().map(ReadSession::id)
+        self.attached().map(|a| a.session.id())
     }
 
     /// The session being written, for readers that share the recorder.
     pub(crate) fn session(&self) -> Option<&ReadSession> {
-        self.session.as_deref()
+        self.attached().map(|a| &*a.session)
     }
 
     /// Entries written since the last call, in write order.
     pub(crate) fn take_fresh(&mut self) -> Vec<super::Entry> {
-        let Some(session) = &self.session else {
+        let Some(attached) = self.attached_mut() else {
             return Vec::new();
         };
-        let fresh = session.entries()[self.published..].to_vec();
-        self.published = session.entries().len();
+        let fresh = attached.session.entries()[attached.published..].to_vec();
+        attached.published = attached.session.entries().len();
         fresh
     }
 
     /// `/clear`: the next turn starts a new session.
     pub(crate) fn reset(&mut self) {
-        self.session = None;
-        self.parent = None;
-        self.pending.clear();
-        self.segment.clear();
-        self.turn = None;
-        self.failure = RecordFailure::None;
-        self.published = 0;
+        if !matches!(self.state, RecorderState::Disabled) {
+            self.state = RecorderState::Deferred {
+                failure: RecordFailure::None,
+            };
+        }
     }
 
     /// The first write failure, once. The screen shows it as an alert.
     pub(crate) fn take_failure(&mut self) -> Option<String> {
-        self.failure.take_once()
+        match &mut self.state {
+            RecorderState::Disabled => None,
+            RecorderState::Deferred { failure } => failure.take_once(),
+            RecorderState::Attached(attached) => attached.failure.take_once(),
+        }
     }
 
     pub(crate) fn failure(&self) -> Option<&str> {
-        self.failure.message()
+        match &self.state {
+            RecorderState::Disabled => None,
+            RecorderState::Deferred { failure } => failure.message(),
+            RecorderState::Attached(attached) => attached.failure.message(),
+        }
     }
 
     /// The operator sent `prompt`: open the session when this is its first
@@ -176,43 +259,46 @@ impl Recorder {
         selection: &Selection,
         thinking: &str,
     ) {
-        if !self.enabled || self.failure.is_failed() {
+        let RecorderState::Deferred { failure } = &mut self.state else {
+            return;
+        };
+        if failure.is_failed() {
             return;
         }
-        if self.session.is_none() {
-            let header = super::new_header(
-                &cwd.display().to_string(),
-                &selection.gateway,
-                &selection.model,
-                thinking,
-            );
-            match store.create(header) {
-                Ok(session) => {
-                    self.session = Some(session);
-                    self.parent = None;
-                    // The header carries the model and thinking level;
-                    // announcements before the first turn have nothing to add.
-                    self.pending.clear();
-                }
-                Err(err) => self.failure = RecordFailure::Pending(err.to_string()),
+        let header = super::new_header(
+            &cwd.display().to_string(),
+            &selection.gateway,
+            &selection.model,
+            thinking,
+        );
+        match store.create(header) {
+            Ok(session) => {
+                self.state = RecorderState::Attached(Box::new(AttachedSession {
+                    session,
+                    parent: None,
+                    published: 0,
+                    turn: None,
+                    failure: RecordFailure::None,
+                }));
             }
+            Err(err) => *failure = RecordFailure::Pending(err.to_string()),
         }
     }
 
     /// Open a turn with a caller's run id on a session that already exists.
     /// Nothing is written when there is no session or recording stopped.
     pub(crate) fn begin_turn_as(&mut self, run_id: String, prompt: &str) {
-        if !self.enabled || self.failure.is_failed() || self.session.is_none() {
+        let Some(attached) = self.attached_mut() else {
+            return;
+        };
+        if attached.failure.is_failed() {
             return;
         }
-        self.checkpointed = 0;
-        self.checkpoint_due = None;
-        self.segment.clear();
-        self.turn = Some(OpenTurn {
+        attached.turn = Some(ActiveRecordTurn::new(
             run_id,
-            prompt_sha256: super::sha256_hex(prompt.as_bytes()),
-        });
-        self.record(Kind::Message(StoredMessage {
+            super::sha256_hex(prompt.as_bytes()),
+        ));
+        attached.record(Kind::Message(StoredMessage {
             role: Role::Operator,
             text: prompt.to_string(),
             tool: None,
@@ -223,13 +309,18 @@ impl Recorder {
     /// An already-admitted follow-up within the same assignment. Keep the
     /// original run ID open until all its steps reach a terminal disposition.
     pub(crate) fn next_prompt(&mut self, prompt: &str) {
-        if self.turn.is_none() {
+        let Some(attached) = self.attached_mut() else {
+            return;
+        };
+        if attached.turn.is_none() {
             return;
         }
-        self.flush_assistant();
-        self.checkpointed = 0;
-        self.checkpoint_due = None;
-        self.record(Kind::Message(StoredMessage {
+        attached.flush_assistant();
+        if let Some(turn) = attached.turn.as_mut() {
+            turn.checkpointed = 0;
+            turn.checkpoint_due = None;
+        }
+        attached.record(Kind::Message(StoredMessage {
             role: Role::Operator,
             text: prompt.into(),
             tool: None,
@@ -238,55 +329,71 @@ impl Recorder {
     }
 
     pub(crate) fn text(&mut self, delta: &str) {
-        if self.turn.is_some() && !delta.is_empty() {
-            self.segment.push_str(delta);
-            self.checkpoint_due
+        if delta.is_empty() {
+            return;
+        }
+        if let Some(turn) = self.attached_mut().and_then(|a| a.turn.as_mut()) {
+            turn.segment.push_str(delta);
+            turn.checkpoint_due
                 .get_or_insert_with(|| Instant::now() + CHECKPOINT_INTERVAL);
             self.checkpoint();
         }
     }
 
     pub(crate) fn checkpoint(&mut self) {
-        if self.turn.is_none() || self.failure.is_failed() {
+        let Some(attached) = self.attached_mut() else {
+            return;
+        };
+        if attached.failure.is_failed() {
             return;
         }
-        while self.checkpointed < self.segment.len() {
-            let pending = &self.segment[self.checkpointed..];
-            if pending.len() < CHECKPOINT_BYTES
-                && !self.checkpoint_due.is_some_and(|at| Instant::now() >= at)
-            {
-                break;
-            }
-            let mut end = CHECKPOINT_BYTES.min(pending.len());
-            while !pending.is_char_boundary(end) {
-                end -= 1;
-            }
-            let delta = pending[..end].to_owned();
-            self.record(Kind::TextCheckpoint { delta });
-            self.checkpointed += end;
-            self.checkpoint_due = (self.checkpointed < self.segment.len())
-                .then(|| Instant::now() + CHECKPOINT_INTERVAL);
-            if self.failure.is_failed() {
+        loop {
+            let next_delta = {
+                let Some(turn) = attached.turn.as_mut() else {
+                    break;
+                };
+                if turn.checkpointed >= turn.segment.len() {
+                    break;
+                }
+                let pending = &turn.segment[turn.checkpointed..];
+                if pending.len() < CHECKPOINT_BYTES
+                    && !turn.checkpoint_due.is_some_and(|at| Instant::now() >= at)
+                {
+                    break;
+                }
+                let mut end = CHECKPOINT_BYTES.min(pending.len());
+                while !pending.is_char_boundary(end) {
+                    end -= 1;
+                }
+                let delta = pending[..end].to_owned();
+                turn.checkpointed += end;
+                turn.checkpoint_due = (turn.checkpointed < turn.segment.len())
+                    .then(|| Instant::now() + CHECKPOINT_INTERVAL);
+                delta
+            };
+            attached.record(Kind::TextCheckpoint { delta: next_delta });
+            if attached.failure.is_failed() {
                 break;
             }
         }
     }
 
     pub(crate) fn command_started(&mut self, call_id: String) {
-        if self.turn.is_some() {
-            self.record(Kind::CommandStarted { call_id });
+        if let Some(attached) = self.attached_mut().filter(|a| a.turn.is_some()) {
+            attached.record(Kind::CommandStarted { call_id });
         }
     }
 
     /// The assistant asked for tools: its message is on disk before any runs.
     pub(crate) fn calls(&mut self, calls: &[ToolCall], native: Option<&NativeReplay>) {
-        if self.turn.is_none() {
+        let Some(attached) = self.attached_mut() else {
             return;
-        }
-        let text = std::mem::take(&mut self.segment);
-        self.checkpointed = 0;
-        self.checkpoint_due = None;
-        self.record(Kind::Message(StoredMessage {
+        };
+        let Some(turn) = attached.turn.as_mut() else {
+            return;
+        };
+        let text = turn.take_segment();
+        attached.record(Kind::Message(StoredMessage {
             role: Role::Assistant,
             text,
             tool: Some(
@@ -309,34 +416,31 @@ impl Recorder {
         exit_code: i32,
         presentation: ahi_durable::ToolPresentation,
     ) {
-        if self.turn.is_none() {
-            return;
+        if let Some(attached) = self.attached_mut().filter(|a| a.turn.is_some()) {
+            attached.record(Kind::Message(StoredMessage {
+                role: Role::Tool { exit_code },
+                text: output.to_string(),
+                tool: Some(super::StoredToolPayload::Result {
+                    call_id: call_id.to_string(),
+                    name: name.to_string(),
+                    content: content.to_string(),
+                }),
+                presentation: Some(presentation),
+            }));
         }
-        self.record(Kind::Message(StoredMessage {
-            role: Role::Tool { exit_code },
-            text: output.to_string(),
-            tool: Some(super::StoredToolPayload::Result {
-                call_id: call_id.to_string(),
-                name: name.to_string(),
-                content: content.to_string(),
-            }),
-            presentation: Some(presentation),
-        }));
     }
 
     /// Whether the session has reached its size budget, so the next turn is
     /// refused before anything is sent.
     pub(crate) fn over_budget(&self) -> bool {
-        self.session
-            .as_ref()
-            .is_some_and(|session| session.over_budget())
+        self.attached().is_some_and(|a| a.session.over_budget())
     }
 
     /// The model read a skill; written after the tool result it accompanies.
     pub(crate) fn skill_load(&mut self, record: &ahi_durable::ToolRecord) {
-        if self.turn.is_none() {
+        let Some(attached) = self.attached_mut().filter(|a| a.turn.is_some()) else {
             return;
-        }
+        };
         if let ahi_durable::ToolRecord::Skill {
             name,
             root,
@@ -349,7 +453,7 @@ impl Recorder {
             if outcome != "ok" {
                 return;
             }
-            self.record(Kind::SkillLoad {
+            attached.record(Kind::SkillLoad {
                 name: name.clone(),
                 root: root.clone(),
                 file: file.clone(),
@@ -390,23 +494,22 @@ impl Recorder {
         self.close(status, result);
     }
 
-    fn flush_assistant(&mut self) {
-        if !self.segment.is_empty() {
-            let text = std::mem::take(&mut self.segment);
-            self.record(Kind::Message(StoredMessage {
+    fn close(&mut self, status: Status, result: serde_json::Value) {
+        let Some(attached) = self.attached_mut() else {
+            return;
+        };
+        let Some(open) = attached.turn.take() else {
+            return;
+        };
+        if !open.segment.is_empty() {
+            attached.record(Kind::Message(StoredMessage {
                 role: Role::Assistant,
-                text,
+                text: open.segment,
                 tool: None,
                 presentation: None,
             }));
         }
-    }
-    fn close(&mut self, status: Status, result: serde_json::Value) {
-        let Some(open) = self.turn.take() else {
-            return;
-        };
-        self.flush_assistant();
-        self.record(Kind::Turn(Turn {
+        attached.record(Kind::Turn(Turn {
             run_id: open.run_id,
             status,
             prompt_sha256: open.prompt_sha256,
@@ -429,34 +532,12 @@ impl Recorder {
         });
     }
 
-    /// A change outside a turn: written now when the session exists, else
-    /// held for its first entry.
+    /// A change outside a turn: written now when the session exists; before
+    /// the first turn the header already carries the active model and thinking
+    /// level.
     fn announce(&mut self, kind: Kind) {
-        if !self.enabled {
-            return;
-        }
-        if self.session.is_some() {
-            self.record(kind);
-        } else {
-            self.pending.push(kind);
-        }
-    }
-
-    /// The one place entries are written.
-    fn record(&mut self, kind: Kind) {
-        if self.failure.is_failed() {
-            return;
-        }
-        let Some(session) = self.session.as_mut() else {
-            return;
-        };
-        let mut kinds = std::mem::take(&mut self.pending);
-        kinds.push(kind);
-        match super::append_now(session, self.parent, kinds) {
-            Ok(entries) => {
-                self.parent = entries.last().map(|entry| entry.seq);
-            }
-            Err(err) => self.failure = RecordFailure::Pending(err.to_string()),
+        if let Some(attached) = self.attached_mut() {
+            attached.record(kind);
         }
     }
 }
