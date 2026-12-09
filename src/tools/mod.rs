@@ -56,13 +56,7 @@ pub(crate) use run_command::{render as render_argv, CommandReport, CommandUpdate
 use std::sync::atomic::AtomicBool;
 pub(crate) use write_file::WriteReport;
 
-/// A parsed model tool call. Parsing does not authorize execution.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ToolCall {
-    pub(crate) id: String,
-    pub(crate) name: String,
-    pub(crate) arguments: serde_json::Map<String, Value>,
-}
+pub(crate) use ahi_agent::ToolCall;
 
 use crate::tool_policy::{normalize_host_path, normalize_relative_path};
 use ahi_durable::ToolDetail;

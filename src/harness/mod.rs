@@ -531,7 +531,7 @@ pub fn refresh_provider(state: &Directories, id: &str) -> Result<()> {
         )
     } else {
         let tls = tls::load(entry.tls_ca_file.as_deref())?;
-        match entry.api.catalog_route() {
+        match protocol::catalog_route(entry.api) {
             CatalogRoute::GatewayConvention => {
                 let catalog = fetch_gateway_catalog(&entry.base_url, Some(id), tls.as_ref())?;
                 if catalog.provider_id != id {

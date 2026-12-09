@@ -13,7 +13,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::protocol::{self, RequestContext, StreamOutcome};
-use super::tool_loop::{Caller, ToolRuntime, TurnContext};
+use super::tool_loop::{ToolRuntime, TurnContext};
+use super::Caller;
 use super::{ChatRequest, CompletionBackend, ResponseEvent};
 use crate::agent::message::{ChatMessage, ToolPayload, TranscriptRole};
 use crate::directories::Directories;

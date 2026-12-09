@@ -1,0 +1,114 @@
+//! Conversation message and tool-exchange types shared across the agent
+//! runtime, session persistence, and terminal chat presentation.
+
+use std::time::Duration;
+
+use ahi_durable::ToolDetail;
+use serde_json::{Map, Value};
+
+use crate::Protocol;
+
+/// A parsed model tool call. Parsing does not authorize execution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    pub arguments: Map<String, Value>,
+}
+
+/// One transcript entry sent to a backend, or a local notice.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatMessage {
+    pub role: TranscriptRole,
+    /// What the screen shows. For a tool result this is a bounded preview.
+    pub text: String,
+    /// Structured tool exchange replayed to the model on later requests.
+    pub tool: Option<ToolPayload>,
+    /// Screen-only structure of a tool result (diff texts, command streams,
+    /// query). Never sent to a model.
+    pub detail: Option<ToolDetail>,
+    /// How long a tool call ran, for its header row.
+    pub elapsed: Option<Duration>,
+}
+
+/// Provider-native output captured at a terminal event and replayed verbatim
+/// to the protocol that produced it: Responses output items or Anthropic
+/// thinking blocks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeReplay {
+    pub protocol: Protocol,
+    pub items: Vec<Value>,
+}
+
+/// The model-facing half of a tool exchange.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToolPayload {
+    /// Calls requested by the assistant, or local loads requested explicitly
+    /// by the operator. Native blocks are present only for provider output.
+    Calls {
+        calls: Vec<ToolCall>,
+        native: Option<NativeReplay>,
+    },
+    /// The `role: "tool"` reply to one call.
+    Result {
+        call_id: String,
+        name: String,
+        content: String,
+    },
+}
+
+/// Prefix of a *presentation* whose local capture exceeds the bytes passed
+/// back to the model. Kept in display text so old JSONL stays readable.
+pub const MODEL_CUT_PREFIX: &str = "[model-facing tool result truncated by the turn budget]\n";
+
+impl ChatMessage {
+    pub fn model_change(gateway: &str, model: &str) -> Self {
+        Self::new(
+            TranscriptRole::Notice,
+            format!("Switched model to {gateway}/{model}"),
+        )
+    }
+
+    /// A command can be delivered successfully but exit unsuccessfully.
+    pub fn display_role(&self) -> TranscriptRole {
+        match (&self.role, &self.detail) {
+            (
+                TranscriptRole::Tool { exit_code: 0 },
+                Some(ToolDetail::Command { exit_code, .. }),
+            ) => TranscriptRole::Tool {
+                exit_code: exit_code.unwrap_or(-1),
+            },
+            _ => self.role,
+        }
+    }
+
+    pub fn new(role: TranscriptRole, text: impl Into<String>) -> Self {
+        Self {
+            role,
+            text: text.into(),
+            tool: None,
+            detail: None,
+            elapsed: None,
+        }
+    }
+}
+
+/// Who produced a transcript line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TranscriptRole {
+    Operator,
+    Assistant,
+    Notice,
+    /// A notice about an interrupted or failed operation, drawn highlighted.
+    Alert,
+    Tool {
+        exit_code: i32,
+    },
+}
+
+impl TranscriptRole {
+    /// Screen-only rows: never sent to a model.
+    pub const fn is_notice(self) -> bool {
+        matches!(self, Self::Notice | Self::Alert)
+    }
+}

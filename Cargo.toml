@@ -19,6 +19,7 @@ members = [
     "crates/ahi-unix",
     "crates/ahi-durable",
     "crates/ahi-policy",
+    "crates/ahi-agent",
 ]
 
 [lib]
@@ -35,6 +36,7 @@ git2 = { version = "=0.21.0", default-features = false }
 tempfile = "=3.27.0"
 ahi-durable = { path = "crates/ahi-durable", version = "=0.1.1" }
 ahi-policy = { path = "crates/ahi-policy", version = "=0.1.0" }
+ahi-agent = { path = "crates/ahi-agent", version = "=0.1.0" }
 clap = { version = "=4.6.10", features = ["derive"] }
 crossterm = "=0.29.0"
 flate2 = "=1.1.11"

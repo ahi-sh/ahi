@@ -1,26 +1,6 @@
 use std::fmt;
 
-/// Why a failure happened, for callers that decide what to do next.
-///
-/// The kind is coarse on purpose: it lets the chat screen offer `/login` for an
-/// authentication failure, and a future turn controller decide whether a retry
-/// is ever safe. It never carries upstream text.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum ErrorKind {
-    /// Unclassified.
-    #[default]
-    Other,
-    /// A credential is missing, expired, rejected, or misconfigured.
-    Auth,
-    /// Operator policy or an approval denied the operation.
-    Policy,
-    /// Network, TLS, timeout, or an HTTP status that is not a protocol fault.
-    Transport,
-    /// The remote spoke the protocol incorrectly, or truncated it.
-    Protocol,
-    /// A local size, count, or round limit was reached.
-    Limit,
-}
+pub use ahi_agent::ErrorKind;
 
 /// A failure a caller can show to a person. Panics are reserved for bugs.
 #[derive(Debug, Clone)]

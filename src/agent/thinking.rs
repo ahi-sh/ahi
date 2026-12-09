@@ -1,52 +1,12 @@
-//! Thinking level and the `<state>/thinking` file.
+//! Thinking level persistence in `<state>/thinking`.
+//! The `ThinkingLevel` enum itself lives in `ahi-agent`.
 
 use std::fs;
 
+pub(crate) use ahi_agent::ThinkingLevel;
+
 use crate::directories::Directories;
 use crate::error::{Error, Result};
-
-/// Reasoning display level stored in `<state>/thinking`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ThinkingLevel {
-    Off,
-    Minimal,
-    Low,
-    Medium,
-    High,
-}
-
-impl ThinkingLevel {
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::Off => "off",
-            Self::Minimal => "minimal",
-            Self::Low => "low",
-            Self::Medium => "medium",
-            Self::High => "high",
-        }
-    }
-
-    pub(crate) fn parse(text: &str) -> Option<Self> {
-        match text {
-            "off" => Some(Self::Off),
-            "minimal" => Some(Self::Minimal),
-            "low" => Some(Self::Low),
-            "medium" => Some(Self::Medium),
-            "high" => Some(Self::High),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn next(self) -> Self {
-        match self {
-            Self::Off => Self::Minimal,
-            Self::Minimal => Self::Low,
-            Self::Low => Self::Medium,
-            Self::Medium => Self::High,
-            Self::High => Self::Off,
-        }
-    }
-}
 
 /// Read the stored level. A missing file is `medium` with no notice.
 pub(crate) fn read(state_dir: &Directories) -> (ThinkingLevel, Option<String>) {

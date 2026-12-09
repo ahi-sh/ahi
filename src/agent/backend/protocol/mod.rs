@@ -18,8 +18,9 @@ use crate::agent::thinking::ThinkingLevel;
 use crate::error::{Error, Result};
 use crate::harness::{ModelMetadata, Protocol};
 
-use super::{ResponseEvent, ToolCall};
+use super::ResponseEvent;
 use crate::tools::ToolSchema;
+use ahi_agent::ToolCall;
 
 /// Hard cap on any serialized request, before the model's own declared limit.
 pub(super) const REQUEST_CAP: u64 = 16 * 1024 * 1024;

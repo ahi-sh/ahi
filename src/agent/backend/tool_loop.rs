@@ -13,14 +13,12 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use super::{
-    ApprovalReply, ApprovalRequest, ProposedAction, ResponseEvent, ToolCall, ToolDecision,
-};
+use super::{ApprovalReply, ApprovalRequest, Caller, ProposedAction, ResponseEvent, ToolDecision};
 use crate::agent::message::{ChatMessage, ToolPayload, TranscriptRole};
 use crate::error::{Error, Result};
 use crate::tool_policy::grants::{SessionGrant, SessionGrants};
 use crate::tool_policy::{path_within, ActionPolicy, AuthorizedCall, Verdict};
-use crate::tools::{self, Arguments, PreparedCall, Workspace};
+use crate::tools::{self, Arguments, PreparedCall, ToolCall, Workspace};
 use ahi_durable::{ToolDetail, ToolRecord};
 
 pub(crate) const PREVIEW_LINES: usize = 8;
@@ -31,24 +29,6 @@ pub(super) const EXIT_ERROR: i32 = 1;
 pub(super) const EXIT_DENIED: i32 = 126;
 
 static NEXT_BATCH: AtomicU64 = AtomicU64::new(1);
-
-/// Who is running the turn, for the audit log: the screen, a one-shot
-/// command, or the server, and the turn's run id so a ledger and
-/// `audit.log` can be joined.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Caller {
-    pub(crate) origin: crate::agent::Origin,
-    pub(crate) run_id: Option<String>,
-}
-
-impl Default for Caller {
-    fn default() -> Self {
-        Self {
-            origin: crate::agent::Origin::Tui,
-            run_id: None,
-        }
-    }
-}
 
 /// What one turn brings to the runtime besides policy: who is asking, how
 /// long the turn may take, and the flag that stops it.
