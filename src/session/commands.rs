@@ -10,7 +10,7 @@ use std::path::Path;
 
 use serde_json::{json, Value};
 
-use super::{Entry, Kind, Role, Session, Store, StoreError, StoredMessage};
+use super::{Entry, Kind, ReadSession, Role, Store, StoreError, StoredMessage};
 use crate::directories::Directories;
 use crate::error::{Error, Result};
 
@@ -233,14 +233,14 @@ pub fn import(state: &Directories, path: &Path) -> Result<String> {
 }
 
 /// A session by id in the store, else a session file by path.
-fn open(state: &Directories, target: &str) -> Result<Session> {
+fn open(state: &Directories, target: &str) -> Result<ReadSession> {
     let store = Store::new(state);
     if super::valid_id(target) {
         return store.open(target).map_err(store_error);
     }
     let path = Path::new(target);
     if path.is_file() {
-        return Session::read(path).map_err(store_error);
+        return ReadSession::read(path).map_err(store_error);
     }
     Err(Error::new(format!(
         "no session {target}: not a session id in {} and not a file",

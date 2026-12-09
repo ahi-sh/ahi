@@ -19,7 +19,7 @@ const CHECKPOINT_BYTES: usize = 8 * 1024;
 
 use serde_json::json;
 
-use super::{Header, Kind, Role, Session, Status, Store, StoredMessage, Turn};
+use super::{Header, HeldSession, Kind, ReadSession, Role, Status, Store, StoredMessage, Turn};
 use crate::agent::backend::Selection;
 use crate::agent::{NativeReplay, Origin, ToolPayload};
 use crate::tools::ToolCall;
@@ -63,7 +63,7 @@ pub(crate) struct Recorder {
     enabled: bool,
     /// Named in every `turn` result.
     origin: Origin,
-    session: Option<Session>,
+    session: Option<HeldSession>,
     /// Where the next entry hangs.
     parent: Option<u64>,
     /// Changes announced before the session exists; written with its first
@@ -105,7 +105,7 @@ impl Recorder {
     }
 
     /// Continues an existing session: new turns hang off its active parent.
-    pub(crate) fn resumed(session: Session, origin: Origin) -> Self {
+    pub(crate) fn resumed(session: HeldSession, origin: Origin) -> Self {
         let parent = session.active_parent();
         Self {
             published: session.entries().len(),
@@ -117,12 +117,12 @@ impl Recorder {
 
     /// The session being written, once it exists.
     pub(crate) fn session_id(&self) -> Option<&str> {
-        self.session.as_ref().map(Session::id)
+        self.session.as_deref().map(ReadSession::id)
     }
 
     /// The session being written, for readers that share the recorder.
-    pub(crate) fn session(&self) -> Option<&Session> {
-        self.session.as_ref()
+    pub(crate) fn session(&self) -> Option<&ReadSession> {
+        self.session.as_deref()
     }
 
     /// Entries written since the last call, in write order.
@@ -471,7 +471,7 @@ mod tests {
         }
     }
 
-    fn kinds(session: &Session) -> Vec<String> {
+    fn kinds(session: &ReadSession) -> Vec<String> {
         session
             .entries()
             .iter()

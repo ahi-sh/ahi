@@ -22,7 +22,7 @@ use std::fmt;
 
 use serde_json::{json, Map, Value};
 
-pub(crate) use store::{Session, Store};
+pub(crate) use store::{HeldSession, ReadSession, Store};
 
 pub(crate) use crate::agent::ToolPayload;
 use crate::agent::{ChatMessage, NativeReplay, TranscriptRole};

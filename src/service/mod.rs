@@ -782,7 +782,7 @@ impl Live {
         }
     }
 
-    fn session(&self) -> &crate::session::Session {
+    fn session(&self) -> &crate::session::ReadSession {
         self.recorder
             .session()
             .expect("a live session always holds its store")

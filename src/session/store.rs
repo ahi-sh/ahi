@@ -115,7 +115,7 @@ impl Store {
     }
 
     /// A new session file with `header` as its first line.
-    pub(crate) fn create(&self, header: Header) -> Result<Session, StoreError> {
+    pub(crate) fn create(&self, header: Header) -> Result<HeldSession, StoreError> {
         crate::directories::create_private_dir(&self.dir)
             .map_err(|err| io(&self.dir, "cannot create the session directory", err))?;
         let path = self.path(&header.id);
@@ -135,25 +135,27 @@ impl Store {
             .and_then(|()| file.sync_data())
             .map_err(|err| io(&path, "cannot write", err))?;
         sync_dir(&self.dir).map_err(|err| io(&self.dir, "cannot sync session directory", err))?;
-        Ok(Session {
-            path,
-            header,
-            entries: Vec::new(),
-            complete: line.len() as u64,
-            writer: Some(file),
+        Ok(HeldSession {
+            session: ReadSession {
+                path,
+                header,
+                entries: Vec::new(),
+                complete: line.len() as u64,
+            },
+            writer: file,
         })
     }
 
     /// The session with `id`, to read. It cannot be appended to.
-    pub(crate) fn open(&self, id: &str) -> Result<Session, StoreError> {
-        Session::read(&self.existing(id)?)
+    pub(crate) fn open(&self, id: &str) -> Result<ReadSession, StoreError> {
+        ReadSession::read(&self.existing(id)?)
     }
 
     /// The session with `id`, to write: held under an advisory lock until
     /// it is dropped. `Conflict` when another process holds it. A torn
     /// last line is cut off so the first append starts a whole line.
-    pub(crate) fn hold(&self, id: &str) -> Result<Session, StoreError> {
-        Session::hold(&self.existing(id)?)
+    pub(crate) fn hold(&self, id: &str) -> Result<HeldSession, StoreError> {
+        HeldSession::hold(&self.existing(id)?)
     }
 
     fn existing(&self, id: &str) -> Result<PathBuf, StoreError> {
@@ -199,7 +201,7 @@ impl Store {
     }
 
     /// Copy the session `id` to `to`, which must not exist.
-    pub(crate) fn export(&self, id: &str, to: &Path) -> Result<Session, StoreError> {
+    pub(crate) fn export(&self, id: &str, to: &Path) -> Result<ReadSession, StoreError> {
         let session = self.open(id)?;
         if fs::symlink_metadata(to).is_ok() {
             return Err(StoreError::Conflict(format!(
@@ -222,18 +224,17 @@ impl Store {
     /// copied whole; a known id is extended by the file's new tail when the
     /// stored session is a prefix of it, and refused when the two differ.
     /// Returns the session and how many entries were added.
-    pub(crate) fn import(&self, from: &Path) -> Result<(Session, usize), StoreError> {
-        let incoming = Session::read(from)?;
+    pub(crate) fn import(&self, from: &Path) -> Result<(HeldSession, usize), StoreError> {
+        let incoming = ReadSession::read(from)?;
         let path = self.path(&incoming.header.id);
         if fs::symlink_metadata(&path).is_err() {
-            let session = self.create(incoming.header.clone())?;
+            let mut session = self.create(incoming.header.clone())?;
             let added = incoming.entries.len();
-            let mut session = session;
             session.write_lines(&incoming.entries, true)?;
-            session.entries = incoming.entries;
+            session.session.entries = incoming.entries;
             return Ok((session, added));
         }
-        let mut stored = Session::hold(&path)?;
+        let mut stored = HeldSession::hold(&path)?;
         if stored.header != incoming.header
             || incoming.entries.len() < stored.entries.len()
             || incoming.entries[..stored.entries.len()] != stored.entries[..]
@@ -246,23 +247,140 @@ impl Store {
         let tail = &incoming.entries[stored.entries.len()..];
         stored.write_lines(tail, true)?;
         let added = tail.len();
-        stored.entries.extend_from_slice(tail);
+        stored.session.entries.extend_from_slice(tail);
         Ok((stored, added))
     }
 }
 
-/// One session, read whole and, while held, appended to in place.
-pub(crate) struct Session {
+/// Read-only view of a session file. Exposes queries and restore, never `append`.
+pub(crate) struct ReadSession {
     path: PathBuf,
     header: Header,
     entries: Vec<Entry>,
     /// Bytes of whole lines: where the next line goes.
     complete: u64,
-    /// The locked file, when this session is held for writing.
-    writer: Option<File>,
 }
 
-impl Session {
+/// Exclusively lock-held session handle that may append entries in place.
+/// Derefs to `ReadSession` for all read-only queries.
+pub(crate) struct HeldSession {
+    session: ReadSession,
+    writer: File,
+}
+
+impl std::ops::Deref for HeldSession {
+    type Target = ReadSession;
+
+    fn deref(&self) -> &Self::Target {
+        &self.session
+    }
+}
+
+impl HeldSession {
+    /// Read `path` for writing: lock first, then read what the lock
+    /// guarantees is settled, then cut a torn last line.
+    fn hold(path: &Path) -> Result<Self, StoreError> {
+        let file = crate::directories::private_file()
+            .read(true)
+            .open(path)
+            .map_err(|err| io(path, "cannot open", err))?;
+        // A process forking at this moment holds a copy of every descriptor
+        // until it execs, the lock's among them, so a refusal is final only
+        // when it lasts.
+        let deadline = std::time::Instant::now() + LOCK_PATIENCE;
+        loop {
+            if ahi_unix::try_lock_exclusive(&file).map_err(|err| io(path, "cannot lock", err))? {
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(StoreError::Conflict(format!(
+                    "{} is held by another process (a server or a chat)",
+                    path.display()
+                )));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let session = ReadSession::read(path)?;
+        file.set_len(session.complete)
+            .map_err(|err| io(path, "cannot cut the torn line", err))?;
+        Ok(Self {
+            session,
+            writer: file,
+        })
+    }
+
+    /// Append `kinds` as one write, each under the previous and the first
+    /// under `parent`. Returns the new entries.
+    pub(crate) fn append(
+        &mut self,
+        parent: Option<u64>,
+        kinds: Vec<Kind>,
+    ) -> Result<&[Entry], StoreError> {
+        let first = self.session.entries.len();
+        if kinds.is_empty() {
+            return Ok(&self.session.entries[first..]);
+        }
+        let timestamp = crate::util::rfc3339::now();
+        let mut previous = parent;
+        let mut new = Vec::with_capacity(kinds.len());
+        for (offset, kind) in kinds.into_iter().enumerate() {
+            let seq = (first + offset) as u64 + 1;
+            new.push(Entry {
+                seq,
+                parent: previous,
+                timestamp: timestamp.clone(),
+                kind,
+            });
+            previous = Some(seq);
+        }
+        let durable_boundary = new.iter().any(|entry| matches!(entry.kind, Kind::Turn(_)));
+        debug_assert!(
+            new.iter()
+                .enumerate()
+                .all(|(i, e)| e.seq == (first + i) as u64 + 1),
+            "appended session entries must have contiguous monotonic sequence numbers"
+        );
+        self.write_lines(&new, durable_boundary)?;
+        self.session.entries.extend(new);
+        Ok(&self.session.entries[first..])
+    }
+
+    fn write_lines(&mut self, entries: &[Entry], sync: bool) -> Result<(), StoreError> {
+        let mut bytes = Vec::new();
+        for entry in entries {
+            bytes.extend_from_slice(entry.to_json().to_string().as_bytes());
+            bytes.push(b'\n');
+        }
+        // The lock makes this writer the only one; a length that moved
+        // anyway is another process writing without it.
+        let length = self
+            .writer
+            .metadata()
+            .map_err(|err| io(&self.session.path, "cannot stat", err))?
+            .len();
+        if length != self.session.complete {
+            return Err(StoreError::Conflict(format!(
+                "{} changed under its writer; nothing was written",
+                self.session.path.display()
+            )));
+        }
+        self.writer
+            .seek(SeekFrom::End(0))
+            .map_err(|err| io(&self.session.path, "cannot seek", err))?;
+        self.writer
+            .write_all(&bytes)
+            .map_err(|err| io(&self.session.path, "cannot write", err))?;
+        if sync {
+            self.writer
+                .sync_data()
+                .map_err(|err| io(&self.session.path, "cannot sync", err))?;
+        }
+        self.session.complete += bytes.len() as u64;
+        Ok(())
+    }
+}
+
+impl ReadSession {
     /// Read any session file. A final line without its newline is a write
     /// that was cut short and is skipped; the lines before it are whole.
     pub(crate) fn read(path: &Path) -> Result<Self, StoreError> {
@@ -304,38 +422,7 @@ impl Session {
             header,
             entries,
             complete: complete.len() as u64,
-            writer: None,
         })
-    }
-
-    /// Read `path` for writing: lock first, then read what the lock
-    /// guarantees is settled, then cut a torn last line.
-    fn hold(path: &Path) -> Result<Self, StoreError> {
-        let file = crate::directories::private_file()
-            .read(true)
-            .open(path)
-            .map_err(|err| io(path, "cannot open", err))?;
-        // A process forking at this moment holds a copy of every descriptor
-        // until it execs, the lock's among them, so a refusal is final only
-        // when it lasts.
-        let deadline = std::time::Instant::now() + LOCK_PATIENCE;
-        loop {
-            if ahi_unix::try_lock_exclusive(&file).map_err(|err| io(path, "cannot lock", err))? {
-                break;
-            }
-            if std::time::Instant::now() >= deadline {
-                return Err(StoreError::Conflict(format!(
-                    "{} is held by another process (a server or a chat)",
-                    path.display()
-                )));
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        let mut session = Self::read(path)?;
-        file.set_len(session.complete)
-            .map_err(|err| io(path, "cannot cut the torn line", err))?;
-        session.writer = Some(file);
-        Ok(session)
     }
 
     pub(crate) fn header(&self) -> &Header {
@@ -362,78 +449,6 @@ impl Session {
     #[allow(dead_code)] // the server's event cursor
     pub(crate) fn tip(&self) -> Option<u64> {
         self.entries.last().map(|entry| entry.seq)
-    }
-
-    /// Append `kinds` as one write, each under the previous and the first
-    /// under `parent`. Returns the new entries.
-    pub(crate) fn append(
-        &mut self,
-        parent: Option<u64>,
-        kinds: Vec<Kind>,
-    ) -> Result<&[Entry], StoreError> {
-        let first = self.entries.len();
-        if kinds.is_empty() {
-            return Ok(&self.entries[first..]);
-        }
-        let timestamp = crate::util::rfc3339::now();
-        let mut previous = parent;
-        let mut new = Vec::with_capacity(kinds.len());
-        for (offset, kind) in kinds.into_iter().enumerate() {
-            let seq = (first + offset) as u64 + 1;
-            new.push(Entry {
-                seq,
-                parent: previous,
-                timestamp: timestamp.clone(),
-                kind,
-            });
-            previous = Some(seq);
-        }
-        let durable_boundary = new.iter().any(|entry| matches!(entry.kind, Kind::Turn(_)));
-        debug_assert!(
-            new.iter()
-                .enumerate()
-                .all(|(i, e)| e.seq == (first + i) as u64 + 1),
-            "appended session entries must have contiguous monotonic sequence numbers"
-        );
-        self.write_lines(&new, durable_boundary)?;
-        self.entries.extend(new);
-        Ok(&self.entries[first..])
-    }
-
-    fn write_lines(&mut self, entries: &[Entry], sync: bool) -> Result<(), StoreError> {
-        let mut bytes = Vec::new();
-        for entry in entries {
-            bytes.extend_from_slice(entry.to_json().to_string().as_bytes());
-            bytes.push(b'\n');
-        }
-        let Some(file) = self.writer.as_mut() else {
-            return Err(StoreError::Conflict(format!(
-                "{} was opened to read, not to write",
-                self.path.display()
-            )));
-        };
-        // The lock makes this writer the only one; a length that moved
-        // anyway is another process writing without it.
-        let length = file
-            .metadata()
-            .map_err(|err| io(&self.path, "cannot stat", err))?
-            .len();
-        if length != self.complete {
-            return Err(StoreError::Conflict(format!(
-                "{} changed under its writer; nothing was written",
-                self.path.display()
-            )));
-        }
-        file.seek(SeekFrom::End(0))
-            .map_err(|err| io(&self.path, "cannot seek", err))?;
-        file.write_all(&bytes)
-            .map_err(|err| io(&self.path, "cannot write", err))?;
-        if sync {
-            file.sync_data()
-                .map_err(|err| io(&self.path, "cannot sync", err))?;
-        }
-        self.complete += bytes.len() as u64;
-        Ok(())
     }
 
     /// The entry a new turn hangs off: the last `turn` that succeeded, or
@@ -804,14 +819,8 @@ mod tests {
                 .all(|line| serde_json::from_str::<serde_json::Value>(line).is_ok()),
             "every line is whole"
         );
-        // A session opened to read cannot be written.
-        assert!(matches!(
-            store
-                .open(&id)
-                .unwrap()
-                .append(None, vec![message(Role::Operator, "no")]),
-            Err(StoreError::Conflict(_))
-        ));
+        // `store.open(&id)` returns a `ReadSession`, which cannot call `append` at compile time.
+        let _read_only: ReadSession = store.open(&id).unwrap();
         // A whole bad line is corruption.
         let mut bad = fs::read_to_string(&path).unwrap();
         bad.push_str("{\"seq\":12}\n");

@@ -250,7 +250,7 @@ impl ChatScreen {
     /// A screen over an existing session: its model and thinking level, its
     /// conversation on the active path, and new turns appended under its
     /// last success.
-    fn load_resumed(state_dir: &Directories, stored: session::Session) -> Self {
+    fn load_resumed(state_dir: &Directories, stored: session::HeldSession) -> Self {
         let settings = stored.settings();
         let mut messages = stored.display_messages();
         if let Some(partial) = stored.partial_notice() {
@@ -267,7 +267,7 @@ impl ChatScreen {
 
     /// The same screen when the service records: the session is read for
     /// its settings and messages and not written by this process.
-    fn load_resumed_reading(state_dir: &Directories, stored: &session::Session) -> Self {
+    fn load_resumed_reading(state_dir: &Directories, stored: &session::ReadSession) -> Self {
         let settings = stored.settings();
         let screen = Self::load_recording(
             state_dir,
