@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use super::{
     ApprovalReply, ApprovalRequest, ProposedAction, ResponseEvent, ToolCall, ToolDecision,
 };
-use crate::chat::transcript::{ChatMessage, ToolPayload, TranscriptRole};
+use crate::agent::message::{ChatMessage, ToolPayload, TranscriptRole};
 use crate::error::{Error, Result};
 use crate::tool_policy::grants::{SessionGrant, SessionGrants};
 use crate::tool_policy::{path_within, ActionPolicy, Verdict};

@@ -13,8 +13,8 @@ pub(super) mod responses;
 use std::io::Read;
 use std::sync::mpsc::Sender;
 
-use crate::chat::thinking::ThinkingLevel;
-use crate::chat::transcript::{ChatMessage, NativeReplay};
+use crate::agent::message::{ChatMessage, NativeReplay};
+use crate::agent::thinking::ThinkingLevel;
 use crate::error::{Error, Result};
 use crate::harness::{ModelMetadata, Protocol};
 

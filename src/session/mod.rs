@@ -24,8 +24,8 @@ use serde_json::{json, Map, Value};
 
 pub(crate) use store::{Session, Store};
 
-pub(crate) use crate::chat::transcript::ToolPayload;
-use crate::chat::transcript::{ChatMessage, NativeReplay, TranscriptRole};
+pub(crate) use crate::agent::ToolPayload;
+use crate::agent::{ChatMessage, NativeReplay, TranscriptRole};
 use crate::harness::Protocol;
 use crate::tools::ToolCall;
 

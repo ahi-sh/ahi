@@ -12,11 +12,11 @@ use std::time::{Duration, Instant};
 
 use super::broker::Admission;
 use super::{Failure, Observed, Outcome, Status, Usage, MAX_RESULT_TEXT_BYTES};
-use crate::chat::backend::{
+use crate::agent::backend::{
     Caller, ChatRequest, CompletionBackend, HttpBackend, ResponseEvent, Selection,
 };
-use crate::chat::thinking::ThinkingLevel;
-use crate::chat::transcript::{ChatMessage, ToolPayload, TranscriptRole};
+use crate::agent::message::{ChatMessage, ToolPayload, TranscriptRole};
+use crate::agent::ThinkingLevel;
 use crate::service::client::Client;
 use serde_json::{json, Value};
 
@@ -448,7 +448,7 @@ fn execute(
                 });
             }
             ResponseEvent::ToolApprovalRequested(request) => request.reply.send(vec![
-                    crate::chat::backend::ToolDecision::Unattended;
+                    crate::agent::backend::ToolDecision::Unattended;
                     request.calls.len()
                 ]),
             ResponseEvent::Completed => {

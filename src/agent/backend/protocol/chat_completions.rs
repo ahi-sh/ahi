@@ -8,9 +8,9 @@ use serde_json::{json, Value};
 
 use super::replay::Exchanges;
 use super::{emit, usage_event, RequestContext, StreamOutcome};
-use crate::chat::backend::sse::{SseError, SseReader};
-use crate::chat::backend::tool_call::{ToolCallAssembler, ToolCallDelta};
-use crate::chat::transcript::{ChatMessage, ToolPayload, TranscriptRole};
+use crate::agent::backend::sse::{SseError, SseReader};
+use crate::agent::backend::tool_call::{ToolCallAssembler, ToolCallDelta};
+use crate::agent::message::{ChatMessage, ToolPayload, TranscriptRole};
 use crate::error::{Error, Result};
 use crate::harness::{CompletionCompatibility, ModelMetadata};
 use crate::tools::ToolSchema;
@@ -182,7 +182,7 @@ enum FinishReason {
 
 pub(super) fn read_stream(
     reader: impl Read + Send + 'static,
-    sender: &Sender<crate::chat::backend::ResponseEvent>,
+    sender: &Sender<crate::agent::backend::ResponseEvent>,
     metadata: &ModelMetadata,
 ) -> Result<StreamOutcome> {
     let mut sse = SseReader::new(reader, false);
@@ -257,7 +257,7 @@ pub(super) fn read_stream(
                 text.push_str(&content);
                 emit(
                     sender,
-                    crate::chat::backend::ResponseEvent::TextDelta(content),
+                    crate::agent::backend::ResponseEvent::TextDelta(content),
                 )?;
             }
             if let Some(reason) = choice.finish_reason {

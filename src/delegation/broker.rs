@@ -103,7 +103,7 @@ pub(super) fn workspace_cap(
     mode: &ExecutionMode,
     policy: ActionPolicy,
 ) -> ServiceResult<ActionPolicy> {
-    let (now, workspace) = crate::chat::operator_authority(cwd, &dirs.state).map_err(denied)?;
+    let (now, workspace) = crate::agent::operator_authority(cwd, &dirs.state).map_err(denied)?;
     if !super::local::granted(&now, &workspace) {
         return Err(denied("workspace no longer authorizes local delegation"));
     }
@@ -254,7 +254,7 @@ pub(crate) fn admit(service: &Service, socket: &Path, r: Request) -> ServiceResu
     let (parent, policy, workspace, previous) = match &r.source {
         Source::Operator { cwd } => {
             let cwd = cwd.canonicalize().map_err(denied)?;
-            let (m, p) = crate::chat::operator_authority(&cwd, &dirs.state).map_err(denied)?;
+            let (m, p) = crate::agent::operator_authority(&cwd, &dirs.state).map_err(denied)?;
             (m, p, cwd, None)
         }
         Source::Parent { session, run } => {

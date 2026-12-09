@@ -27,12 +27,12 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use crate::chat::backend::{
+use crate::agent::backend::{
     ApprovalReply, Caller, ChatRequest, CompletionBackend, HttpBackend, ResponseEvent, Selection,
     ToolDecision,
 };
-use crate::chat::thinking::ThinkingLevel;
-use crate::chat::transcript::{ChatMessage, TranscriptRole};
+use crate::agent::message::{ChatMessage, TranscriptRole};
+use crate::agent::ThinkingLevel;
 use crate::directories::Directories;
 use crate::error::ErrorKind;
 use crate::session::recorder::Recorder;
@@ -333,13 +333,13 @@ impl Service {
         let (gateway, model) = match (gateway, model) {
             (Some(gateway), Some(model)) => (gateway.to_string(), model.to_string()),
             _ => {
-                let saved = crate::tui::saved_selection(&self.inner.state).ok_or_else(|| {
+                let saved = crate::agent::saved_selection(&self.inner.state).ok_or_else(|| {
                     ServiceError::new(
                         "config",
                         "no model named and none selected on this host; run `ahi tui` once or name gateway and model",
                     )
                 })?;
-                let selection = crate::chat::backend::parse_selection(&saved);
+                let selection = crate::agent::backend::parse_selection(&saved);
                 (selection.gateway, selection.model)
             }
         };
@@ -556,7 +556,7 @@ impl Service {
                 )
             })?;
         if let Some(tools) = &request.tools {
-            crate::chat::check_actions_file(tools)
+            crate::agent::check_actions_file(tools)
                 .map_err(|err| ServiceError::new("policy", err.to_string()))?;
             if tools
                 .canonicalize()

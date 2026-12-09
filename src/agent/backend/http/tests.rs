@@ -1,11 +1,11 @@
 use super::*;
-use crate::chat::backend::parse_selection;
-use crate::chat::backend::sse::FRAME_CAP;
+use crate::agent::backend::parse_selection;
+use crate::agent::backend::sse::FRAME_CAP;
 // `Caller` is used by the Unix-only cancel tests.
 #[cfg_attr(not(unix), allow(unused_imports))]
-use crate::chat::backend::{Caller, ProposedAction, ToolDecision};
-use crate::chat::thinking::ThinkingLevel;
-use crate::chat::transcript::ChatMessage;
+use crate::agent::backend::{Caller, ProposedAction, ToolDecision};
+use crate::agent::message::ChatMessage;
+use crate::agent::thinking::ThinkingLevel;
 use crate::error::ErrorKind;
 use crate::harness::{ModelMetadata, Protocol};
 use crate::tools::ToolCall;
@@ -2617,7 +2617,7 @@ fn measure_parallel_read_batch() {
             for result in results {
                 assert_eq!(
                     result.role,
-                    crate::chat::transcript::TranscriptRole::Tool { exit_code: 0 }
+                    crate::agent::message::TranscriptRole::Tool { exit_code: 0 }
                 );
                 duration += result.elapsed.unwrap();
             }

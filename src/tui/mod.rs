@@ -58,7 +58,7 @@ pub fn run(
     let actions =
         match actions {
             Some(path) => {
-                chat::check_actions_file(path)?;
+                crate::agent::check_actions_file(path)?;
                 Some(path.canonicalize().map_err(|err| {
                     Error::new(format!("cannot resolve {}: {err}", path.display()))
                 })?)
@@ -1035,14 +1035,6 @@ fn pick_loop(
         Some(selection) => PickerOutcome::Selected(selection),
         None => outcome,
     })
-}
-
-/// The model the picker last saved on this host (`<state>/selection`), as
-/// `gateway/model`, if any.
-pub(crate) fn saved_selection(state: &Directories) -> Option<String> {
-    let text = std::fs::read_to_string(state.state.join("selection")).ok()?;
-    let line = text.trim();
-    (!line.is_empty() && line.contains('/')).then(|| line.to_string())
 }
 
 /// Commit the new registry only after the complete local load succeeds.

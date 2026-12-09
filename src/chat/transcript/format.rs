@@ -643,7 +643,7 @@ fn read_rows<'a>(
     let data = begin
         ..begin
             .saturating_add(body)
-            .min(crate::chat::backend::PREVIEW_LINES);
+            .min(crate::agent::backend::PREVIEW_LINES);
     let digits = first
         .saturating_add(data.len().saturating_sub(1))
         .to_string()

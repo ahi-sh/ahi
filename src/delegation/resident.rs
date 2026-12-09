@@ -219,7 +219,7 @@ pub(super) fn follow(
     let (current, policy, frozen) = if let Some(p) = parent {
         (p.mode, p.current, Some(p.frozen))
     } else {
-        let (m, p) = crate::chat::operator_authority(cwd, &dirs.state).map_err(denied)?;
+        let (m, p) = crate::agent::operator_authority(cwd, &dirs.state).map_err(denied)?;
         (m, p, None)
     };
     let (mode, new) = restrict(

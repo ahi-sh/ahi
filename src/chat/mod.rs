@@ -7,7 +7,7 @@
 
 pub(crate) mod appearance;
 mod approval;
-pub(crate) mod backend;
+pub(crate) use crate::agent::backend;
 mod command;
 mod header;
 pub(crate) mod input;
@@ -15,19 +15,6 @@ mod input_history;
 mod key_binding;
 mod location;
 mod mode;
-
-pub(crate) fn operator_authority(
-    root: &std::path::Path,
-    state: &std::path::Path,
-) -> crate::error::Result<(
-    crate::tool_policy::ExecutionMode,
-    crate::tool_policy::ActionPolicy,
-)> {
-    let installed = crate::tool_policy::load(root, &crate::tools::BUILTIN)?;
-    let mode = mode::Modes::from_installed(root, state, installed.as_ref()).selected;
-    let policy = crate::tool_policy::ActionPolicy::from_installed(installed, &mode)?;
-    Ok((mode, policy))
-}
 mod open;
 mod preferences;
 mod program_resume;
@@ -2230,12 +2217,6 @@ impl ChatScreen {
             self.transcript_height,
         );
     }
-}
-
-/// Validate an explicit `--tools` policy file before any screen opens, so
-/// a typo fails at startup instead of on every chat turn.
-pub(crate) fn check_actions_file(path: &Path) -> Result<()> {
-    crate::tool_policy::load_file(path, &crate::tools::BUILTIN).map(drop)
 }
 
 /// Run the chat screen until the operator exits or asks for the model picker.

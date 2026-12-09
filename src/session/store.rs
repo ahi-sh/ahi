@@ -13,7 +13,7 @@ use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use super::{valid_id, Entry, Header, Kind, Role, Settings, Status, StoreError, StoredMessage};
-use crate::chat::transcript::ChatMessage;
+use crate::agent::ChatMessage;
 use crate::directories::Directories;
 use crate::harness::Protocol;
 

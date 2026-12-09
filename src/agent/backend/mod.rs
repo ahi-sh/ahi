@@ -20,8 +20,8 @@ pub(crate) use http::HttpBackend;
 #[allow(unused_imports)]
 pub(crate) use tool_loop::{Caller, PREVIEW_LINES};
 
+use super::message::ChatMessage;
 use super::thinking::ThinkingLevel;
-use super::transcript::ChatMessage;
 use crate::error::ErrorKind;
 
 /// Gateway and model, already split on the first slash of a selection.
@@ -72,7 +72,7 @@ pub(crate) enum ResponseEvent {
     /// `native` is the provider's own output the screen stores for replay.
     ToolCallsRequested {
         calls: Vec<ToolCall>,
-        native: Option<super::transcript::NativeReplay>,
+        native: Option<super::message::NativeReplay>,
     },
     Usage {
         input_tokens: u64,

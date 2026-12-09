@@ -20,8 +20,8 @@ const CHECKPOINT_BYTES: usize = 8 * 1024;
 use serde_json::json;
 
 use super::{Header, Kind, Role, Session, Status, Store, StoredMessage, Turn};
-use crate::chat::backend::Selection;
-use crate::chat::transcript::{NativeReplay, ToolPayload};
+use crate::agent::backend::Selection;
+use crate::agent::{NativeReplay, ToolPayload};
 use crate::tools::ToolCall;
 
 pub(crate) struct Recorder {

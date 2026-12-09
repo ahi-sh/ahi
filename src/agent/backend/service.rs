@@ -23,7 +23,7 @@ use super::{
     ApprovalReply, ApprovalRequest, ChatRequest, CompletionBackend, ProposedAction, ResponseEvent,
     ToolDecision,
 };
-use crate::chat::transcript::TranscriptRole;
+use crate::agent::message::TranscriptRole;
 use crate::error::ErrorKind;
 use crate::service::client::Client;
 use crate::service::{Event, TurnRequest};
@@ -586,11 +586,11 @@ fn entry_event(entry: &Value) -> Option<Vec<ResponseEvent>> {
     match (message.role, message.tool) {
         (
             crate::session::Role::Assistant,
-            Some(crate::chat::transcript::ToolPayload::Calls { calls, native }),
+            Some(crate::agent::message::ToolPayload::Calls { calls, native }),
         ) => Some(vec![ResponseEvent::ToolCallsRequested { calls, native }]),
         (
             crate::session::Role::Tool { exit_code },
-            Some(crate::chat::transcript::ToolPayload::Result {
+            Some(crate::agent::message::ToolPayload::Result {
                 call_id,
                 name,
                 content,
@@ -615,7 +615,7 @@ fn entry_event(entry: &Value) -> Option<Vec<ResponseEvent>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::chat::transcript::ChatMessage;
+    use crate::agent::message::ChatMessage;
     use crate::directories::Directories;
     use std::fs;
     use std::io::{BufRead, BufReader, Read, Write};
@@ -680,7 +680,7 @@ mod tests {
             mode: Default::default(),
             skills: Vec::new(),
             selection: super::super::parse_selection("local/vendor/model"),
-            thinking: crate::chat::thinking::ThinkingLevel::Off,
+            thinking: crate::agent::thinking::ThinkingLevel::Off,
             messages: vec![ChatMessage::new(TranscriptRole::Operator, prompt)],
         }
     }
@@ -819,7 +819,7 @@ mod tests {
         );
         assert!(matches!(
             &replayed.tool,
-            Some(crate::chat::transcript::ToolPayload::Result { content, .. })
+            Some(crate::agent::message::ToolPayload::Result { content, .. })
                 if content == "[lines 1-1 of 1]\n1 | 1 | source text\n"
         ));
         assert_eq!(
@@ -835,7 +835,7 @@ mod tests {
         backend.reset();
         assert_eq!(backend.session_id(), None);
         let mut changed = request("new");
-        changed.thinking = crate::chat::thinking::ThinkingLevel::High;
+        changed.thinking = crate::agent::thinking::ThinkingLevel::High;
         let receiver = backend.submit(changed);
         assert_eq!(collect(&receiver, |_| {}), ["text fresh", "Completed"]);
         let second = backend.session_id().unwrap().to_owned();
@@ -852,7 +852,7 @@ mod tests {
             Client::open(&reconnect_state, None, true).map_err(|err| err.message)
         }));
         let mut again = request("again");
-        again.thinking = crate::chat::thinking::ThinkingLevel::High;
+        again.thinking = crate::agent::thinking::ThinkingLevel::High;
         let receiver = backend.submit(again);
         assert_eq!(collect(&receiver, |_| {}), ["text back", "Completed"]);
         assert_eq!(backend.session.as_deref(), Some(second.as_str()));

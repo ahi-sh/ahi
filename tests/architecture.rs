@@ -17,23 +17,12 @@ use proc_macro2::{Delimiter, TokenTree};
 use syn::spanned::Spanned;
 use syn::{Attribute, Item, Meta};
 
-/// Existing cross-boundary edges slated for removal during the #98 migration
-/// (see `docs/MODULE_STRUCTURE.md`). Every entry is `(repo_relative_path, target_mod)`.
-const KNOWN_MIGRATION_DEBT: &[(&str, &str)] = &[
-    // Rule 1 / Rule 4: backend, runtime, and session modules must not import `chat` or `tui`.
-    ("src/delegation/broker.rs", "chat"),
-    ("src/delegation/mod.rs", "chat"),
-    ("src/delegation/resident.rs", "chat"),
-    ("src/delegation/worker.rs", "chat"),
-    ("src/exec.rs", "chat"),
-    ("src/service/mod.rs", "chat"),
-    ("src/service/mod.rs", "tui"),
-    ("src/session/mod.rs", "chat"),
-    ("src/session/recorder.rs", "chat"),
-    ("src/session/store.rs", "chat"),
-];
+/// Tracked cross-boundary migration debt (currently empty — all 27 Phase-1
+/// edges have been resolved). Do not add entries here; fix violations directly.
+const KNOWN_MIGRATION_DEBT: &[(&str, &str)] = &[];
 
 const NON_UI_MODULES: &[&str] = &[
+    "agent",
     "delegation",
     "dev",
     "directories",

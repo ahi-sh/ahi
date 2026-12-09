@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use super::protocol::{self, RequestContext, StreamOutcome};
 use super::tool_loop::{Caller, ToolRuntime, TurnContext};
 use super::{ChatRequest, CompletionBackend, ResponseEvent};
-use crate::chat::transcript::{ChatMessage, ToolPayload, TranscriptRole};
+use crate::agent::message::{ChatMessage, ToolPayload, TranscriptRole};
 use crate::directories::Directories;
 use crate::error::{Error, ErrorKind, Result};
 use crate::harness::{CompletionConnection, CompletionTransport, Credential, Protocol};

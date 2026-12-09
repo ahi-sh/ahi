@@ -5,7 +5,7 @@
 //! assistant message that requested it. A turn that failed between a request
 //! and its results therefore never produces an invalid follow-up request.
 
-use crate::chat::transcript::{ChatMessage, ToolPayload, TranscriptRole};
+use crate::agent::message::{ChatMessage, ToolPayload, TranscriptRole};
 
 /// Fixed-size bit set over message indexes.
 struct BitSet(Vec<u64>);

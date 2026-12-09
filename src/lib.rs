@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
+pub(crate) mod agent;
 pub mod chat;
 pub mod cli;
 mod clipboard;

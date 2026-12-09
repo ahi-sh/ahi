@@ -11,11 +11,11 @@ use serde_json::{json, Value};
 
 use super::replay::Exchanges;
 use super::{emit, usage_event, RequestContext, StreamOutcome};
-use crate::chat::backend::sse::{SseError, SseReader};
-use crate::chat::backend::tool_call::ToolCallAssembler;
-use crate::chat::backend::ResponseEvent;
-use crate::chat::thinking::ThinkingLevel;
-use crate::chat::transcript::{ChatMessage, NativeReplay, ToolPayload, TranscriptRole};
+use crate::agent::backend::sse::{SseError, SseReader};
+use crate::agent::backend::tool_call::ToolCallAssembler;
+use crate::agent::backend::ResponseEvent;
+use crate::agent::message::{ChatMessage, NativeReplay, ToolPayload, TranscriptRole};
+use crate::agent::thinking::ThinkingLevel;
 use crate::error::{Error, Result};
 use crate::harness::{ModelMetadata, Protocol, ThinkingMode};
 use crate::tools::ToolSchema;
