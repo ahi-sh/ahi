@@ -30,7 +30,7 @@ impl ChatScreen {
             "No pending prompts to send."
         } else if self.prompt_queue_held || self.resend_available {
             if self.queue_view.is_some() {
-                if self.response_in_progress {
+                if self.turn.is_active() {
                     "Paused: active turn continues."
                 } else {
                     "Paused: pending prompts will wait."
@@ -38,7 +38,7 @@ impl ChatScreen {
             } else {
                 "Paused: Alt+Q, then r to resume."
             }
-        } else if self.response_in_progress {
+        } else if self.turn.is_active() {
             if self.queue_view.is_some() {
                 "Next: turn ends and panel closes."
             } else {

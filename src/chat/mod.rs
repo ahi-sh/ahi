@@ -101,10 +101,7 @@ struct ChatScreen {
     location_directory: String,
     location_git: Option<location::GitStatus>,
     meters: SessionMeters,
-    response_in_progress: bool,
-    receiver: Option<Receiver<ResponseEvent>>,
-    streaming_reply: Option<usize>,
-    approval: Option<approval::PendingApproval>,
+    turn: TurnState,
     scroll_navigation: scroll_navigation::ScrollNavigation,
     mouse_capture: bool,
     settings_menu: CommandMenu,
@@ -127,10 +124,6 @@ struct ChatScreen {
     location_dirty: bool,
     /// A Git status probe in flight on its own thread; the UI never waits on it.
     location_receiver: Option<Receiver<(String, Option<location::GitStatus>)>>,
-    /// The backend is between connection attempts: (next attempt, of).
-    reconnecting: Option<(u8, u8)>,
-    /// Call id, transient transcript row, and raw prefix (UTF-8 may split between reads).
-    live_command: Option<(String, usize, Vec<u8>)>,
     expanded_tools: bool,
     /// The last turn failed before the gateway was reached, so Enter on a
     /// blank input sends the same transcript again.
@@ -138,8 +131,6 @@ struct ChatScreen {
     turn_skills: Vec<String>,
     preferences: preferences::Preferences,
     appearance: appearance::Appearance,
-    /// Set on send, cleared at the turn's end; drives the activity counter.
-    turn_started: Option<Instant>,
     /// Prompts submitted while a turn was streaming, oldest first. Each
     /// becomes its own turn when the current one ends cleanly.
     prompt_queue: VecDeque<QueuedPrompt>,
@@ -159,6 +150,102 @@ struct ChatScreen {
     /// `--tools <file>`, when given, for showing skill policy; otherwise the
     /// working directory's `ahi.tools.yaml`.
     actions_file: Option<std::path::PathBuf>,
+}
+
+/// Active turn lifecycle on the chat screen. All in-flight turn resources live
+/// inside `Active` so an idle screen can never retain stale turn state.
+enum TurnState {
+    Idle,
+    Active(Box<ActiveTurn>),
+}
+
+struct ActiveTurn {
+    receiver: Option<Receiver<ResponseEvent>>,
+    /// Set for real submitted turns; `None` only when tests drive `apply_event`
+    /// directly without submitting a turn.
+    started: Option<Instant>,
+    streaming_reply: Option<usize>,
+    approval: Option<approval::PendingApproval>,
+    /// The backend is between connection attempts: (next attempt, of).
+    reconnecting: Option<(u8, u8)>,
+    /// Call id, transient transcript row, and raw prefix (UTF-8 may split between reads).
+    live_command: Option<(String, usize, Vec<u8>)>,
+}
+
+impl TurnState {
+    fn start(receiver: Receiver<ResponseEvent>) -> Self {
+        Self::Active(Box::new(ActiveTurn {
+            receiver: Some(receiver),
+            started: Some(Instant::now()),
+            streaming_reply: None,
+            approval: None,
+            reconnecting: None,
+            live_command: None,
+        }))
+    }
+
+    fn is_active(&self) -> bool {
+        matches!(self, Self::Active(_))
+    }
+
+    fn active(&self) -> Option<&ActiveTurn> {
+        match self {
+            Self::Idle => None,
+            Self::Active(turn) => Some(turn),
+        }
+    }
+
+    fn active_mut(&mut self) -> Option<&mut ActiveTurn> {
+        match self {
+            Self::Idle => None,
+            Self::Active(turn) => Some(turn),
+        }
+    }
+
+    fn ensure_active(&mut self) -> &mut ActiveTurn {
+        if matches!(self, Self::Idle) {
+            *self = Self::Active(Box::new(ActiveTurn {
+                receiver: None,
+                started: None,
+                streaming_reply: None,
+                approval: None,
+                reconnecting: None,
+                live_command: None,
+            }));
+        }
+        match self {
+            Self::Active(turn) => turn,
+            Self::Idle => unreachable!("just initialized Active"),
+        }
+    }
+
+    fn finish(&mut self) -> Option<Box<ActiveTurn>> {
+        match std::mem::replace(self, Self::Idle) {
+            Self::Idle => None,
+            Self::Active(turn) => Some(turn),
+        }
+    }
+
+    fn has_approval(&self) -> bool {
+        self.active().is_some_and(|turn| turn.approval.is_some())
+    }
+
+    fn approval(&self) -> Option<&approval::PendingApproval> {
+        self.active().and_then(|turn| turn.approval.as_ref())
+    }
+
+    fn streaming_reply(&self) -> Option<usize> {
+        self.active().and_then(|turn| turn.streaming_reply)
+    }
+
+    #[cfg(test)]
+    fn set_active_for_test(&mut self, active: bool) {
+        if active {
+            let _ = self.ensure_active();
+        } else {
+            *self = Self::Idle;
+        }
+    }
 }
 
 const TOOL_MARKUP_NOTICE: &str =
@@ -312,7 +399,6 @@ impl ChatScreen {
             actions_file: None,
             preferences: preferences::read(state_dir),
             appearance: appearance::Appearance::DEFAULT,
-            turn_started: None,
             workspace_root: std::env::current_dir().unwrap_or_default(),
             click_origin: None,
             copy_label: "Selection copied",
@@ -327,10 +413,7 @@ impl ChatScreen {
             location_directory: String::new(),
             location_git: None,
             meters: SessionMeters::default(),
-            response_in_progress: false,
-            receiver: None,
-            streaming_reply: None,
-            approval: None,
+            turn: TurnState::Idle,
             scroll_navigation: scroll_navigation::ScrollNavigation::default(),
             mouse_capture: true,
             settings_menu: CommandMenu::default(),
@@ -349,8 +432,6 @@ impl ChatScreen {
             dirty: transcript::render::Dirty::From(0),
             location_dirty: false,
             location_receiver: None,
-            reconnecting: None,
-            live_command: None,
             expanded_tools: false,
             resend_available: false,
             turn_skills: Vec::new(),
@@ -483,7 +564,7 @@ impl ChatScreen {
             exists: &exists,
             appearance: &self.appearance,
         };
-        let hidden = self.streaming_reply.filter(|_| !self.expanded_tools);
+        let hidden = self.turn.streaming_reply().filter(|_| !self.expanded_tools);
         self.layout.set_hidden(hidden, &mut self.dirty);
         self.layout.sync(
             &self.messages,
@@ -577,7 +658,7 @@ impl ChatScreen {
 
     #[cfg(test)]
     fn response_in_progress(&self) -> bool {
-        self.response_in_progress
+        self.turn.is_active()
     }
 
     #[cfg(test)]
@@ -715,7 +796,7 @@ impl ChatScreen {
             }
             // Approval keys apply only while the input is blank, so a draft or
             // `/quit` can still be typed; submission waits for the turn anyway.
-            Event::Key(key) if self.approval.is_some() && self.input.is_blank() => {
+            Event::Key(key) if self.turn.has_approval() && self.input.is_blank() => {
                 match key_binding::translate_approval(key) {
                     Some(answer) => {
                         self.answer_approval(answer);
@@ -829,7 +910,7 @@ impl ChatScreen {
                         .settings_menu
                         .chosen(&text, CommandContext::Chat)
                         .expect("matched command");
-                    if self.response_in_progress
+                    if self.turn.is_active()
                         && !matches!(
                             command::parse(command),
                             ParsedCommand::Exit | ParsedCommand::Mode | ParsedCommand::RevokeTrust
@@ -859,8 +940,8 @@ impl ChatScreen {
             KeyAction::Cancel => {
                 // A selection or a pending approval owns Esc first; with
                 // neither, Esc stops the streaming response.
-                if self.response_in_progress
-                    && self.approval.is_none()
+                if self.turn.is_active()
+                    && !self.turn.has_approval()
                     && self.text_selection.is_empty()
                 {
                     self.cancel_response(backend);
@@ -1193,24 +1274,25 @@ impl ChatScreen {
     }
 
     fn poll_backend(&mut self) {
-        if let Some(receiver) = self.receiver.take() {
+        if let Some(receiver) = self.turn.active_mut().and_then(|turn| turn.receiver.take()) {
             loop {
                 match receiver.try_recv() {
                     Ok(event) => {
                         let finished = self.apply_event(event);
                         if finished {
-                            self.response_in_progress = false;
+                            self.turn = TurnState::Idle;
                             break;
                         }
                     }
                     Err(TryRecvError::Empty) => {
-                        self.receiver = Some(receiver);
+                        if let Some(turn) = self.turn.active_mut() {
+                            turn.receiver = Some(receiver);
+                        }
                         break;
                     }
                     Err(TryRecvError::Disconnected) => {
                         self.prompt_queue_held = true;
-                        self.response_in_progress = false;
-                        self.streaming_reply = None;
+                        self.turn = TurnState::Idle;
                         break;
                     }
                 }
@@ -1224,11 +1306,7 @@ impl ChatScreen {
     /// records, admits under the current mode, and reports like a typed one.
     /// Failure or cancellation holds pending work until explicit resume.
     fn drain_prompt_queue(&mut self, backend: &mut dyn CompletionBackend) {
-        if self.response_in_progress
-            || self.approval.is_some()
-            || self.queue_view.is_some()
-            || self.modes.dialog.is_some()
-        {
+        if self.turn.is_active() || self.queue_view.is_some() || self.modes.dialog.is_some() {
             return;
         }
         if self.prompt_queue.is_empty() {
@@ -1349,7 +1427,7 @@ impl ChatScreen {
             } else {
                 format!("{mode} · h/j/k/l w/b move · v/V select · y yank · Esc exits ")
             }
-        } else if let Some(pending) = &self.approval {
+        } else if let Some(pending) = self.turn.approval() {
             // Approval keys apply only to a blank input; say so instead of
             // advertising keys that would edit the draft.
             if self.input.is_blank() {
@@ -1357,16 +1435,16 @@ impl ChatScreen {
             } else {
                 "Tool approval waiting: clear the draft (Ctrl+C) to answer ".to_string()
             }
-        } else if self.response_in_progress {
+        } else if let Some(active) = self.turn.active() {
             activity_style = transcript::theme::dim();
             let spinner = SPINNER[self.spinner_frame % SPINNER.len()];
-            let verb = match self.reconnecting {
+            let verb = match active.reconnecting {
                 Some((attempt, attempts)) => format!("Reconnecting {attempt}/{attempts}"),
-                None if self.live_command.is_some() => "Running command".to_string(),
+                None if active.live_command.is_some() => "Running command".to_string(),
                 None => "Thinking...".to_string(),
             };
-            let clock = self
-                .turn_started
+            let clock = active
+                .started
                 .map(|started| format!(" · {}", transcript::theme::duration(started.elapsed())))
                 .unwrap_or_default();
             if chunks[1].width < 12 {
@@ -1540,12 +1618,12 @@ impl ChatScreen {
         // Slash commands keep their local behavior below.
         let text = self.input.contents();
         if text.trim().is_empty() {
-            if !self.response_in_progress && self.resend_available {
+            if !self.turn.is_active() && self.resend_available {
                 self.send_transcript(backend);
             }
             return Ok(ScreenAction::Continue);
         }
-        if self.response_in_progress
+        if self.turn.is_active()
             || (!self.prompt_queue.is_empty() && !text.trim_start().starts_with('/'))
         {
             if text.trim_start().starts_with('/') {
@@ -1624,18 +1702,14 @@ impl ChatScreen {
         };
         self.meters.context_tokens = None;
         self.meters.context_window = None;
-        self.receiver = Some(backend.submit(request));
-        self.response_in_progress = true;
-        self.live_command = None;
-        self.streaming_reply = None;
-        self.turn_started = Some(Instant::now());
+        self.turn = TurnState::start(backend.submit(request));
         self.report_status(crate::osc7501::State::Working, "");
     }
 
     /// The footer row that closes a turn: `done in 12s · 14:02`. A notice
     /// with `elapsed` set is what the formatter right-aligns and dims.
     fn push_turn_footer(&mut self, verb: &str) {
-        let Some(started) = self.turn_started.take() else {
+        let Some(started) = self.turn.active_mut().and_then(|turn| turn.started.take()) else {
             return;
         };
         let elapsed = started.elapsed();
@@ -1703,7 +1777,7 @@ impl ChatScreen {
             ParsedCommand::Clear => {
                 // Enter waits for the turn, so this is defensive: a cleared
                 // transcript must never leave a worker streaming into it.
-                if self.response_in_progress {
+                if self.turn.is_active() {
                     backend.cancel();
                     self.recorder.cancel_turn();
                 }
@@ -1711,16 +1785,12 @@ impl ChatScreen {
                 self.input_history = Default::default();
                 self.input.clear();
                 backend.reset();
-                self.live_command = None;
                 self.messages.clear();
                 self.dirty = transcript::render::Dirty::From(0);
                 self.text_selection.clear();
                 self.meters.clear_counts();
                 self.scroll_from_bottom = 0;
-                self.receiver = None;
-                self.approval = None;
-                self.response_in_progress = false;
-                self.streaming_reply = None;
+                self.turn = TurnState::Idle;
                 self.resend_available = false;
                 self.prompt_queue.clear();
                 self.prompt_queue_held = false;
@@ -1822,11 +1892,13 @@ impl ChatScreen {
         // Count wrapped rows, not newlines: streamed text can soft-wrap too.
         let previous_rows = (self.scroll_from_bottom > 0).then(|| self.row_count());
         if !matches!(event, ResponseEvent::Reconnecting { .. }) {
-            self.reconnecting = None;
+            if let Some(active) = self.turn.active_mut() {
+                active.reconnecting = None;
+            }
         }
         let finished = match event {
             ResponseEvent::Reconnecting { attempt, attempts } => {
-                self.reconnecting = Some((attempt, attempts));
+                self.turn.ensure_active().reconnecting = Some((attempt, attempts));
                 false
             }
             ResponseEvent::TextDelta(text) => {
@@ -1852,7 +1924,9 @@ impl ChatScreen {
                 self.report_status(crate::osc7501::State::Working, &names.join(", "));
                 self.messages[index].tool = Some(ToolPayload::Calls { calls, native });
                 self.mark_dirty(index);
-                self.streaming_reply = None;
+                if let Some(active) = self.turn.active_mut() {
+                    active.streaming_reply = None;
+                }
                 false
             }
             ResponseEvent::ToolApprovalRequested(request) => {
@@ -1871,8 +1945,9 @@ impl ChatScreen {
                 self.messages[pending.notice_index].text = pending.prompt();
                 self.mark_dirty(pending.notice_index);
                 // Replacing an unanswered approval drops its reply: a denial.
-                self.approval = Some(pending);
-                self.streaming_reply = None;
+                let active = self.turn.ensure_active();
+                active.approval = Some(pending);
+                active.streaming_reply = None;
                 false
             }
             ResponseEvent::Usage {
@@ -1896,27 +1971,32 @@ impl ChatScreen {
             ResponseEvent::CommandStarted { call_id } => {
                 let index = self.messages.len();
                 self.push_notice("Running command …".into());
-                self.live_command = Some((call_id.clone(), index, Vec::new()));
+                self.turn.ensure_active().live_command = Some((call_id.clone(), index, Vec::new()));
                 self.recorder.command_started(call_id);
                 self.report_status(crate::osc7501::State::Working, "running command");
                 false
             }
             ResponseEvent::CommandStdout { call_id, bytes } => {
-                if let Some((id, row, prefix)) = &mut self.live_command {
-                    if id == &call_id {
+                let update = self
+                    .turn
+                    .active_mut()
+                    .and_then(|active| active.live_command.as_mut())
+                    .filter(|(id, _, _)| id == &call_id)
+                    .map(|(_, row, prefix)| {
                         let room = (32usize * 1024).saturating_sub(prefix.len());
                         prefix.extend_from_slice(&bytes[..room.min(bytes.len())]);
                         let text: String = String::from_utf8_lossy(prefix)
                             .chars()
                             .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
                             .collect();
-                        let index = *row;
-                        if !self.is_live_command_row(index) {
-                            return false;
-                        }
-                        self.messages[index].text = format!("Running command · stdout\n{text}");
-                        self.mark_dirty(index);
+                        (*row, text)
+                    });
+                if let Some((index, text)) = update {
+                    if !self.is_live_command_row(index) {
+                        return false;
                     }
+                    self.messages[index].text = format!("Running command · stdout\n{text}");
+                    self.mark_dirty(index);
                 }
                 false
             }
@@ -1937,8 +2017,9 @@ impl ChatScreen {
                 record,
             } => {
                 let replace = self
-                    .live_command
-                    .take()
+                    .turn
+                    .active_mut()
+                    .and_then(|active| active.live_command.take())
                     .filter(|(id, _, _)| id == &call_id)
                     .map(|(_, row, _)| row);
                 let presentation = ahi_durable::ToolPresentation::new(detail, elapsed);
@@ -1967,14 +2048,19 @@ impl ChatScreen {
                 } else {
                     self.push_message(message);
                 }
-                self.streaming_reply = None;
+                if let Some(active) = self.turn.active_mut() {
+                    active.streaming_reply = None;
+                }
                 false
             }
             ResponseEvent::Completed => {
-                self.approval = None;
+                if let Some(active) = self.turn.active_mut() {
+                    active.approval = None;
+                }
                 self.recorder.end_turn();
                 let answer = self
-                    .streaming_reply
+                    .turn
+                    .streaming_reply()
                     .map_or("", |i| self.messages[i].text.as_str());
                 self.report_status(crate::osc7501::State::Done, answer);
                 // Diagnose the current completed reply only. Quoted markup is
@@ -1994,7 +2080,9 @@ impl ChatScreen {
             }
             ResponseEvent::Failed { message, kind } => {
                 self.interrupt_command();
-                self.approval = None;
+                if let Some(active) = self.turn.active_mut() {
+                    active.approval = None;
+                }
                 // A failed turn must not fire the next queued prompt: the
                 // failure may be ambiguous and the effects unverified.
                 self.prompt_queue_held = true;
@@ -2027,12 +2115,11 @@ impl ChatScreen {
                     &format!("{kind:?}").to_ascii_lowercase(),
                 );
                 self.push_alert(message);
-                self.turn_started = None;
                 true
             }
         };
         if finished {
-            self.streaming_reply = None;
+            self.turn = TurnState::Idle;
         }
         if let Some(previous_rows) = previous_rows {
             let current_rows = self.row_count();
@@ -2056,12 +2143,12 @@ impl ChatScreen {
     }
 
     fn streaming_message(&mut self) -> usize {
-        if let Some(index) = self.streaming_reply {
+        if let Some(index) = self.turn.streaming_reply() {
             return index;
         }
         let index = self.messages.len();
         self.push_message(ChatMessage::new(TranscriptRole::Assistant, ""));
-        self.streaming_reply = Some(index);
+        self.turn.ensure_active().streaming_reply = Some(index);
         index
     }
 
@@ -2074,16 +2161,19 @@ impl ChatScreen {
     }
 
     fn close_active_turn(&mut self, backend: &mut dyn CompletionBackend) -> Result<()> {
-        if !self.response_in_progress {
+        if !self.turn.is_active() {
             return Ok(());
         }
         backend.cancel_on_exit().map_err(Error::new)?;
-        self.approval = None;
+        let receiver = self.turn.active_mut().and_then(|active| {
+            active.approval = None;
+            active.receiver.take()
+        });
         if backend.session_id().is_none() {
             // The standalone recorder owns this turn. Give a running command
             // time to stop and record its result; never hang on a silent SSE read.
             let deadline = Instant::now() + crate::service::CANCEL_GRACE;
-            if let Some(receiver) = self.receiver.take() {
+            if let Some(receiver) = receiver {
                 while Instant::now() < deadline {
                     match receiver.recv_timeout(deadline.saturating_duration_since(Instant::now()))
                     {
@@ -2104,6 +2194,7 @@ impl ChatScreen {
                 return Err(Error::new(err));
             }
         }
+        self.turn = TurnState::Idle;
         Ok(())
     }
 
@@ -2122,8 +2213,9 @@ impl ChatScreen {
 
     fn interrupt_command(&mut self) {
         if let Some((_, row, _)) = self
-            .live_command
-            .take()
+            .turn
+            .active_mut()
+            .and_then(|active| active.live_command.take())
             .filter(|(_, row, _)| self.is_live_command_row(*row))
         {
             self.messages[row].text =
@@ -2140,12 +2232,9 @@ impl ChatScreen {
         backend.cancel();
         self.recorder.cancel_turn();
         self.modes.active = None;
-        self.receiver = None;
-        self.response_in_progress = false;
-        self.approval = None;
-        // The alert below says what happened; no footer row for a cancel.
-        self.turn_started = None;
-        let kept = self.streaming_reply.take().is_some_and(|index| {
+        // Drops receiver, approval, reconnect counter, live command, and start time atomically.
+        let streaming_reply = self.turn.finish().and_then(|active| active.streaming_reply);
+        let kept = streaming_reply.is_some_and(|index| {
             if self.messages[index].text.is_empty() {
                 self.messages.remove(index);
                 self.mark_dirty(index);
@@ -2170,7 +2259,11 @@ impl ChatScreen {
     }
 
     fn answer_approval(&mut self, answer: approval::ApprovalKey) {
-        let Some(pending) = self.approval.as_mut() else {
+        let Some(pending) = self
+            .turn
+            .active_mut()
+            .and_then(|active| active.approval.as_mut())
+        else {
             return;
         };
         let complete = pending.apply(answer);
@@ -2181,7 +2274,11 @@ impl ChatScreen {
         }
         self.mark_dirty(notice_index);
         if complete {
-            if let Some(pending) = self.approval.take() {
+            if let Some(pending) = self
+                .turn
+                .active_mut()
+                .and_then(|active| active.approval.take())
+            {
                 pending.finish();
             }
             self.report_status(crate::osc7501::State::Working, "");
@@ -2589,7 +2686,11 @@ mod tests {
             .unwrap();
         screen.poll_backend();
         assert!(!screen.response_in_progress());
-        assert!(screen.reconnecting.is_none());
+        assert!(screen
+            .turn
+            .active()
+            .and_then(|active| active.reconnecting)
+            .is_none());
         assert!(screen.resend_available);
         assert_eq!(
             screen.messages().last().unwrap().role,
@@ -2729,7 +2830,11 @@ mod tests {
             .unwrap();
         assert_eq!(backend.cancels, 1);
         assert!(!screen.response_in_progress());
-        assert!(screen.receiver.is_none());
+        assert!(screen
+            .turn
+            .active()
+            .and_then(|active| active.receiver.as_ref())
+            .is_none());
         let roles: Vec<_> = screen.messages().iter().map(|m| m.role).collect();
         assert_eq!(
             roles,
@@ -2857,8 +2962,10 @@ mod tests {
         screen.apply_event(ResponseEvent::TextDelta("there".into()));
         screen.apply_event(ResponseEvent::Completed);
         // The poll loop clears these when it sees the final event.
-        screen.response_in_progress = false;
-        screen.receiver = None;
+        screen.turn.set_active_for_test(false);
+        if let Some(active) = screen.turn.active_mut() {
+            active.receiver = None;
+        }
 
         // A cancelled turn keeps its partial reply on a closed branch.
         screen.set_input_text("again");
@@ -2914,8 +3021,10 @@ mod tests {
         screen.set_input_text("third");
         press(&mut screen, &mut backend, crossterm::event::KeyCode::Enter);
         screen.apply_event(ResponseEvent::Completed);
-        screen.response_in_progress = false;
-        screen.receiver = None;
+        screen.turn.set_active_for_test(false);
+        if let Some(active) = screen.turn.active_mut() {
+            active.receiver = None;
+        }
         let (rows, _) = store.list().unwrap();
         assert_eq!(rows.len(), 2);
         // Both sessions started within the same second, so pick by id.
@@ -3036,8 +3145,10 @@ mod tests {
         assert_eq!(after.entries().len(), 10);
         assert_eq!(after.entries()[8].parent, Some(3));
         assert_eq!(screen.finish_session(&backend), Some(id));
-        screen.response_in_progress = false;
-        screen.receiver = None;
+        screen.turn.set_active_for_test(false);
+        if let Some(active) = screen.turn.active_mut() {
+            active.receiver = None;
+        }
         screen.set_input_text("/clear");
         press(&mut screen, &mut backend, crossterm::event::KeyCode::Enter);
         assert_eq!(screen.finish_session(&backend), None);
@@ -3484,7 +3595,7 @@ mod tests {
                 expected
             );
         }
-        screen.response_in_progress = true;
+        screen.turn.set_active_for_test(true);
         screen.set_input_text("/quit");
         assert_eq!(
             screen
@@ -3620,13 +3731,13 @@ mod tests {
             .iter()
             .any(|row| row.contains("↑139k") || row.contains("R1.2M") || row.contains("$0.502")));
 
-        screen.response_in_progress = true;
+        screen.turn.set_active_for_test(true);
         let working = draw_lines(&mut screen, 120, 16);
         assert!(working[working.len() - 4].starts_with("⠹ Thinking... "));
         assert!(working[working.len() - 4].ends_with(" 28.4% / 272k ──"));
         let next = draw_lines(&mut screen, 120, 16);
         assert!(next[next.len() - 4].starts_with("⠸ Thinking... "));
-        screen.response_in_progress = false;
+        screen.turn.set_active_for_test(false);
         let finished = draw_lines(&mut screen, 120, 16);
         assert!(finished[finished.len() - 4].starts_with("──"));
         assert!(!finished[finished.len() - 4].contains("Thinking..."));
@@ -4883,7 +4994,11 @@ mod tests {
         };
         screen.set_input_text("hello");
         press_hanging(&mut screen, &mut backend, KeyCode::Enter);
-        assert!(screen.turn_started.is_some());
+        assert!(screen
+            .turn
+            .active()
+            .and_then(|active| active.started)
+            .is_some());
         let rows = draw_lines(&mut screen, 100, 12);
         assert!(rows
             .iter()
@@ -4892,7 +5007,11 @@ mod tests {
         sender.send(ResponseEvent::TextDelta("hi".into())).unwrap();
         sender.send(ResponseEvent::Completed).unwrap();
         screen.poll_backend();
-        assert!(screen.turn_started.is_none());
+        assert!(screen
+            .turn
+            .active()
+            .and_then(|active| active.started)
+            .is_none());
         let footer = screen.messages.last().unwrap();
         assert_eq!(footer.role, TranscriptRole::Notice);
         assert!(footer.elapsed.is_some());
@@ -4967,7 +5086,7 @@ mod tests {
         let mut backend = RecordingBackend {
             requests: Vec::new(),
         };
-        screen.response_in_progress = true;
+        screen.turn.set_active_for_test(true);
         let (event, decisions) = approval(&[("src/a.rs", "src"), ("top.rs", ""), ("b", "")]);
         assert!(!screen.apply_event(event));
         assert_eq!(
@@ -5014,7 +5133,7 @@ mod tests {
                 backend::ToolDecision::Approve,
             ]
         );
-        assert!(screen.approval.is_none());
+        assert!(!screen.turn.has_approval());
         assert_eq!(
             screen.messages.last().unwrap().text,
             "Tool approval · 3 calls\n✓ 1. read_file src/a.rs · approved for session under src/\n✗ 2. read_file top.rs · denied\n✓ 3. read_file b · approved once"
@@ -5030,7 +5149,7 @@ mod tests {
         let mut backend = RecordingBackend {
             requests: Vec::new(),
         };
-        screen.response_in_progress = true;
+        screen.turn.set_active_for_test(true);
         let (event, decisions) = approval(&[("src/a.rs", "src"), ("b", "")]);
         assert!(!screen.apply_event(event));
         use crossterm::event::KeyCode;
@@ -5070,7 +5189,7 @@ mod tests {
                 backend::ToolDecision::Deny,
             ]
         );
-        assert!(screen.approval.is_none());
+        assert!(!screen.turn.has_approval());
         // Decided: the option list is gone and nothing was submitted.
         assert_eq!(
             screen.messages.last().unwrap().text,
@@ -5088,7 +5207,7 @@ mod tests {
         let mut backend = RecordingBackend {
             requests: Vec::new(),
         };
-        screen.response_in_progress = true;
+        screen.turn.set_active_for_test(true);
         let (event, decisions) = approval(&[("src/a.rs", "src"), ("b", ""), ("c", "")]);
         assert!(!screen.apply_event(event));
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -5148,7 +5267,7 @@ mod tests {
                 backend::ToolDecision::Deny,
             ]
         );
-        assert!(screen.approval.is_none());
+        assert!(!screen.turn.has_approval());
         assert_eq!(
             screen.messages.last().unwrap().text,
             "Tool approval · 3 calls\n✓ 1. read_file src/a.rs · approved for session under src/\n✓ 2. read_file b · approved once\n✗ 3. read_file c · denied"
@@ -5163,7 +5282,7 @@ mod tests {
         let mut backend = RecordingBackend {
             requests: Vec::new(),
         };
-        screen.response_in_progress = true;
+        screen.turn.set_active_for_test(true);
         let (event, decisions) = approval(&[("src/a.rs", "src")]);
         screen.apply_event(event);
         press(
@@ -5208,7 +5327,7 @@ mod tests {
             message: "ended".into(),
             kind: crate::error::ErrorKind::Other,
         }));
-        assert!(screen.approval.is_none());
+        assert!(!screen.turn.has_approval());
         assert!(matches!(
             decisions.try_recv(),
             Err(std::sync::mpsc::TryRecvError::Disconnected)
