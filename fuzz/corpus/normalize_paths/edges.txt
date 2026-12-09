@@ -1,0 +1,4 @@
+src/../etc/passwd
+/tmp/a//b/./c
+src/main.rs
+foo\u202ebar
