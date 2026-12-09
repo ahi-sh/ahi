@@ -6173,4 +6173,290 @@ mod tests {
         assert!(rows[header + 2].contains("replacement text"));
         fs::remove_dir_all(state).unwrap();
     }
+
+    #[test]
+    fn mbt_chat_screen_turn_phase_and_queue_statechart() {
+        use proptest::prelude::*;
+        use proptest::test_runner::{Config, TestRunner};
+
+        #[derive(Debug, Clone)]
+        enum ScreenOp {
+            Submit(String),
+            Reconnect { attempt: u8 },
+            TextDelta(String),
+            ToolCallsRequested,
+            ToolApprovalRequested { calls: usize },
+            AnswerApproval(bool),
+            CommandStarted(String),
+            CommandStdout(String),
+            ToolResult { call_id: String, exit_code: i32 },
+            CompleteTurn,
+            FailTurn,
+            CancelResponse,
+            MarkLocationDirty,
+        }
+
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        enum RefTurn {
+            Idle,
+            Waiting,
+            Streaming,
+            Reconnecting(u8, u8),
+            AwaitingApproval(usize),
+            RunningCommand(String),
+        }
+
+        let op_strategy = prop_oneof![
+            3 => "[a-z]{2,8}".prop_map(ScreenOp::Submit),
+            2 => (1u8..=3).prop_map(|attempt| ScreenOp::Reconnect { attempt }),
+            4 => "[a-z ]{1,12}".prop_map(ScreenOp::TextDelta),
+            2 => Just(ScreenOp::ToolCallsRequested),
+            2 => (1usize..=2).prop_map(|calls| ScreenOp::ToolApprovalRequested { calls }),
+            2 => any::<bool>().prop_map(ScreenOp::AnswerApproval),
+            2 => prop_oneof![Just("c1"), Just("c2")].prop_map(|s| ScreenOp::CommandStarted(s.into())),
+            2 => "[a-z0-9]{1,8}".prop_map(ScreenOp::CommandStdout),
+            2 => (prop_oneof![Just("c1"), Just("c2")], prop_oneof![Just(0i32), Just(1i32)])
+                .prop_map(|(call_id, exit_code)| ScreenOp::ToolResult {
+                    call_id: call_id.into(),
+                    exit_code,
+                }),
+            2 => Just(ScreenOp::CompleteTurn),
+            1 => Just(ScreenOp::FailTurn),
+            2 => Just(ScreenOp::CancelResponse),
+            1 => Just(ScreenOp::MarkLocationDirty),
+        ];
+
+        let mut runner = TestRunner::new(Config {
+            cases: 40,
+            failure_persistence: None,
+            ..Config::default()
+        });
+        runner
+            .run(&prop::collection::vec(op_strategy, 1..=20), |ops| {
+                let state = crate::fixture_directory::create_unique_fixture_directory("chat-mbt");
+                let mut screen = screen_in(&state);
+                screen.wait_for_location();
+                let mut backend = HangingBackend {
+                    requests: Vec::new(),
+                    sender: None,
+                    cancels: 0,
+                };
+                let mut ref_turn = RefTurn::Idle;
+                let mut ref_queue_len = 0usize;
+                let mut ref_queue_held = false;
+
+                for op in ops {
+                    match op {
+                        ScreenOp::Submit(text) => {
+                            screen.set_input_text(&text);
+                            screen
+                                .apply_action(KeyAction::Submit, &mut backend)
+                                .unwrap();
+                            if ref_turn == RefTurn::Idle && ref_queue_len == 0 {
+                                ref_turn = RefTurn::Waiting;
+                            } else {
+                                ref_queue_len += 1;
+                            }
+                        }
+                        ScreenOp::Reconnect { attempt } => {
+                            if ref_turn != RefTurn::Idle {
+                                let finished = screen.apply_event(ResponseEvent::Reconnecting {
+                                    attempt,
+                                    attempts: 3,
+                                });
+                                prop_assert!(!finished);
+                                ref_turn = RefTurn::Reconnecting(attempt, 3);
+                            }
+                        }
+                        ScreenOp::TextDelta(delta) => {
+                            if ref_turn != RefTurn::Idle {
+                                let finished = screen.apply_event(ResponseEvent::TextDelta(delta));
+                                prop_assert!(!finished);
+                                ref_turn = RefTurn::Streaming;
+                            }
+                        }
+                        ScreenOp::ToolCallsRequested => {
+                            if ref_turn != RefTurn::Idle {
+                                let finished =
+                                    screen.apply_event(ResponseEvent::ToolCallsRequested {
+                                        calls: vec![crate::tools::ToolCall {
+                                            id: "c1".into(),
+                                            name: "read_file".into(),
+                                            arguments: serde_json::Map::new(),
+                                        }],
+                                        native: None,
+                                    });
+                                prop_assert!(!finished);
+                                ref_turn = RefTurn::Waiting;
+                            }
+                        }
+                        ScreenOp::ToolApprovalRequested { calls } => {
+                            if ref_turn != RefTurn::Idle {
+                                let (tx, _rx) = mpsc::channel();
+                                let proposed = (0..calls)
+                                    .map(|i| crate::agent::backend::ProposedAction {
+                                        call_id: format!("a{i}"),
+                                        tool: "write_file".into(),
+                                        target: "src/a.rs".into(),
+                                        grant_prefix: "src".into(),
+                                        detail: "write".into(),
+                                    })
+                                    .collect();
+                                let finished =
+                                    screen.apply_event(ResponseEvent::ToolApprovalRequested(
+                                        crate::agent::backend::ApprovalRequest {
+                                            batch: 0,
+                                            calls: proposed,
+                                            reply: crate::agent::backend::ApprovalReply::new(0, tx),
+                                        },
+                                    ));
+                                prop_assert!(!finished);
+                                ref_turn = RefTurn::AwaitingApproval(calls);
+                            }
+                        }
+                        ScreenOp::AnswerApproval(allow) => {
+                            if let RefTurn::AwaitingApproval(remaining) = ref_turn {
+                                let key = if allow {
+                                    approval::ApprovalKey::Approve
+                                } else {
+                                    approval::ApprovalKey::Deny
+                                };
+                                screen.answer_approval(key);
+                                ref_turn = if remaining <= 1 {
+                                    RefTurn::Waiting
+                                } else {
+                                    RefTurn::AwaitingApproval(remaining - 1)
+                                };
+                            }
+                        }
+                        ScreenOp::CommandStarted(call_id) => {
+                            if ref_turn != RefTurn::Idle {
+                                let finished = screen.apply_event(ResponseEvent::CommandStarted {
+                                    call_id: call_id.clone(),
+                                });
+                                prop_assert!(!finished);
+                                ref_turn = RefTurn::RunningCommand(call_id);
+                            }
+                        }
+                        ScreenOp::CommandStdout(text) => {
+                            if let RefTurn::RunningCommand(ref call_id) = ref_turn {
+                                let finished = screen.apply_event(ResponseEvent::CommandStdout {
+                                    call_id: call_id.clone(),
+                                    bytes: text.into_bytes(),
+                                });
+                                prop_assert!(!finished);
+                            }
+                        }
+                        ScreenOp::ToolResult { call_id, exit_code } => {
+                            if ref_turn != RefTurn::Idle {
+                                let finished = screen.apply_event(ResponseEvent::ToolResult {
+                                    call_id: call_id.clone(),
+                                    tool: "run_command".into(),
+                                    output: "ok".into(),
+                                    content: "ok".into(),
+                                    exit_code,
+                                    detail: None,
+                                    elapsed: Duration::ZERO,
+                                    record: None,
+                                });
+                                prop_assert!(!finished);
+                                match &ref_turn {
+                                    RefTurn::RunningCommand(_)
+                                    | RefTurn::Streaming
+                                    | RefTurn::Reconnecting(_, _) => {
+                                        ref_turn = RefTurn::Waiting;
+                                    }
+                                    RefTurn::Waiting | RefTurn::AwaitingApproval(_) => {}
+                                    RefTurn::Idle => {}
+                                }
+                            }
+                        }
+                        ScreenOp::CompleteTurn => {
+                            if ref_turn != RefTurn::Idle {
+                                let finished = screen.apply_event(ResponseEvent::Completed);
+                                prop_assert!(finished);
+                                screen.turn = TurnState::Idle;
+                                screen.drain_prompt_queue(&mut backend);
+                                if !ref_queue_held && ref_queue_len > 0 {
+                                    ref_queue_len -= 1;
+                                    ref_turn = RefTurn::Waiting;
+                                } else {
+                                    ref_turn = RefTurn::Idle;
+                                }
+                            }
+                        }
+                        ScreenOp::FailTurn => {
+                            if ref_turn != RefTurn::Idle {
+                                let finished = screen.apply_event(ResponseEvent::Failed {
+                                    message: "boom".into(),
+                                    kind: crate::error::ErrorKind::Transport,
+                                });
+                                prop_assert!(finished);
+                                screen.turn = TurnState::Idle;
+                                ref_turn = RefTurn::Idle;
+                                ref_queue_held = true;
+                            }
+                        }
+                        ScreenOp::CancelResponse => {
+                            if ref_turn != RefTurn::Idle {
+                                screen.cancel_response(&mut backend);
+                                ref_turn = RefTurn::Idle;
+                                ref_queue_held = true;
+                            }
+                        }
+                        ScreenOp::MarkLocationDirty => {
+                            screen.apply_event(ResponseEvent::ToolCallReturned);
+                            if matches!(ref_turn, RefTurn::Reconnecting(_, _)) {
+                                ref_turn = RefTurn::Waiting;
+                            }
+                        }
+                    }
+
+                    // Step-by-step statechart invariant assertions against real ChatScreen.
+                    prop_assert_eq!(screen.turn.is_active(), ref_turn != RefTurn::Idle);
+                    prop_assert_eq!(screen.prompt_queue.len(), ref_queue_len);
+                    prop_assert_eq!(screen.prompt_queue_held, ref_queue_held);
+                    match &ref_turn {
+                        RefTurn::Idle => {
+                            prop_assert!(!screen.turn.has_approval());
+                            prop_assert!(screen.turn.streaming_reply().is_none());
+                        }
+                        RefTurn::Waiting => {
+                            prop_assert!(!screen.turn.has_approval());
+                            prop_assert!(screen.turn.streaming_reply().is_none());
+                            prop_assert!(screen
+                                .turn
+                                .active()
+                                .and_then(ActiveTurn::reconnecting)
+                                .is_none());
+                        }
+                        RefTurn::Streaming => {
+                            prop_assert!(screen.turn.streaming_reply().is_some());
+                            prop_assert!(!screen.turn.has_approval());
+                        }
+                        RefTurn::Reconnecting(a, n) => {
+                            prop_assert_eq!(
+                                screen.turn.active().and_then(ActiveTurn::reconnecting),
+                                Some((*a, *n))
+                            );
+                            prop_assert!(!screen.turn.has_approval());
+                        }
+                        RefTurn::AwaitingApproval(_) => {
+                            prop_assert!(screen.turn.has_approval());
+                            prop_assert!(screen.turn.streaming_reply().is_none());
+                        }
+                        RefTurn::RunningCommand(_) => {
+                            prop_assert!(!screen.turn.has_approval());
+                            prop_assert!(screen.turn.streaming_reply().is_none());
+                        }
+                    }
+                    // Render a frame in every reachable state to catch any UI layout/panic bug.
+                    let _ = draw_lines(&mut screen, 100, 16);
+                }
+
+                let _ = fs::remove_dir_all(&state);
+                Ok(())
+            })
+            .unwrap();
+    }
 }

@@ -289,8 +289,11 @@ impl LiveTurn {
     }
 
     fn take_ask(&mut self, ask_id: &str) -> Option<PendingAsk> {
-        let Self::AwaitingAsk { turn, mut asks } = std::mem::replace(self, Self::Idle) else {
+        if !matches!(self, Self::AwaitingAsk { .. }) {
             return None;
+        }
+        let Self::AwaitingAsk { turn, mut asks } = std::mem::replace(self, Self::Idle) else {
+            unreachable!("checked AwaitingAsk above");
         };
         let removed = asks.remove(ask_id);
         *self = if asks.is_empty() {
@@ -1601,5 +1604,304 @@ mod tests {
         assert_eq!(events[1].unix_seconds, 1_700_000_456);
         assert_eq!(events[1].detail["cancelled_turns"], 0);
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn mbt_service_live_turn_refines_tla_protocol() {
+        use proptest::prelude::*;
+        use proptest::test_runner::{Config, TestRunner};
+        use std::collections::BTreeSet;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static MBT_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+        #[derive(Debug, Clone)]
+        enum SvcOp {
+            StartTurn,
+            RaiseAsk { calls: usize },
+            AnswerAsk { idx: usize, allow: bool },
+            CancelTurn,
+            PanicTurn,
+            CloseTurnOk,
+            ChangeSettings { model_idx: u8, thinking_idx: u8 },
+            Subscribe,
+            Unsubscribe,
+            ReleaseIdle,
+        }
+
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        enum RefPhase {
+            Idle,
+            Running(String),
+            AwaitingAsk(String, BTreeSet<String>),
+            Cancelling(String),
+        }
+
+        impl RefPhase {
+            fn is_open(&self) -> bool {
+                !matches!(self, Self::Idle)
+            }
+            fn run_id(&self) -> Option<&str> {
+                match self {
+                    Self::Idle => None,
+                    Self::Running(r) | Self::AwaitingAsk(r, _) | Self::Cancelling(r) => Some(r),
+                }
+            }
+        }
+
+        let op_strategy = prop_oneof![
+            3 => Just(SvcOp::StartTurn),
+            3 => (1usize..=3).prop_map(|calls| SvcOp::RaiseAsk { calls }),
+            3 => (0usize..4, any::<bool>()).prop_map(|(idx, allow)| SvcOp::AnswerAsk { idx, allow }),
+            2 => Just(SvcOp::CancelTurn),
+            1 => Just(SvcOp::PanicTurn),
+            3 => Just(SvcOp::CloseTurnOk),
+            2 => (0u8..3, 0u8..4).prop_map(|(model_idx, thinking_idx)| SvcOp::ChangeSettings {
+                model_idx,
+                thinking_idx,
+            }),
+            2 => Just(SvcOp::Subscribe),
+            2 => Just(SvcOp::Unsubscribe),
+            2 => Just(SvcOp::ReleaseIdle),
+        ];
+
+        let mut runner = TestRunner::new(Config {
+            cases: 48,
+            failure_persistence: None,
+            ..Config::default()
+        });
+        runner
+            .run(&prop::collection::vec(op_strategy, 1..=20), |ops| {
+                let n = MBT_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+                let root = std::env::temp_dir()
+                    .join(format!("ahi-service-mbt-{}-{n}", std::process::id()));
+                let _ = std::fs::remove_dir_all(&root);
+                std::fs::create_dir_all(&root).unwrap();
+                let state = Directories::single_root(&root);
+                let service = Service::open(&state);
+                let header = service
+                    .create_session(Some(&root), Some("local"), Some("vendor/m0"), "off")
+                    .unwrap();
+                let mut ref_phase = RefPhase::Idle;
+                let mut ref_model = "vendor/m0".to_string();
+                let mut ref_thinking = "off".to_string();
+                let mut next_run = 1u64;
+                let mut next_ask = 1u64;
+                let mut subs: Vec<Receiver<Event>> = Vec::new();
+                let mut ask_rxs: HashMap<String, Receiver<Vec<ToolDecision>>> = HashMap::new();
+
+                for op in ops {
+                    match op {
+                        SvcOp::StartTurn => {
+                            if !ref_phase.is_open() {
+                                let run_id = format!("r{next_run}");
+                                next_run += 1;
+                                let live = service.live(&header.id).unwrap();
+                                let mut live = lock(&live);
+                                live.recorder.begin_turn_as(run_id.clone(), "prompt");
+                                live.turn.start(OpenTurn {
+                                    workspace: root.clone(),
+                                    actions: None,
+                                    authority: Default::default(),
+                                    run_id: run_id.clone(),
+                                    backend: Arc::new(Mutex::new(HttpBackend::new(state.clone()))),
+                                });
+                                ref_phase = RefPhase::Running(run_id);
+                            }
+                        }
+                        SvcOp::RaiseAsk { calls } => {
+                            let ask_id = format!("a{next_ask}");
+                            next_ask += 1;
+                            let (tx, rx) = mpsc::channel();
+                            let live = service.live(&header.id).unwrap();
+                            let inserted = lock(&live).turn.insert_ask(
+                                ask_id.clone(),
+                                PendingAsk {
+                                    reply: ApprovalReply::new(0, tx),
+                                    calls,
+                                    since: Instant::now(),
+                                },
+                            );
+                            match &mut ref_phase {
+                                RefPhase::Running(run) => {
+                                    prop_assert!(inserted);
+                                    let mut set = BTreeSet::new();
+                                    set.insert(ask_id.clone());
+                                    let run = run.clone();
+                                    ref_phase = RefPhase::AwaitingAsk(run, set);
+                                    ask_rxs.insert(ask_id, rx);
+                                }
+                                RefPhase::AwaitingAsk(_, set) => {
+                                    prop_assert!(inserted);
+                                    set.insert(ask_id.clone());
+                                    ask_rxs.insert(ask_id, rx);
+                                }
+                                RefPhase::Idle | RefPhase::Cancelling(_) => {
+                                    // Statechart invariant: asks cannot attach to Idle or Cancelling;
+                                    // the channel is immediately answered Unattended.
+                                    prop_assert!(!inserted);
+                                    prop_assert_eq!(
+                                        rx.recv().unwrap(),
+                                        vec![ToolDecision::Unattended; calls]
+                                    );
+                                }
+                            }
+                        }
+                        SvcOp::AnswerAsk { idx, allow } => {
+                            let target_ask = match &ref_phase {
+                                RefPhase::AwaitingAsk(_, set) => {
+                                    set.iter().nth(idx % set.len()).cloned()
+                                }
+                                _ => None,
+                            };
+                            if let Some(ask_id) = target_ask {
+                                service.answer(&header.id, &ask_id, &[allow]).unwrap();
+                                let expected = if allow {
+                                    ToolDecision::Approve
+                                } else {
+                                    ToolDecision::Deny
+                                };
+                                let rx = ask_rxs.remove(&ask_id).unwrap();
+                                prop_assert_eq!(rx.recv().unwrap(), vec![expected]);
+                                if let RefPhase::AwaitingAsk(run, mut set) = ref_phase {
+                                    set.remove(&ask_id);
+                                    ref_phase = if set.is_empty() {
+                                        RefPhase::Running(run)
+                                    } else {
+                                        RefPhase::AwaitingAsk(run, set)
+                                    };
+                                }
+                            } else {
+                                let err = service.answer(&header.id, "nonexistent", &[allow]);
+                                prop_assert!(err.is_err());
+                            }
+                        }
+                        SvcOp::CancelTurn => {
+                            if let Some(run_id) = ref_phase.run_id().map(str::to_string) {
+                                service.cancel(&header.id, &run_id).unwrap();
+                                if let RefPhase::AwaitingAsk(_, asks) = &ref_phase {
+                                    for ask_id in asks {
+                                        let rx = ask_rxs.remove(ask_id).unwrap();
+                                        let decisions = rx.recv().unwrap();
+                                        prop_assert!(decisions
+                                            .iter()
+                                            .all(|d| *d == ToolDecision::Unattended));
+                                    }
+                                }
+                                ref_phase = RefPhase::Cancelling(run_id);
+                            } else {
+                                prop_assert!(service.cancel(&header.id, "r999").is_err());
+                            }
+                        }
+                        SvcOp::PanicTurn => {
+                            if let Some(run_id) = ref_phase.run_id().map(str::to_string) {
+                                let live = service.live(&header.id).unwrap();
+                                close_panicked(&live, &header.id, &run_id, &[]);
+                                if let RefPhase::AwaitingAsk(_, asks) = &ref_phase {
+                                    for ask_id in asks {
+                                        let rx = ask_rxs.remove(ask_id).unwrap();
+                                        let decisions = rx.recv().unwrap();
+                                        prop_assert!(decisions
+                                            .iter()
+                                            .all(|d| *d == ToolDecision::Unattended));
+                                    }
+                                }
+                                ref_phase = RefPhase::Idle;
+                            }
+                        }
+                        SvcOp::CloseTurnOk => {
+                            if let Some(run_id) = ref_phase.run_id().map(str::to_string) {
+                                let live = service.live(&header.id).unwrap();
+                                let mut live = lock(&live);
+                                let drained = live.turn.close();
+                                for ask in drained {
+                                    ask.reply.send(vec![ToolDecision::Unattended; ask.calls]);
+                                }
+                                live.recorder.finish_turn(
+                                    Status::Ok,
+                                    json!({"status": "ok", "run_id": run_id}),
+                                );
+                                ask_rxs.clear();
+                                ref_phase = RefPhase::Idle;
+                            }
+                        }
+                        SvcOp::ChangeSettings {
+                            model_idx,
+                            thinking_idx,
+                        } => {
+                            let model = format!("vendor/m{model_idx}");
+                            let thinking = ["off", "low", "medium", "high"][thinking_idx as usize];
+                            let res = service.settings(
+                                &header.id,
+                                Some(("local", &model)),
+                                Some(thinking),
+                            );
+                            if ref_phase.is_open() {
+                                let is_conflict = matches!(res, Err(ref e) if e.kind == "conflict");
+                                prop_assert!(is_conflict);
+                            } else {
+                                let updated = res.unwrap();
+                                prop_assert_eq!(&updated.model, &model);
+                                prop_assert_eq!(&updated.thinking, thinking);
+                                ref_model = model;
+                                ref_thinking = thinking.to_string();
+                            }
+                        }
+                        SvcOp::Subscribe => {
+                            let rx = service.subscribe(&header.id, 0).unwrap();
+                            subs.push(rx);
+                        }
+                        SvcOp::Unsubscribe => {
+                            let _ = subs.pop();
+                        }
+                        SvcOp::ReleaseIdle => {
+                            let released = service.release_idle();
+                            if ref_phase.is_open() || !subs.is_empty() {
+                                prop_assert_eq!(released, 0);
+                            }
+                        }
+                    }
+
+                    // Step-by-step TLA+ refinement invariant assertions against real Service.
+                    prop_assert_eq!(service.open_turns(), usize::from(ref_phase.is_open()));
+                    let info = service.session_info(&header.id).unwrap();
+                    prop_assert_eq!(info["open_run_id"].as_str(), ref_phase.run_id());
+                    prop_assert_eq!(info["settings"]["model"].as_str(), Some(ref_model.as_str()));
+                    prop_assert_eq!(
+                        info["settings"]["thinking"].as_str(),
+                        Some(ref_thinking.as_str())
+                    );
+                    let live = service.live(&header.id).unwrap();
+                    let live = lock(&live);
+                    match &ref_phase {
+                        RefPhase::Idle => {
+                            prop_assert!(!live.turn.is_open());
+                            prop_assert!(live.turn.asks().is_none());
+                            prop_assert!(!live.turn.is_cancelled());
+                        }
+                        RefPhase::Running(_) => {
+                            prop_assert!(live.turn.is_open());
+                            prop_assert!(live.turn.asks().is_none());
+                            prop_assert!(!live.turn.is_cancelled());
+                        }
+                        RefPhase::AwaitingAsk(_, expected_asks) => {
+                            prop_assert!(live.turn.is_open());
+                            prop_assert!(!live.turn.is_cancelled());
+                            let actual: BTreeSet<String> =
+                                live.turn.asks().unwrap().keys().cloned().collect();
+                            prop_assert_eq!(&actual, expected_asks);
+                        }
+                        RefPhase::Cancelling(_) => {
+                            prop_assert!(live.turn.is_open());
+                            prop_assert!(live.turn.is_cancelled());
+                            prop_assert!(live.turn.asks().is_none());
+                        }
+                    }
+                }
+
+                let _ = std::fs::remove_dir_all(&root);
+                Ok(())
+            })
+            .unwrap();
     }
 }
