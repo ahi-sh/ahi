@@ -59,6 +59,7 @@ publish_member ahi-win32 crates/ahi-win32/Cargo.toml
 publish_member ahi-widgets crates/ahi-widgets/Cargo.toml
 publish_member ahi-unix crates/ahi-unix/Cargo.toml
 publish_member ahi-durable crates/ahi-durable/Cargo.toml
+publish_member ahi-policy crates/ahi-policy/Cargo.toml
 
 # shellcheck disable=SC2086
 cargo publish --verbose $dry_run --package ahi

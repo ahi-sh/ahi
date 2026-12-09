@@ -53,7 +53,7 @@ pub(crate) fn operator_authority(
     let installed = crate::tool_policy::load(root, &crate::tool_policy::BUILTIN)?;
     let trusted = is_workspace_trusted(state, root);
     let mode = default_workspace_mode(installed.as_ref(), trusted);
-    let policy = ActionPolicy::from_installed(installed, &mode)?;
+    let policy = crate::tool_policy::from_installed_policy(installed, &mode)?;
     Ok((mode, policy))
 }
 

@@ -206,7 +206,7 @@ modes:
         let parent = Named("review".into());
         let policy = crate::tool_policy::parse(source, "fixture", &crate::tools::BUILTIN)
             .unwrap()
-            .select(&parent)
+            .select_named(&parent)
             .unwrap();
         let child = |mode| restrict(parent.clone(), policy.clone(), Some(mode));
         assert!(child(Named("smaller".into())).is_ok());

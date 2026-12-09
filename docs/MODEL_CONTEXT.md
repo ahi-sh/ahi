@@ -98,4 +98,4 @@ The fixture uses disposable home, state, and repository directories with loopbac
 
 If a turn fails while loading instructions, inspect the path and reason in the error. Replace an invalid repository link with a regular file. Correct the encoding or reduce a file to 64 KiB. A missing optional file needs no replacement. In service-backed chat, check the daemon's home and requested working directory when a file is absent from the request.
 
-The implementation lives in [system_prompt](../src/system_prompt.rs), [instruction loading](../src/system_prompt/instructions.rs), [capability rendering](../src/tool_policy/capabilities.rs), and the [shared turn loop](../src/agent/backend/http.rs).
+The implementation lives in [system_prompt](../src/system_prompt.rs), [instruction loading](../src/system_prompt/instructions.rs), [capability rendering](../crates/ahi-policy/src/capabilities.rs), and the [shared turn loop](../src/agent/backend/http.rs).

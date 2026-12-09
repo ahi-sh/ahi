@@ -1,9 +1,5 @@
-//! Capability token proving that a model tool call passed `tool_policy`
+//! Capability token proving that a model tool call passed `ahi-policy`
 //! authorization (and, when required, an operator approval or session grant).
-//!
-//! Because `AuthorizedCall` has private fields and no public constructor
-//! outside `tool_policy`, `tools::execute` cannot be invoked without a valid
-//! policy verdict.
 
 use super::Verdict;
 
@@ -43,8 +39,7 @@ impl AuthorizedCall {
     }
 
     /// Mint an authorization proof from an `Ask` verdict after the operator
-    /// explicitly approved the batch (`ToolDecision::Approve` or
-    /// `ToolDecision::ApproveForSession`).
+    /// explicitly approved the batch.
     pub fn from_operator_approval(verdict: Verdict, approved: bool) -> Option<Self> {
         if !approved {
             return None;
@@ -61,15 +56,6 @@ impl AuthorizedCall {
     /// The policy rule ID that authorized execution.
     pub fn rule_id(&self) -> &str {
         &self.rule_id
-    }
-
-    /// Test-only constructor for exercising `tools::execute` directly in unit tests.
-    #[cfg(test)]
-    pub(crate) fn for_test(rule_id: impl Into<String>) -> Self {
-        Self {
-            rule_id: rule_id.into(),
-            _private: (),
-        }
     }
 }
 

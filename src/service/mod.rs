@@ -282,12 +282,9 @@ impl Service {
             .filter(|turn| turn.run_id == run && !turn.cancelled)
             .ok_or_else(|| ServiceError::new("conflict", "parent turn is not running"))?;
         let (mode, prior) = turn.authority.clone();
-        let current = crate::tool_policy::ActionPolicy::resolve(
-            &turn.workspace,
-            turn.actions.as_deref(),
-            &mode,
-        )
-        .map_err(|e| ServiceError::new("policy", e.to_string()))?;
+        let current =
+            crate::tool_policy::resolve_policy(&turn.workspace, turn.actions.as_deref(), &mode)
+                .map_err(|e| ServiceError::new("policy", e.to_string()))?;
         Ok(ParentAuthority {
             mode,
             current,
@@ -601,12 +598,9 @@ impl Service {
             .run_id
             .clone()
             .unwrap_or_else(crate::session::run_id);
-        let policy = crate::tool_policy::ActionPolicy::resolve(
-            &workdir,
-            request.tools.as_deref(),
-            &request.mode,
-        )
-        .map_err(|e| ServiceError::new("policy", e.to_string()))?;
+        let policy =
+            crate::tool_policy::resolve_policy(&workdir, request.tools.as_deref(), &request.mode)
+                .map_err(|e| ServiceError::new("policy", e.to_string()))?;
         let local = self
             .inner
             .rex

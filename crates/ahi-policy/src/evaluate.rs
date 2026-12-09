@@ -1,6 +1,6 @@
 //! Evaluate declared rules without performing effects.
 
-use super::{path_within, ActionKind, ActionPolicy, Effect, ToolRule, Verdict};
+use super::{path_within, ActionKind, ActionPolicy, Effect, ToolRule, Verdict, COMMAND_TOOL};
 
 impl ToolRule {
     fn governs(&self, tool: &str) -> bool {
@@ -13,14 +13,14 @@ impl ToolRule {
             .is_none_or(|prefix| argv.len() >= prefix.len() && argv[..prefix.len()] == *prefix)
     }
 
-    pub(super) fn selects_skill(&self, selector: &str, skill: &str) -> bool {
+    pub fn selects_skill(&self, selector: &str, skill: &str) -> bool {
         if let Some(scope) = selector.strip_suffix("/*") {
             return skill.split_once('/').is_some_and(|(name, _)| name == scope);
         }
         selector == skill || (self.effect == Effect::Deny && selector.eq_ignore_ascii_case(skill))
     }
 
-    pub(super) fn selects_script(&self, skill: &str, script: &str) -> bool {
+    pub fn selects_script(&self, skill: &str, script: &str) -> bool {
         self.skill_script.as_ref().is_some_and(|(id, path)| {
             self.selects_skill(id, skill)
                 && (path == "scripts/**"
@@ -32,7 +32,7 @@ impl ToolRule {
 
 impl ActionPolicy {
     /// Builtin tools that at least one rule could approve, in rule order.
-    pub(crate) fn advertised_tools(&self) -> Vec<String> {
+    pub fn advertised_tools(&self) -> Vec<String> {
         let mut tools: Vec<String> = Vec::new();
         for rule in &self.rules {
             if rule.effect == Effect::Approve {
@@ -46,12 +46,12 @@ impl ActionPolicy {
         tools
     }
 
-    pub(crate) fn rule(&self, id: &str) -> Option<&ToolRule> {
+    pub fn rule(&self, id: &str) -> Option<&ToolRule> {
         self.rules.iter().find(|rule| rule.id == id)
     }
 
     /// Skill selectors at least one rule could approve, in rule order.
-    pub(crate) fn approved_skills(&self) -> Vec<String> {
+    pub fn approved_skills(&self) -> Vec<String> {
         let mut names: Vec<String> = Vec::new();
         for rule in &self.rules {
             if rule.action == ActionKind::Skill && rule.effect == Effect::Approve {
@@ -68,7 +68,7 @@ impl ActionPolicy {
     /// The verdict for loading the skill called `name`: a deny rule matches
     /// without regard to case (`Deploy` is `deploy` to a deny), an approval
     /// only exactly, and a name no rule approves is denied.
-    pub(crate) fn evaluate_skill(&self, name: &str) -> Verdict {
+    pub fn evaluate_skill(&self, name: &str) -> Verdict {
         let skill_rules = || {
             self.rules
                 .iter()
@@ -100,7 +100,7 @@ impl ActionPolicy {
         Verdict::Deny { rule_id: None }
     }
 
-    pub(crate) fn evaluate_skill_command(
+    pub fn evaluate_skill_command(
         &self,
         skill: &str,
         script: &str,
@@ -150,12 +150,12 @@ impl ActionPolicy {
 
     /// `path` is the file, directory, or working directory the call names;
     /// `argv` is empty for every tool but `run_command`.
-    pub(crate) fn evaluate(&self, tool: &str, path: &str, argv: &[String]) -> Verdict {
+    pub fn evaluate(&self, tool: &str, path: &str, argv: &[String]) -> Verdict {
         self.evaluate_target(tool, None, path, argv)
     }
 
-    pub(crate) fn evaluate_ssh(&self, target: &str, path: &str, argv: &[String]) -> Verdict {
-        self.evaluate_target(super::COMMAND_TOOL, Some(target), path, argv)
+    pub fn evaluate_ssh(&self, target: &str, path: &str, argv: &[String]) -> Verdict {
+        self.evaluate_target(COMMAND_TOOL, Some(target), path, argv)
     }
 
     fn evaluate_target(
@@ -177,10 +177,6 @@ impl ActionPolicy {
                         .is_none_or(|prefix| path_within(prefix, path))
             })
         };
-        // Deny rules match without regard to case: macOS and Windows
-        // filesystems usually resolve `SRC/x` and `src/x` to the same file, and
-        // canonicalization keeps the requested spelling. Approvals stay exact,
-        // so a differently cased path falls through to ask or default deny.
         let folded = path.to_lowercase();
         if let Some(rule) = self.rules.iter().find(|rule| {
             rule.effect == Effect::Deny

@@ -1633,7 +1633,12 @@ mod tests {
 
     fn run_text(call: &PreparedCall, workspace: &Workspace) -> Result<String, String> {
         execute(
-            &crate::tool_policy::AuthorizedCall::for_test("test"),
+            &crate::tool_policy::AuthorizedCall::from_approve(
+                crate::tool_policy::Verdict::Approve {
+                    rule_id: "test".into(),
+                },
+            )
+            .expect("test approval"),
             call,
             workspace,
             &crate::skills::Catalog::default(),
@@ -1763,7 +1768,12 @@ mod tests {
         let run = |name, args| {
             let prepared = prepare(&call("c", name, args)).unwrap();
             execute(
-                &crate::tool_policy::AuthorizedCall::for_test("test"),
+                &crate::tool_policy::AuthorizedCall::from_approve(
+                    crate::tool_policy::Verdict::Approve {
+                        rule_id: "test".into(),
+                    },
+                )
+                .expect("test approval"),
                 &prepared,
                 &workspace,
                 &crate::skills::Catalog::default(),
@@ -2016,7 +2026,12 @@ mod tests {
         ))
         .unwrap();
         let executed = execute(
-            &crate::tool_policy::AuthorizedCall::for_test("test"),
+            &crate::tool_policy::AuthorizedCall::from_approve(
+                crate::tool_policy::Verdict::Approve {
+                    rule_id: "test".into(),
+                },
+            )
+            .expect("test approval"),
             &prepared,
             &workspace,
             &crate::skills::Catalog::default(),
@@ -2063,7 +2078,12 @@ mod tests {
             ))
             .map_err(String::from)?;
             execute(
-                &crate::tool_policy::AuthorizedCall::for_test("test"),
+                &crate::tool_policy::AuthorizedCall::from_approve(
+                    crate::tool_policy::Verdict::Approve {
+                        rule_id: "test".into(),
+                    },
+                )
+                .expect("test approval"),
                 &prepared,
                 &workspace,
                 &crate::skills::Catalog::default(),
@@ -2278,7 +2298,12 @@ mod tests {
         ))
         .unwrap();
         let executed = execute(
-            &crate::tool_policy::AuthorizedCall::for_test("test"),
+            &crate::tool_policy::AuthorizedCall::from_approve(
+                crate::tool_policy::Verdict::Approve {
+                    rule_id: "test".into(),
+                },
+            )
+            .expect("test approval"),
             &prepared,
             &workspace,
             &crate::skills::Catalog::default(),
@@ -2320,7 +2345,12 @@ mod tests {
         std::os::unix::fs::symlink(root.join("src/lib.rs"), root.join("link.rs")).unwrap();
         let edit = |path: &str, old: &str, new: &str, replace_all| {
             execute(
-                &crate::tool_policy::AuthorizedCall::for_test("test"),
+                &crate::tool_policy::AuthorizedCall::from_approve(
+                    crate::tool_policy::Verdict::Approve {
+                        rule_id: "test".into(),
+                    },
+                )
+                .expect("test approval"),
                 &PreparedCall {
                     tool: EDIT_FILE,
                     path: path.into(),
@@ -2340,7 +2370,12 @@ mod tests {
         };
         let write = |path: &str, content: &str, overwrite| {
             execute(
-                &crate::tool_policy::AuthorizedCall::for_test("test"),
+                &crate::tool_policy::AuthorizedCall::from_approve(
+                    crate::tool_policy::Verdict::Approve {
+                        rule_id: "test".into(),
+                    },
+                )
+                .expect("test approval"),
                 &PreparedCall {
                     tool: WRITE_FILE,
                     path: path.into(),
@@ -2873,7 +2908,12 @@ mod tests {
         fs::create_dir(root.join("sub")).unwrap();
         let run = |argv: &[&str], path: &str, timeout| {
             execute(
-                &crate::tool_policy::AuthorizedCall::for_test("test"),
+                &crate::tool_policy::AuthorizedCall::from_approve(
+                    crate::tool_policy::Verdict::Approve {
+                        rule_id: "test".into(),
+                    },
+                )
+                .expect("test approval"),
                 &PreparedCall {
                     tool: RUN_COMMAND,
                     path: path.into(),
@@ -2946,7 +2986,12 @@ mod tests {
         });
         let started = std::time::Instant::now();
         let cancelled = execute(
-            &crate::tool_policy::AuthorizedCall::for_test("test"),
+            &crate::tool_policy::AuthorizedCall::from_approve(
+                crate::tool_policy::Verdict::Approve {
+                    rule_id: "test".into(),
+                },
+            )
+            .expect("test approval"),
             &PreparedCall {
                 tool: RUN_COMMAND,
                 path: String::new(),

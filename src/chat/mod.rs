@@ -471,7 +471,7 @@ impl ChatScreen {
                 Some(crate::tool_policy::ActionPolicy::trusted())
             }
             crate::tool_policy::ExecutionMode::Named(_) => {
-                policy.and_then(|p| p.select(&self.modes.selected).ok())
+                policy.and_then(|p| p.select_named(&self.modes.selected).ok())
             }
             crate::tool_policy::ExecutionMode::Policy => policy,
         };

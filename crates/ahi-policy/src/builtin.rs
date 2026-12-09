@@ -1,15 +1,11 @@
 //! Closed catalog of compiled-in model tools, protected repository paths, and
-//! built-in delegation selectors owned by `tool_policy`.
-//!
-//! Putting these definitions here keeps `tool_policy` free of back-edges into
-//! `tools` or `delegation` and forces exhaustive compile-time classification
-//! whenever a built-in tool is added or removed.
+//! built-in delegation selectors.
 
 use super::{ActionKind, FILE_NAME, LEGACY_FILE_NAME, RETIRED_FILE_NAME};
 
 /// Every compiled-in capability `ahi` can advertise to a model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) enum BuiltinTool {
+pub enum BuiltinTool {
     InspectBuildContext,
     InspectSource,
     GitInspect,
@@ -31,7 +27,7 @@ pub(crate) enum BuiltinTool {
 
 impl BuiltinTool {
     /// All compiled-in tools in canonical advertisement order.
-    pub(crate) const ALL: [Self; 17] = [
+    pub const ALL: [Self; 17] = [
         Self::InspectBuildContext,
         Self::InspectSource,
         Self::GitInspect,
@@ -52,7 +48,7 @@ impl BuiltinTool {
     ];
 
     /// Wire/policy names for every built-in tool, matching `ALL`.
-    pub(crate) const NAMES: [&'static str; 17] = [
+    pub const NAMES: [&'static str; 17] = [
         Self::InspectBuildContext.as_str(),
         Self::InspectSource.as_str(),
         Self::GitInspect.as_str(),
@@ -72,7 +68,7 @@ impl BuiltinTool {
         Self::LoadSkill.as_str(),
     ];
 
-    pub(crate) const fn as_str(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::InspectBuildContext => "inspect_build_context",
             Self::InspectSource => "inspect_source",
@@ -94,7 +90,7 @@ impl BuiltinTool {
         }
     }
 
-    pub(crate) fn parse(name: &str) -> Option<Self> {
+    pub fn parse(name: &str) -> Option<Self> {
         match name {
             "inspect_build_context" => Some(Self::InspectBuildContext),
             "inspect_source" => Some(Self::InspectSource),
@@ -118,7 +114,7 @@ impl BuiltinTool {
     }
 
     /// Whether this tool is permitted in Plan (`ExecutionMode::ReadOnly`) mode.
-    pub(crate) const fn allowed_in_plan(self) -> bool {
+    pub const fn allowed_in_plan(self) -> bool {
         match self {
             Self::InspectBuildContext
             | Self::InspectSource
@@ -141,7 +137,7 @@ impl BuiltinTool {
     }
 
     /// The `ActionKind` that governs this built-in tool in `Trusted` mode.
-    pub(crate) const fn default_action(self) -> ActionKind {
+    pub const fn default_action(self) -> ActionKind {
         match self {
             Self::RunCommand => ActionKind::Command,
             Self::Delegate => ActionKind::Delegate,
@@ -163,11 +159,11 @@ impl BuiltinTool {
 }
 
 /// Canonical wire-name array for all 17 built-in tools.
-pub(crate) const BUILTIN: [&str; 17] = BuiltinTool::NAMES;
+pub const BUILTIN: [&str; 17] = BuiltinTool::NAMES;
 
 /// Files the model may never change, whatever `ahi.modes.yaml` / `ahi.tools.yaml`
 /// says: agent instructions, policy and hook configs, `.gitignore`, and `.git`.
-pub(crate) const PROTECTED: [&str; 9] = [
+pub const PROTECTED: [&str; 9] = [
     "AGENTS.md",
     FILE_NAME,
     LEGACY_FILE_NAME,
@@ -180,7 +176,7 @@ pub(crate) const PROTECTED: [&str; 9] = [
 ];
 
 /// Built-in selector for local scratch delegation (`rex-scratch` profile).
-pub(crate) const LOCAL_DELEGATION_SELECTOR: &str = "local:rex-scratch";
+pub const LOCAL_DELEGATION_SELECTOR: &str = "local:rex-scratch";
 
 #[cfg(test)]
 mod tests {

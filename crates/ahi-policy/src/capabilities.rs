@@ -3,19 +3,22 @@ use std::collections::BTreeMap;
 use serde::Serialize;
 use serde_json::{json, Value};
 
-use super::{ActionKind, ActionPolicy, Effect, ExecutionMode, ToolRule, Verdict};
+use super::{
+    ActionKind, ActionPolicy, Effect, ExecutionMode, ToolRule, Verdict, COMMAND_TOOL,
+    DELEGATE_TOOL, PROTECTED,
+};
 
 const MAX_SUMMARY_BYTES: usize = 32 * 1024;
 
 #[derive(Default)]
-pub(crate) struct CommandCatalog {
-    pub(crate) argv: bool,
-    pub(crate) ssh_targets: Vec<String>,
-    pub(crate) scripts: BTreeMap<String, Vec<ScriptCall>>,
+pub struct CommandCatalog {
+    pub argv: bool,
+    pub ssh_targets: Vec<String>,
+    pub scripts: BTreeMap<String, Vec<ScriptCall>>,
 }
 
 #[derive(Serialize)]
-pub(crate) struct ScriptCall {
+pub struct ScriptCall {
     script: String,
     #[serde(skip_serializing_if = "str::is_empty")]
     path: String,
@@ -24,7 +27,7 @@ pub(crate) struct ScriptCall {
 }
 
 impl ActionPolicy {
-    pub(crate) fn ssh_targets(&self) -> Vec<String> {
+    pub fn ssh_targets(&self) -> Vec<String> {
         let mut names = Vec::new();
         for rule in &self.rules {
             if rule.effect != Effect::Approve || rule.action != ActionKind::SshCommand {
@@ -49,16 +52,17 @@ impl ActionPolicy {
         names
     }
 
-    pub(crate) fn command_catalog<'a>(
+    /// Build the advertised command catalog from pure `(skill_id, runnable_scripts)` pairs.
+    pub fn command_catalog_from_scripts(
         &self,
-        skills: impl Iterator<Item = &'a crate::skills::Skill>,
+        skill_scripts: impl IntoIterator<Item = (String, Vec<String>)>,
     ) -> CommandCatalog {
         let argv = self.rules.iter().any(|rule| {
             rule.action == ActionKind::Command
                 && rule.effect == Effect::Approve
                 && !matches!(
                     self.evaluate(
-                        super::COMMAND_TOOL,
+                        COMMAND_TOOL,
                         rule.path.as_deref().unwrap_or(""),
                         rule.argv.as_deref().unwrap_or_default()
                     ),
@@ -66,8 +70,7 @@ impl ActionPolicy {
                 )
         });
         let mut scripts = BTreeMap::new();
-        for skill in skills {
-            let id = skill.id();
+        for (id, runnable) in skill_scripts {
             let approvals: Vec<_> = self
                 .rules
                 .iter()
@@ -82,9 +85,7 @@ impl ActionPolicy {
             if approvals.is_empty() {
                 continue;
             }
-            for script in crate::skills::runnable_scripts(skill) {
-                // Denies cover prefixes. If a rule's own minimum arguments and
-                // directory are denied, every extension of that call is denied too.
+            for script in runnable {
                 let approved = approvals.iter().find(|rule| {
                     rule.selects_script(&id, &script)
                         && !matches!(
@@ -116,7 +117,7 @@ impl ActionPolicy {
         }
     }
 
-    pub(crate) fn capability_details(
+    pub fn capability_details(
         &self,
         mode: &ExecutionMode,
         advertised: &[&str],
@@ -133,7 +134,7 @@ impl ActionPolicy {
         {
             details.push_str(&format!(
                 "\nFile writes exclude protected names {}, Git metadata, skill roots and ahi state.",
-                json!(super::PROTECTED),
+                json!(PROTECTED),
             ));
         }
         if mode.host_paths() {
@@ -145,7 +146,7 @@ impl ActionPolicy {
                 details.push_str("\nCommand rules without ssh_target authorize local execution. An ssh_target rule matches one saved target and a working directory relative to its checkout.");
             }
         }
-        if advertised.contains(&super::DELEGATE_TOOL) {
+        if advertised.contains(&DELEGATE_TOOL) {
             details.push_str(
                 "\nDelegation requires a configured connector or an authorized local profile.",
             );

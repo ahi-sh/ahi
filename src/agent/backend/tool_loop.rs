@@ -122,7 +122,7 @@ impl ToolRuntime {
         let mode = turn.mode.clone();
         let policy = match turn.frozen.clone() {
             Some(policy) => policy,
-            None => ActionPolicy::resolve(paths.directory, policy_file, &mode)?,
+            None => crate::tool_policy::resolve_policy(paths.directory, policy_file, &mode)?,
         };
         if policy.rules.is_empty() {
             return Ok(None);
@@ -185,8 +185,10 @@ impl ToolRuntime {
             .iter()
             .any(|name| name == tools::RUN_COMMAND)
         {
-            self.policy
-                .command_catalog(self.catalog.skills.iter().filter(|skill| visible(skill)))
+            crate::tool_policy::command_catalog_for_skills(
+                &self.policy,
+                self.catalog.skills.iter().filter(|skill| visible(skill)),
+            )
         } else {
             Default::default()
         };
