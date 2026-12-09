@@ -14,7 +14,7 @@ ahi = { path = ".." }
 ahi-agent = { path = "../crates/ahi-agent" }
 ahi-durable = { path = "../crates/ahi-durable" }
 ahi-policy = { path = "../crates/ahi-policy" }
-serde_json = "=1.0.154"
+serde_json = "=1.0.157"
 
 [[bin]]
 name = "parse_config"

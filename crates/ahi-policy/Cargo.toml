@@ -9,8 +9,8 @@ description = "Pure authorization policy evaluation, capability tokens, and exec
 readme = "README.md"
 
 [dependencies]
-serde = { version = "=1.0.229", features = ["derive"] }
-serde_json = { version = "=1.0.154", features = ["preserve_order"] }
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = { version = "=1.0.157", features = ["preserve_order"] }
 
 [lints]
 workspace = true
