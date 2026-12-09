@@ -8,7 +8,7 @@ import re
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-SCAN_DIRS = [ROOT / "docs", ROOT / ".agents" / "skills"]
+SCAN_DIRS = [ROOT / "docs", ROOT / "specs", ROOT / ".agents" / "skills"]
 SCAN_FILES = [ROOT / "AGENTS.md"]
 
 MD_LINK_RE = re.compile(r"(?<!!)\[[^\]]+\]\(([^)\s]+)\)")

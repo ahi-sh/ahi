@@ -11,6 +11,8 @@ mod builtin;
 mod capabilities;
 mod evaluate;
 pub mod grants;
+#[cfg(kani)]
+mod kani_proofs;
 mod mode;
 
 pub use authorization::AuthorizedCall;
