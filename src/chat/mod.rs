@@ -107,9 +107,7 @@ struct ChatScreen {
     settings_menu: CommandMenu,
     skill_menu: skill_menu::SkillMenu,
     text_selection: selection::Selection,
-    copy_receiver: Option<Receiver<bool>>,
-    pending_copy: Option<String>,
-    copy_status: Option<(&'static str, Instant)>,
+    copy: CopyState,
     scroll_from_bottom: usize,
     /// Last auto-scroll step while a drag sits on a viewport edge.
     auto_scroll_at: Option<Instant>,
@@ -120,10 +118,8 @@ struct ChatScreen {
     /// Wrapped rows, re-laid from `dirty_from` on demand, never per frame.
     layout: transcript::render::TranscriptLayout,
     dirty: transcript::render::Dirty,
-    /// A tool returned since the last drain; refresh Git status once per drain.
-    location_dirty: bool,
-    /// A Git status probe in flight on its own thread; the UI never waits on it.
-    location_receiver: Option<Receiver<(String, Option<location::GitStatus>)>>,
+    /// Background Git status probe statechart (one probe at a time, never on UI thread).
+    location_probe: LocationProbe,
     expanded_tools: bool,
     /// The last turn failed before the gateway was reached, so Enter on a
     /// blank input sends the same transcript again.
@@ -141,8 +137,6 @@ struct ChatScreen {
     workspace_root: std::path::PathBuf,
     /// Where the left button went down, to tell a click from a drag.
     click_origin: Option<(u16, u16)>,
-    /// What the next successful clipboard write reports.
-    copy_label: &'static str,
     /// OSC 7501 reports for the multiplexer that holds this terminal.
     status: crate::osc7501::Reporter,
     /// The session this chat is recorded into.
@@ -152,11 +146,235 @@ struct ChatScreen {
     actions_file: Option<std::path::PathBuf>,
 }
 
+/// Clipboard write statechart: replaces 4 flat fields (`copy_receiver`,
+/// `pending_copy`, `copy_status`, `copy_label`) so at most one write runs off
+/// the UI thread and queued writes keep their intended confirmation label.
+enum CopyState {
+    Idle,
+    Flash {
+        message: &'static str,
+        since: Instant,
+    },
+    InFlight {
+        receiver: Receiver<bool>,
+        label: &'static str,
+        since: Option<Instant>,
+        queued: Option<(String, &'static str)>,
+    },
+}
+
+impl CopyState {
+    fn queue(&mut self, text: String, label: &'static str) {
+        match self {
+            Self::InFlight { queued, .. } => {
+                *queued = Some((text, label));
+            }
+            Self::Idle | Self::Flash { .. } => {
+                *self = Self::spawn(text, label);
+            }
+        }
+    }
+
+    fn spawn(text: String, label: &'static str) -> Self {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(crate::clipboard::copy(&text));
+        });
+        Self::InFlight {
+            receiver,
+            label,
+            since: Some(Instant::now()),
+            queued: None,
+        }
+    }
+
+    fn poll(&mut self) {
+        let outcome = match self {
+            Self::InFlight { receiver, .. } => match receiver.try_recv() {
+                Ok(ok) => Some(ok),
+                Err(TryRecvError::Disconnected) => Some(false),
+                Err(TryRecvError::Empty) => return,
+            },
+            Self::Idle | Self::Flash { .. } => return,
+        };
+        if let Self::InFlight { label, queued, .. } = std::mem::replace(self, Self::Idle) {
+            if let Some((next_text, next_label)) = queued {
+                *self = Self::spawn(next_text, next_label);
+            } else {
+                let message = if outcome == Some(true) {
+                    label
+                } else {
+                    "Clipboard unavailable; Ctrl+Y retries"
+                };
+                *self = Self::Flash {
+                    message,
+                    since: Instant::now(),
+                };
+            }
+        }
+    }
+
+    fn clear_status(&mut self) {
+        match self {
+            Self::Flash { .. } => *self = Self::Idle,
+            Self::InFlight { since, .. } => *since = None,
+            Self::Idle => {}
+        }
+    }
+
+    fn status(&self) -> Option<(&'static str, Instant)> {
+        match self {
+            Self::Idle => None,
+            Self::Flash { message, since } => Some((*message, *since)),
+            Self::InFlight { since, .. } => since.map(|when| ("Copying selection…", when)),
+        }
+    }
+
+    #[cfg(test)]
+    fn active_label(&self) -> Option<&'static str> {
+        match self {
+            Self::Idle => None,
+            Self::Flash { message, .. } => Some(*message),
+            Self::InFlight { label, queued, .. } => {
+                Some(queued.as_ref().map_or(*label, |(_, next)| *next))
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn is_in_flight(&self) -> bool {
+        matches!(self, Self::InFlight { .. })
+    }
+}
+
+/// Off-thread Git location probe statechart: guarantees at most one probe in
+/// flight while coalescing any refresh requested before it lands.
+enum LocationProbe {
+    Fresh,
+    Dirty,
+    InFlight {
+        receiver: Receiver<(String, Option<location::GitStatus>)>,
+        dirty_again: bool,
+    },
+}
+
+impl LocationProbe {
+    fn mark_dirty(&mut self) {
+        match self {
+            Self::Fresh => *self = Self::Dirty,
+            Self::Dirty => {}
+            Self::InFlight { dirty_again, .. } => *dirty_again = true,
+        }
+    }
+
+    fn start(&mut self) {
+        match self {
+            Self::InFlight { dirty_again, .. } => *dirty_again = true,
+            Self::Fresh | Self::Dirty => {
+                let (sender, receiver) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    let _ = sender.send(location::current());
+                });
+                *self = Self::InFlight {
+                    receiver,
+                    dirty_again: false,
+                };
+            }
+        }
+    }
+
+    fn poll(&mut self) -> Option<(String, Option<location::GitStatus>)> {
+        let mut landed = None;
+        if let Self::InFlight {
+            receiver,
+            dirty_again,
+        } = self
+        {
+            match receiver.try_recv() {
+                Ok(snapshot) => {
+                    landed = Some(snapshot);
+                    *self = if *dirty_again {
+                        Self::Dirty
+                    } else {
+                        Self::Fresh
+                    };
+                }
+                Err(TryRecvError::Empty) => return None,
+                Err(TryRecvError::Disconnected) => {
+                    *self = if *dirty_again {
+                        Self::Dirty
+                    } else {
+                        Self::Fresh
+                    };
+                }
+            }
+        }
+        if matches!(self, Self::Dirty) {
+            self.start();
+        }
+        landed
+    }
+
+    #[cfg(test)]
+    fn wait(&mut self) -> Option<(String, Option<location::GitStatus>)> {
+        let Self::InFlight {
+            receiver,
+            dirty_again,
+        } = std::mem::replace(self, Self::Fresh)
+        else {
+            return None;
+        };
+        let landed = receiver.recv().ok();
+        if dirty_again {
+            *self = Self::Dirty;
+        }
+        landed
+    }
+
+    #[cfg(test)]
+    fn is_in_flight(&self) -> bool {
+        matches!(self, Self::InFlight { .. })
+    }
+
+    #[cfg(test)]
+    fn is_dirty(&self) -> bool {
+        matches!(
+            self,
+            Self::Dirty
+                | Self::InFlight {
+                    dirty_again: true,
+                    ..
+                }
+        )
+    }
+}
+
 /// Active turn lifecycle on the chat screen. All in-flight turn resources live
-/// inside `Active` so an idle screen can never retain stale turn state.
+/// inside `Active` so an idle screen can never retain stale turn state, and
+/// mutually exclusive sub-states live in [`TurnPhase`].
 enum TurnState {
     Idle,
     Active(Box<ActiveTurn>),
+}
+
+/// Mutually exclusive sub-states of an active turn.
+enum TurnPhase {
+    Waiting,
+    Streaming {
+        reply_index: usize,
+    },
+    /// The backend is between connection attempts: `(next attempt, of)`.
+    Reconnecting {
+        attempt: u8,
+        attempts: u8,
+    },
+    AwaitingApproval(Box<approval::PendingApproval>),
+    /// Call id, transient transcript row, and raw prefix (UTF-8 may split between reads).
+    RunningCommand {
+        call_id: String,
+        row: usize,
+        prefix: Vec<u8>,
+    },
 }
 
 struct ActiveTurn {
@@ -164,12 +382,67 @@ struct ActiveTurn {
     /// Set for real submitted turns; `None` only when tests drive `apply_event`
     /// directly without submitting a turn.
     started: Option<Instant>,
-    streaming_reply: Option<usize>,
-    approval: Option<approval::PendingApproval>,
-    /// The backend is between connection attempts: (next attempt, of).
-    reconnecting: Option<(u8, u8)>,
-    /// Call id, transient transcript row, and raw prefix (UTF-8 may split between reads).
-    live_command: Option<(String, usize, Vec<u8>)>,
+    phase: TurnPhase,
+}
+
+impl ActiveTurn {
+    fn clear_phase(&mut self) {
+        self.phase = TurnPhase::Waiting;
+    }
+
+    fn take_approval(&mut self) -> Option<Box<approval::PendingApproval>> {
+        if matches!(self.phase, TurnPhase::AwaitingApproval(_)) {
+            if let TurnPhase::AwaitingApproval(pending) =
+                std::mem::replace(&mut self.phase, TurnPhase::Waiting)
+            {
+                return Some(pending);
+            }
+        }
+        None
+    }
+
+    fn take_live_command(&mut self) -> Option<(String, usize, Vec<u8>)> {
+        if matches!(self.phase, TurnPhase::RunningCommand { .. }) {
+            if let TurnPhase::RunningCommand {
+                call_id,
+                row,
+                prefix,
+            } = std::mem::replace(&mut self.phase, TurnPhase::Waiting)
+            {
+                return Some((call_id, row, prefix));
+            }
+        }
+        None
+    }
+
+    fn streaming_reply(&self) -> Option<usize> {
+        match self.phase {
+            TurnPhase::Streaming { reply_index } => Some(reply_index),
+            _ => None,
+        }
+    }
+
+    fn approval(&self) -> Option<&approval::PendingApproval> {
+        match &self.phase {
+            TurnPhase::AwaitingApproval(pending) => Some(pending),
+            _ => None,
+        }
+    }
+
+    fn approval_mut(&mut self) -> Option<&mut approval::PendingApproval> {
+        match &mut self.phase {
+            TurnPhase::AwaitingApproval(pending) => Some(pending),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    fn reconnecting(&self) -> Option<(u8, u8)> {
+        match self.phase {
+            TurnPhase::Reconnecting { attempt, attempts } => Some((attempt, attempts)),
+            _ => None,
+        }
+    }
 }
 
 impl TurnState {
@@ -177,10 +450,7 @@ impl TurnState {
         Self::Active(Box::new(ActiveTurn {
             receiver: Some(receiver),
             started: Some(Instant::now()),
-            streaming_reply: None,
-            approval: None,
-            reconnecting: None,
-            live_command: None,
+            phase: TurnPhase::Waiting,
         }))
     }
 
@@ -207,10 +477,7 @@ impl TurnState {
             *self = Self::Active(Box::new(ActiveTurn {
                 receiver: None,
                 started: None,
-                streaming_reply: None,
-                approval: None,
-                reconnecting: None,
-                live_command: None,
+                phase: TurnPhase::Waiting,
             }));
         }
         match self {
@@ -227,15 +494,15 @@ impl TurnState {
     }
 
     fn has_approval(&self) -> bool {
-        self.active().is_some_and(|turn| turn.approval.is_some())
+        self.approval().is_some()
     }
 
     fn approval(&self) -> Option<&approval::PendingApproval> {
-        self.active().and_then(|turn| turn.approval.as_ref())
+        self.active().and_then(ActiveTurn::approval)
     }
 
     fn streaming_reply(&self) -> Option<usize> {
-        self.active().and_then(|turn| turn.streaming_reply)
+        self.active().and_then(ActiveTurn::streaming_reply)
     }
 
     #[cfg(test)]
@@ -401,7 +668,6 @@ impl ChatScreen {
             appearance: appearance::Appearance::DEFAULT,
             workspace_root: std::env::current_dir().unwrap_or_default(),
             click_origin: None,
-            copy_label: "Selection copied",
             status: crate::osc7501::Reporter::for_stdout(),
             state_dir: state_dir.clone(),
             selection: parse_selection(selection),
@@ -419,9 +685,7 @@ impl ChatScreen {
             settings_menu: CommandMenu::default(),
             skill_menu: skill_menu::SkillMenu::default(),
             text_selection: selection::Selection::default(),
-            copy_receiver: None,
-            pending_copy: None,
-            copy_status: None,
+            copy: CopyState::Idle,
             scroll_from_bottom: 0,
             auto_scroll_at: None,
             transcript_area: Rect::default(),
@@ -430,8 +694,7 @@ impl ChatScreen {
             spinner_frame: 0,
             layout: transcript::render::TranscriptLayout::new(),
             dirty: transcript::render::Dirty::From(0),
-            location_dirty: false,
-            location_receiver: None,
+            location_probe: LocationProbe::Fresh,
             expanded_tools: false,
             resend_available: false,
             turn_skills: Vec::new(),
@@ -760,7 +1023,7 @@ impl ChatScreen {
                         count,
                     );
                     self.click_origin = Some((mouse.column, mouse.row));
-                    self.copy_status = None;
+                    self.copy.clear_status();
                 }
                 MouseEventKind::Drag(MouseButton::Left) => self.text_selection.drag(
                     mouse.column,
@@ -947,7 +1210,7 @@ impl ChatScreen {
                     self.cancel_response(backend);
                 } else {
                     self.text_selection.clear();
-                    self.copy_status = None;
+                    self.copy.clear_status();
                 }
                 Ok(ScreenAction::Continue)
             }
@@ -1112,7 +1375,7 @@ impl ChatScreen {
             return;
         }
         self.settings_menu.reset();
-        self.copy_status = None;
+        self.copy.clear_status();
         // Start on the newest visible row; the draft is left untouched.
         let last_visible = count
             .saturating_sub(self.scroll_from_bottom)
@@ -1154,7 +1417,7 @@ impl ChatScreen {
             }
             SelectionKey::Exit => {
                 self.text_selection.clear();
-                self.copy_status = None;
+                self.copy.clear_status();
             }
             SelectionKey::Ignore => {}
         }
@@ -1184,12 +1447,11 @@ impl ChatScreen {
             preferences::CopyForm::Raw => self.text_selection.raw_text(rows),
         };
         if let Some(text) = text {
-            self.copy_label = match form {
+            let label = match form {
                 preferences::CopyForm::Rendered => "Selection copied",
                 preferences::CopyForm::Raw => "Selection copied (raw markdown)",
             };
-            self.pending_copy = Some(text);
-            self.poll_clipboard();
+            self.copy.queue(text, label);
         }
     }
 
@@ -1244,33 +1506,13 @@ impl ChatScreen {
                 }
             }
             transcript::render::Target::Copy(text) => {
-                self.copy_label = "Code block copied";
-                self.pending_copy = Some(text.to_string());
-                self.poll_clipboard();
+                self.copy.queue(text.to_string(), "Code block copied");
             }
         }
     }
 
     fn poll_clipboard(&mut self) {
-        if let Some(receiver) = &self.copy_receiver {
-            match receiver.try_recv() {
-                Ok(true) => self.copy_status = Some((self.copy_label, Instant::now())),
-                Ok(false) | Err(TryRecvError::Disconnected) => {
-                    self.copy_status =
-                        Some(("Clipboard unavailable; Ctrl+Y retries", Instant::now()))
-                }
-                Err(TryRecvError::Empty) => return,
-            }
-            self.copy_receiver = None;
-        }
-        if let Some(text) = self.pending_copy.take() {
-            let (sender, receiver) = std::sync::mpsc::channel();
-            self.copy_receiver = Some(receiver);
-            self.copy_status = Some(("Copying selection…", Instant::now()));
-            std::thread::spawn(move || {
-                let _ = sender.send(crate::clipboard::copy(&text));
-            });
-        }
+        self.copy.poll();
     }
 
     fn poll_backend(&mut self) {
@@ -1337,20 +1579,9 @@ impl ChatScreen {
     /// Land a finished Git status probe, then start the one a drained batch
     /// of tool returns asked for. One probe at a time, never on this thread.
     fn poll_location(&mut self) {
-        if let Some(receiver) = &self.location_receiver {
-            match receiver.try_recv() {
-                Ok((directory, git_status)) => {
-                    self.location_receiver = None;
-                    self.location_directory = directory;
-                    self.location_git = git_status;
-                }
-                Err(TryRecvError::Empty) => {}
-                Err(TryRecvError::Disconnected) => self.location_receiver = None,
-            }
-        }
-        if self.location_dirty && self.location_receiver.is_none() {
-            self.location_dirty = false;
-            self.refresh_location();
+        if let Some((directory, git_status)) = self.location_probe.poll() {
+            self.location_directory = directory;
+            self.location_git = git_status;
         }
     }
 
@@ -1412,7 +1643,8 @@ impl ChatScreen {
         let accent = Style::default().fg(self.modes.color());
         let mut activity_style = accent;
         let activity = if let Some((status, _)) = self
-            .copy_status
+            .copy
+            .status()
             .filter(|(_, when)| when.elapsed() < Duration::from_secs(4))
         {
             format!("{status} ")
@@ -1438,10 +1670,14 @@ impl ChatScreen {
         } else if let Some(active) = self.turn.active() {
             activity_style = transcript::theme::dim();
             let spinner = SPINNER[self.spinner_frame % SPINNER.len()];
-            let verb = match active.reconnecting {
-                Some((attempt, attempts)) => format!("Reconnecting {attempt}/{attempts}"),
-                None if active.live_command.is_some() => "Running command".to_string(),
-                None => "Thinking...".to_string(),
+            let verb = match &active.phase {
+                TurnPhase::Reconnecting { attempt, attempts } => {
+                    format!("Reconnecting {attempt}/{attempts}")
+                }
+                TurnPhase::RunningCommand { .. } => "Running command".to_string(),
+                TurnPhase::Waiting
+                | TurnPhase::Streaming { .. }
+                | TurnPhase::AwaitingApproval(_) => "Thinking...".to_string(),
             };
             let clock = active
                 .started
@@ -1893,12 +2129,14 @@ impl ChatScreen {
         let previous_rows = (self.scroll_from_bottom > 0).then(|| self.row_count());
         if !matches!(event, ResponseEvent::Reconnecting { .. }) {
             if let Some(active) = self.turn.active_mut() {
-                active.reconnecting = None;
+                if matches!(active.phase, TurnPhase::Reconnecting { .. }) {
+                    active.clear_phase();
+                }
             }
         }
         let finished = match event {
             ResponseEvent::Reconnecting { attempt, attempts } => {
-                self.turn.ensure_active().reconnecting = Some((attempt, attempts));
+                self.turn.ensure_active().phase = TurnPhase::Reconnecting { attempt, attempts };
                 false
             }
             ResponseEvent::TextDelta(text) => {
@@ -1925,7 +2163,9 @@ impl ChatScreen {
                 self.messages[index].tool = Some(ToolPayload::Calls { calls, native });
                 self.mark_dirty(index);
                 if let Some(active) = self.turn.active_mut() {
-                    active.streaming_reply = None;
+                    if matches!(active.phase, TurnPhase::Streaming { .. }) {
+                        active.clear_phase();
+                    }
                 }
                 false
             }
@@ -1945,9 +2185,7 @@ impl ChatScreen {
                 self.messages[pending.notice_index].text = pending.prompt();
                 self.mark_dirty(pending.notice_index);
                 // Replacing an unanswered approval drops its reply: a denial.
-                let active = self.turn.ensure_active();
-                active.approval = Some(pending);
-                active.streaming_reply = None;
+                self.turn.ensure_active().phase = TurnPhase::AwaitingApproval(Box::new(pending));
                 false
             }
             ResponseEvent::Usage {
@@ -1971,7 +2209,11 @@ impl ChatScreen {
             ResponseEvent::CommandStarted { call_id } => {
                 let index = self.messages.len();
                 self.push_notice("Running command …".into());
-                self.turn.ensure_active().live_command = Some((call_id.clone(), index, Vec::new()));
+                self.turn.ensure_active().phase = TurnPhase::RunningCommand {
+                    call_id: call_id.clone(),
+                    row: index,
+                    prefix: Vec::new(),
+                };
                 self.recorder.command_started(call_id);
                 self.report_status(crate::osc7501::State::Working, "running command");
                 false
@@ -1980,16 +2222,21 @@ impl ChatScreen {
                 let update = self
                     .turn
                     .active_mut()
-                    .and_then(|active| active.live_command.as_mut())
-                    .filter(|(id, _, _)| id == &call_id)
-                    .map(|(_, row, prefix)| {
-                        let room = (32usize * 1024).saturating_sub(prefix.len());
-                        prefix.extend_from_slice(&bytes[..room.min(bytes.len())]);
-                        let text: String = String::from_utf8_lossy(prefix)
-                            .chars()
-                            .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
-                            .collect();
-                        (*row, text)
+                    .and_then(|active| match &mut active.phase {
+                        TurnPhase::RunningCommand {
+                            call_id: id,
+                            row,
+                            prefix,
+                        } if id == &call_id => {
+                            let room = (32usize * 1024).saturating_sub(prefix.len());
+                            prefix.extend_from_slice(&bytes[..room.min(bytes.len())]);
+                            let text: String = String::from_utf8_lossy(prefix)
+                                .chars()
+                                .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+                                .collect();
+                            Some((*row, text))
+                        }
+                        _ => None,
                     });
                 if let Some((index, text)) = update {
                     if !self.is_live_command_row(index) {
@@ -2003,7 +2250,7 @@ impl ChatScreen {
             ResponseEvent::ToolCallReturned => {
                 // A tool may change HEAD even when it reports an error.
                 // Refresh once per drained batch, never on the rendering timer.
-                self.location_dirty = true;
+                self.location_probe.mark_dirty();
                 false
             }
             ResponseEvent::ToolResult {
@@ -2019,7 +2266,7 @@ impl ChatScreen {
                 let replace = self
                     .turn
                     .active_mut()
-                    .and_then(|active| active.live_command.take())
+                    .and_then(ActiveTurn::take_live_command)
                     .filter(|(id, _, _)| id == &call_id)
                     .map(|(_, row, _)| row);
                 let presentation = ahi_durable::ToolPresentation::new(detail, elapsed);
@@ -2049,23 +2296,26 @@ impl ChatScreen {
                     self.push_message(message);
                 }
                 if let Some(active) = self.turn.active_mut() {
-                    active.streaming_reply = None;
+                    if matches!(active.phase, TurnPhase::Streaming { .. }) {
+                        active.clear_phase();
+                    }
                 }
                 false
             }
             ResponseEvent::Completed => {
-                if let Some(active) = self.turn.active_mut() {
-                    active.approval = None;
-                }
-                self.recorder.end_turn();
                 let answer = self
                     .turn
                     .streaming_reply()
                     .map_or("", |i| self.messages[i].text.as_str());
-                self.report_status(crate::osc7501::State::Done, answer);
+                let answer_owned = answer.to_string();
+                if let Some(active) = self.turn.active_mut() {
+                    let _ = active.take_approval();
+                }
+                self.recorder.end_turn();
+                self.report_status(crate::osc7501::State::Done, &answer_owned);
                 // Diagnose the current completed reply only. Quoted markup is
                 // never authority to dispatch a call, infer a denial or retry.
-                if answer.trim_start().starts_with("<tool_call>")
+                if answer_owned.trim_start().starts_with("<tool_call>")
                     && !self
                         .messages
                         .iter()
@@ -2081,7 +2331,7 @@ impl ChatScreen {
             ResponseEvent::Failed { message, kind } => {
                 self.interrupt_command();
                 if let Some(active) = self.turn.active_mut() {
-                    active.approval = None;
+                    let _ = active.take_approval();
                 }
                 // A failed turn must not fire the next queued prompt: the
                 // failure may be ambiguous and the effects unverified.
@@ -2148,7 +2398,7 @@ impl ChatScreen {
         }
         let index = self.messages.len();
         self.push_message(ChatMessage::new(TranscriptRole::Assistant, ""));
-        self.turn.ensure_active().streaming_reply = Some(index);
+        self.turn.ensure_active().phase = TurnPhase::Streaming { reply_index: index };
         index
     }
 
@@ -2166,7 +2416,7 @@ impl ChatScreen {
         }
         backend.cancel_on_exit().map_err(Error::new)?;
         let receiver = self.turn.active_mut().and_then(|active| {
-            active.approval = None;
+            let _ = active.take_approval();
             active.receiver.take()
         });
         if backend.session_id().is_none() {
@@ -2215,7 +2465,7 @@ impl ChatScreen {
         if let Some((_, row, _)) = self
             .turn
             .active_mut()
-            .and_then(|active| active.live_command.take())
+            .and_then(ActiveTurn::take_live_command)
             .filter(|(_, row, _)| self.is_live_command_row(*row))
         {
             self.messages[row].text =
@@ -2232,8 +2482,11 @@ impl ChatScreen {
         backend.cancel();
         self.recorder.cancel_turn();
         self.modes.active = None;
-        // Drops receiver, approval, reconnect counter, live command, and start time atomically.
-        let streaming_reply = self.turn.finish().and_then(|active| active.streaming_reply);
+        // Drops receiver, active phase, and start time atomically.
+        let streaming_reply = self
+            .turn
+            .finish()
+            .and_then(|active| active.streaming_reply());
         let kept = streaming_reply.is_some_and(|index| {
             if self.messages[index].text.is_empty() {
                 self.messages.remove(index);
@@ -2259,11 +2512,7 @@ impl ChatScreen {
     }
 
     fn answer_approval(&mut self, answer: approval::ApprovalKey) {
-        let Some(pending) = self
-            .turn
-            .active_mut()
-            .and_then(|active| active.approval.as_mut())
-        else {
+        let Some(pending) = self.turn.active_mut().and_then(ActiveTurn::approval_mut) else {
             return;
         };
         let complete = pending.apply(answer);
@@ -2274,11 +2523,7 @@ impl ChatScreen {
         }
         self.mark_dirty(notice_index);
         if complete {
-            if let Some(pending) = self
-                .turn
-                .active_mut()
-                .and_then(|active| active.approval.take())
-            {
+            if let Some(pending) = self.turn.active_mut().and_then(ActiveTurn::take_approval) {
                 pending.finish();
             }
             self.report_status(crate::osc7501::State::Working, "");
@@ -2290,25 +2535,15 @@ impl ChatScreen {
     /// footer keeps its last snapshot until the probe lands, so `git status`
     /// on a large tree never stalls a keystroke or a frame.
     fn refresh_location(&mut self) {
-        if self.location_receiver.is_some() {
-            self.location_dirty = true;
-            return;
-        }
-        let (sender, receiver) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = sender.send(location::current());
-        });
-        self.location_receiver = Some(receiver);
+        self.location_probe.start();
     }
 
     /// Block until the in-flight Git status probe lands. Tests only.
     #[cfg(test)]
     fn wait_for_location(&mut self) {
-        if let Some(receiver) = self.location_receiver.take() {
-            if let Ok((directory, git_status)) = receiver.recv() {
-                self.location_directory = directory;
-                self.location_git = git_status;
-            }
+        if let Some((directory, git_status)) = self.location_probe.wait() {
+            self.location_directory = directory;
+            self.location_git = git_status;
         }
     }
 
@@ -2689,7 +2924,7 @@ mod tests {
         assert!(screen
             .turn
             .active()
-            .and_then(|active| active.reconnecting)
+            .and_then(ActiveTurn::reconnecting)
             .is_none());
         assert!(screen.resend_available);
         assert_eq!(
@@ -3230,18 +3465,18 @@ mod tests {
         let mut screen = screen_in(&state);
         // Construction starts a probe; the footer keeps its empty snapshot
         // until the probe lands rather than waiting on `git status`.
-        assert!(screen.location_receiver.is_some());
+        assert!(screen.location_probe.is_in_flight());
         screen.wait_for_location();
-        assert!(screen.location_receiver.is_none());
+        assert!(!screen.location_probe.is_in_flight());
         assert!(!screen.location_directory.is_empty());
         // A request while one is in flight is remembered, not stacked.
         screen.refresh_location();
         screen.refresh_location();
-        assert!(screen.location_dirty);
+        assert!(screen.location_probe.is_dirty());
         screen.wait_for_location();
         screen.poll_location();
-        assert!(!screen.location_dirty);
-        assert!(screen.location_receiver.is_some());
+        assert!(!screen.location_probe.is_dirty());
+        assert!(screen.location_probe.is_in_flight());
         screen.wait_for_location();
     }
 
@@ -4377,7 +4612,7 @@ mod tests {
             .unwrap();
         assert_eq!(screen.text_selection.edge(screen.transcript_area), None);
         assert!(!screen.auto_scroll());
-        assert!(screen.pending_copy.is_some() || screen.copy_receiver.is_some());
+        assert!(screen.copy.is_in_flight());
         assert_eq!(screen.input_text(), "keep draft");
         assert!(backend.requests.is_empty());
         fs::remove_dir_all(state).unwrap();
@@ -4448,7 +4683,7 @@ mod tests {
             .apply_terminal_event(key(KeyCode::Char('y'), KeyModifiers::NONE), &mut backend)
             .unwrap();
         assert!(!screen.text_selection.keyboard_active());
-        assert!(screen.pending_copy.is_some() || screen.copy_receiver.is_some());
+        assert!(screen.copy.is_in_flight());
         // The highlight stays for a retry; Esc clears it.
         assert_eq!(
             screen.text_selection.text(&rows).as_deref(),
@@ -4845,10 +5080,10 @@ mod tests {
                 &mut backend,
             )
             .unwrap();
-        assert_eq!(screen.copy_label, "Code block copied");
-        assert!(screen.copy_receiver.is_some() || screen.pending_copy.is_none());
+        assert_eq!(screen.copy.active_label(), Some("Code block copied"));
+        assert!(screen.copy.is_in_flight());
         // A click on plain text does nothing.
-        screen.copy_label = "Selection copied";
+        screen.copy = CopyState::Idle;
         screen
             .apply_terminal_event(
                 mouse(MouseEventKind::Down(MouseButton::Left), area.x, area.y),
@@ -4861,7 +5096,7 @@ mod tests {
                 &mut backend,
             )
             .unwrap();
-        assert_eq!(screen.copy_label, "Selection copied");
+        assert_eq!(screen.copy.active_label(), None);
         // A drag over the same header selects text instead of activating it.
         screen
             .apply_terminal_event(
@@ -4918,7 +5153,10 @@ mod tests {
         screen
             .apply_terminal_event(key(KeyCode::Char('Y'), KeyModifiers::SHIFT), &mut backend)
             .unwrap();
-        assert_eq!(screen.copy_label, "Selection copied (raw markdown)");
+        assert_eq!(
+            screen.copy.active_label(),
+            Some("Selection copied (raw markdown)")
+        );
         // `/copy raw` makes `y` yank the source too, and the choice persists.
         screen
             .apply_terminal_event(key(KeyCode::Esc, KeyModifiers::NONE), &mut backend)
@@ -5934,5 +6172,291 @@ mod tests {
             .unwrap();
         assert!(rows[header + 2].contains("replacement text"));
         fs::remove_dir_all(state).unwrap();
+    }
+
+    #[test]
+    fn mbt_chat_screen_turn_phase_and_queue_statechart() {
+        use proptest::prelude::*;
+        use proptest::test_runner::{Config, TestRunner};
+
+        #[derive(Debug, Clone)]
+        enum ScreenOp {
+            Submit(String),
+            Reconnect { attempt: u8 },
+            TextDelta(String),
+            ToolCallsRequested,
+            ToolApprovalRequested { calls: usize },
+            AnswerApproval(bool),
+            CommandStarted(String),
+            CommandStdout(String),
+            ToolResult { call_id: String, exit_code: i32 },
+            CompleteTurn,
+            FailTurn,
+            CancelResponse,
+            MarkLocationDirty,
+        }
+
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        enum RefTurn {
+            Idle,
+            Waiting,
+            Streaming,
+            Reconnecting(u8, u8),
+            AwaitingApproval(usize),
+            RunningCommand(String),
+        }
+
+        let op_strategy = prop_oneof![
+            3 => "[a-z]{2,8}".prop_map(ScreenOp::Submit),
+            2 => (1u8..=3).prop_map(|attempt| ScreenOp::Reconnect { attempt }),
+            4 => "[a-z ]{1,12}".prop_map(ScreenOp::TextDelta),
+            2 => Just(ScreenOp::ToolCallsRequested),
+            2 => (1usize..=2).prop_map(|calls| ScreenOp::ToolApprovalRequested { calls }),
+            2 => any::<bool>().prop_map(ScreenOp::AnswerApproval),
+            2 => prop_oneof![Just("c1"), Just("c2")].prop_map(|s| ScreenOp::CommandStarted(s.into())),
+            2 => "[a-z0-9]{1,8}".prop_map(ScreenOp::CommandStdout),
+            2 => (prop_oneof![Just("c1"), Just("c2")], prop_oneof![Just(0i32), Just(1i32)])
+                .prop_map(|(call_id, exit_code)| ScreenOp::ToolResult {
+                    call_id: call_id.into(),
+                    exit_code,
+                }),
+            2 => Just(ScreenOp::CompleteTurn),
+            1 => Just(ScreenOp::FailTurn),
+            2 => Just(ScreenOp::CancelResponse),
+            1 => Just(ScreenOp::MarkLocationDirty),
+        ];
+
+        let mut runner = TestRunner::new(Config {
+            cases: 40,
+            failure_persistence: None,
+            ..Config::default()
+        });
+        runner
+            .run(&prop::collection::vec(op_strategy, 1..=20), |ops| {
+                let state = crate::fixture_directory::create_unique_fixture_directory("chat-mbt");
+                let mut screen = screen_in(&state);
+                screen.wait_for_location();
+                let mut backend = HangingBackend {
+                    requests: Vec::new(),
+                    sender: None,
+                    cancels: 0,
+                };
+                let mut ref_turn = RefTurn::Idle;
+                let mut ref_queue_len = 0usize;
+                let mut ref_queue_held = false;
+
+                for op in ops {
+                    match op {
+                        ScreenOp::Submit(text) => {
+                            screen.set_input_text(&text);
+                            screen
+                                .apply_action(KeyAction::Submit, &mut backend)
+                                .unwrap();
+                            if ref_turn == RefTurn::Idle && ref_queue_len == 0 {
+                                ref_turn = RefTurn::Waiting;
+                            } else {
+                                ref_queue_len += 1;
+                            }
+                        }
+                        ScreenOp::Reconnect { attempt } => {
+                            if ref_turn != RefTurn::Idle {
+                                let finished = screen.apply_event(ResponseEvent::Reconnecting {
+                                    attempt,
+                                    attempts: 3,
+                                });
+                                prop_assert!(!finished);
+                                ref_turn = RefTurn::Reconnecting(attempt, 3);
+                            }
+                        }
+                        ScreenOp::TextDelta(delta) => {
+                            if ref_turn != RefTurn::Idle {
+                                let finished = screen.apply_event(ResponseEvent::TextDelta(delta));
+                                prop_assert!(!finished);
+                                ref_turn = RefTurn::Streaming;
+                            }
+                        }
+                        ScreenOp::ToolCallsRequested => {
+                            if ref_turn != RefTurn::Idle {
+                                let finished =
+                                    screen.apply_event(ResponseEvent::ToolCallsRequested {
+                                        calls: vec![crate::tools::ToolCall {
+                                            id: "c1".into(),
+                                            name: "read_file".into(),
+                                            arguments: serde_json::Map::new(),
+                                        }],
+                                        native: None,
+                                    });
+                                prop_assert!(!finished);
+                                ref_turn = RefTurn::Waiting;
+                            }
+                        }
+                        ScreenOp::ToolApprovalRequested { calls } => {
+                            if ref_turn != RefTurn::Idle {
+                                let (tx, _rx) = mpsc::channel();
+                                let proposed = (0..calls)
+                                    .map(|i| crate::agent::backend::ProposedAction {
+                                        call_id: format!("a{i}"),
+                                        tool: "write_file".into(),
+                                        target: "src/a.rs".into(),
+                                        grant_prefix: "src".into(),
+                                        detail: "write".into(),
+                                    })
+                                    .collect();
+                                let finished =
+                                    screen.apply_event(ResponseEvent::ToolApprovalRequested(
+                                        crate::agent::backend::ApprovalRequest {
+                                            batch: 0,
+                                            calls: proposed,
+                                            reply: crate::agent::backend::ApprovalReply::new(0, tx),
+                                        },
+                                    ));
+                                prop_assert!(!finished);
+                                ref_turn = RefTurn::AwaitingApproval(calls);
+                            }
+                        }
+                        ScreenOp::AnswerApproval(allow) => {
+                            if let RefTurn::AwaitingApproval(remaining) = ref_turn {
+                                let key = if allow {
+                                    approval::ApprovalKey::Approve
+                                } else {
+                                    approval::ApprovalKey::Deny
+                                };
+                                screen.answer_approval(key);
+                                ref_turn = if remaining <= 1 {
+                                    RefTurn::Waiting
+                                } else {
+                                    RefTurn::AwaitingApproval(remaining - 1)
+                                };
+                            }
+                        }
+                        ScreenOp::CommandStarted(call_id) => {
+                            if ref_turn != RefTurn::Idle {
+                                let finished = screen.apply_event(ResponseEvent::CommandStarted {
+                                    call_id: call_id.clone(),
+                                });
+                                prop_assert!(!finished);
+                                ref_turn = RefTurn::RunningCommand(call_id);
+                            }
+                        }
+                        ScreenOp::CommandStdout(text) => {
+                            if let RefTurn::RunningCommand(ref call_id) = ref_turn {
+                                let finished = screen.apply_event(ResponseEvent::CommandStdout {
+                                    call_id: call_id.clone(),
+                                    bytes: text.into_bytes(),
+                                });
+                                prop_assert!(!finished);
+                            }
+                        }
+                        ScreenOp::ToolResult { call_id, exit_code } => {
+                            if ref_turn != RefTurn::Idle {
+                                let finished = screen.apply_event(ResponseEvent::ToolResult {
+                                    call_id: call_id.clone(),
+                                    tool: "run_command".into(),
+                                    output: "ok".into(),
+                                    content: "ok".into(),
+                                    exit_code,
+                                    detail: None,
+                                    elapsed: Duration::ZERO,
+                                    record: None,
+                                });
+                                prop_assert!(!finished);
+                                match &ref_turn {
+                                    RefTurn::RunningCommand(_)
+                                    | RefTurn::Streaming
+                                    | RefTurn::Reconnecting(_, _) => {
+                                        ref_turn = RefTurn::Waiting;
+                                    }
+                                    RefTurn::Waiting | RefTurn::AwaitingApproval(_) => {}
+                                    RefTurn::Idle => {}
+                                }
+                            }
+                        }
+                        ScreenOp::CompleteTurn => {
+                            if ref_turn != RefTurn::Idle {
+                                let finished = screen.apply_event(ResponseEvent::Completed);
+                                prop_assert!(finished);
+                                screen.turn = TurnState::Idle;
+                                screen.drain_prompt_queue(&mut backend);
+                                if !ref_queue_held && ref_queue_len > 0 {
+                                    ref_queue_len -= 1;
+                                    ref_turn = RefTurn::Waiting;
+                                } else {
+                                    ref_turn = RefTurn::Idle;
+                                }
+                            }
+                        }
+                        ScreenOp::FailTurn => {
+                            if ref_turn != RefTurn::Idle {
+                                let finished = screen.apply_event(ResponseEvent::Failed {
+                                    message: "boom".into(),
+                                    kind: crate::error::ErrorKind::Transport,
+                                });
+                                prop_assert!(finished);
+                                screen.turn = TurnState::Idle;
+                                ref_turn = RefTurn::Idle;
+                                ref_queue_held = true;
+                            }
+                        }
+                        ScreenOp::CancelResponse => {
+                            if ref_turn != RefTurn::Idle {
+                                screen.cancel_response(&mut backend);
+                                ref_turn = RefTurn::Idle;
+                                ref_queue_held = true;
+                            }
+                        }
+                        ScreenOp::MarkLocationDirty => {
+                            screen.apply_event(ResponseEvent::ToolCallReturned);
+                            if matches!(ref_turn, RefTurn::Reconnecting(_, _)) {
+                                ref_turn = RefTurn::Waiting;
+                            }
+                        }
+                    }
+
+                    // Step-by-step statechart invariant assertions against real ChatScreen.
+                    prop_assert_eq!(screen.turn.is_active(), ref_turn != RefTurn::Idle);
+                    prop_assert_eq!(screen.prompt_queue.len(), ref_queue_len);
+                    prop_assert_eq!(screen.prompt_queue_held, ref_queue_held);
+                    match &ref_turn {
+                        RefTurn::Idle => {
+                            prop_assert!(!screen.turn.has_approval());
+                            prop_assert!(screen.turn.streaming_reply().is_none());
+                        }
+                        RefTurn::Waiting => {
+                            prop_assert!(!screen.turn.has_approval());
+                            prop_assert!(screen.turn.streaming_reply().is_none());
+                            prop_assert!(screen
+                                .turn
+                                .active()
+                                .and_then(ActiveTurn::reconnecting)
+                                .is_none());
+                        }
+                        RefTurn::Streaming => {
+                            prop_assert!(screen.turn.streaming_reply().is_some());
+                            prop_assert!(!screen.turn.has_approval());
+                        }
+                        RefTurn::Reconnecting(a, n) => {
+                            prop_assert_eq!(
+                                screen.turn.active().and_then(ActiveTurn::reconnecting),
+                                Some((*a, *n))
+                            );
+                            prop_assert!(!screen.turn.has_approval());
+                        }
+                        RefTurn::AwaitingApproval(_) => {
+                            prop_assert!(screen.turn.has_approval());
+                            prop_assert!(screen.turn.streaming_reply().is_none());
+                        }
+                        RefTurn::RunningCommand(_) => {
+                            prop_assert!(!screen.turn.has_approval());
+                            prop_assert!(screen.turn.streaming_reply().is_none());
+                        }
+                    }
+                    // Render a frame in every reachable state to catch any UI layout/panic bug.
+                    let _ = draw_lines(&mut screen, 100, 16);
+                }
+
+                let _ = fs::remove_dir_all(&state);
+                Ok(())
+            })
+            .unwrap();
     }
 }

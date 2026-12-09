@@ -199,12 +199,144 @@ impl Inner {
 struct Live {
     scratch: crate::tools::Scratch,
     recorder: Recorder,
-    open: Option<OpenTurn>,
+    turn: LiveTurn,
     subscribers: Vec<SyncSender<Event>>,
-    /// Approvals waiting on a client, by ask id.
-    asks: HashMap<String, PendingAsk>,
     /// Result documents of turns this process closed, by run id.
     results: HashMap<String, Value>,
+}
+
+/// Single-session turn concurrency statechart mirroring
+/// `specs/ServiceTurnProtocol.tla` 1-to-1:
+/// - `Idle`: no active turn and no pending asks (orphaned asks are unrepresentable).
+/// - `Running`: turn executing with zero pending asks.
+/// - `AwaitingAsk`: turn paused waiting on one or more pending asks (`asks` is
+///   always non-empty; removing the last ask transitions back to `Running`).
+/// - `Cancelling`: cancellation requested; any asks open at cancel time are
+///   immediately settled `Unattended` so `Cancelling` holds zero asks.
+enum LiveTurn {
+    Idle,
+    Running(Box<OpenTurn>),
+    AwaitingAsk {
+        turn: Box<OpenTurn>,
+        asks: HashMap<String, PendingAsk>,
+    },
+    Cancelling(Box<OpenTurn>),
+}
+
+impl LiveTurn {
+    fn is_open(&self) -> bool {
+        !matches!(self, Self::Idle)
+    }
+
+    fn is_cancelled(&self) -> bool {
+        matches!(self, Self::Cancelling(_))
+    }
+
+    fn open_turn(&self) -> Option<&OpenTurn> {
+        match self {
+            Self::Idle => None,
+            Self::Running(turn) | Self::AwaitingAsk { turn, .. } | Self::Cancelling(turn) => {
+                Some(turn)
+            }
+        }
+    }
+
+    fn open_run_id(&self) -> Option<&str> {
+        self.open_turn().map(|turn| turn.run_id.as_str())
+    }
+
+    fn is_run_open(&self, run_id: &str) -> bool {
+        self.open_run_id() == Some(run_id)
+    }
+
+    fn asks(&self) -> Option<&HashMap<String, PendingAsk>> {
+        match self {
+            Self::AwaitingAsk { asks, .. } => Some(asks),
+            Self::Idle | Self::Running(_) | Self::Cancelling(_) => None,
+        }
+    }
+
+    fn start(&mut self, turn: OpenTurn) {
+        debug_assert!(
+            matches!(self, Self::Idle),
+            "LiveTurn::start called while a turn is already open"
+        );
+        *self = Self::Running(Box::new(turn));
+    }
+
+    /// Record a pending ask if the turn is still running/awaiting asks.
+    /// Returns `false` (and immediately answers `Unattended`) if the turn is
+    /// already cancelling or idle.
+    fn insert_ask(&mut self, ask_id: String, ask: PendingAsk) -> bool {
+        match std::mem::replace(self, Self::Idle) {
+            Self::Running(turn) => {
+                let mut asks = HashMap::new();
+                asks.insert(ask_id, ask);
+                *self = Self::AwaitingAsk { turn, asks };
+                true
+            }
+            Self::AwaitingAsk { turn, mut asks } => {
+                asks.insert(ask_id, ask);
+                *self = Self::AwaitingAsk { turn, asks };
+                true
+            }
+            other => {
+                *self = other;
+                ask.reply.send(vec![ToolDecision::Unattended; ask.calls]);
+                false
+            }
+        }
+    }
+
+    fn take_ask(&mut self, ask_id: &str) -> Option<PendingAsk> {
+        if !matches!(self, Self::AwaitingAsk { .. }) {
+            return None;
+        }
+        let Self::AwaitingAsk { turn, mut asks } = std::mem::replace(self, Self::Idle) else {
+            unreachable!("checked AwaitingAsk above");
+        };
+        let removed = asks.remove(ask_id);
+        *self = if asks.is_empty() {
+            Self::Running(turn)
+        } else {
+            Self::AwaitingAsk { turn, asks }
+        };
+        removed
+    }
+
+    /// Transition an active turn to `Cancelling`, immediately settling any
+    /// waiting asks as `Unattended` and returning the backend handle to cancel.
+    fn cancel(&mut self) -> Option<Arc<Mutex<HttpBackend>>> {
+        match std::mem::replace(self, Self::Idle) {
+            Self::Idle => None,
+            Self::Running(turn) => {
+                let backend = Arc::clone(&turn.backend);
+                *self = Self::Cancelling(turn);
+                Some(backend)
+            }
+            Self::AwaitingAsk { turn, asks } => {
+                for (_, ask) in asks {
+                    ask.reply.send(vec![ToolDecision::Unattended; ask.calls]);
+                }
+                let backend = Arc::clone(&turn.backend);
+                *self = Self::Cancelling(turn);
+                Some(backend)
+            }
+            Self::Cancelling(turn) => {
+                let backend = Arc::clone(&turn.backend);
+                *self = Self::Cancelling(turn);
+                Some(backend)
+            }
+        }
+    }
+
+    /// Close the turn back to `Idle`, returning any pending asks to drain.
+    fn close(&mut self) -> Vec<PendingAsk> {
+        match std::mem::replace(self, Self::Idle) {
+            Self::AwaitingAsk { asks, .. } => asks.into_values().collect(),
+            Self::Idle | Self::Running(_) | Self::Cancelling(_) => Vec::new(),
+        }
+    }
 }
 
 pub(crate) struct ParentAuthority {
@@ -222,7 +354,6 @@ struct OpenTurn {
     ),
     run_id: String,
     backend: Arc<Mutex<HttpBackend>>,
-    cancelled: bool,
 }
 
 /// An `ask` a client has not answered yet.
@@ -315,9 +446,9 @@ impl Service {
             ));
         }
         let turn = live
-            .open
-            .as_ref()
-            .filter(|turn| turn.run_id == run && !turn.cancelled)
+            .turn
+            .open_turn()
+            .filter(|turn| turn.run_id == run && !live.turn.is_cancelled())
             .ok_or_else(|| ServiceError::new("conflict", "parent turn is not running"))?;
         let (mode, prior) = turn.authority.clone();
         let current =
@@ -340,7 +471,7 @@ impl Service {
     pub(crate) fn open_turns(&self) -> usize {
         lock(&self.inner.lives)
             .values()
-            .filter(|live| lock(live).open.is_some())
+            .filter(|live| lock(live).turn.is_open())
             .count()
     }
 
@@ -430,7 +561,7 @@ impl Service {
             "tip": session.tip(),
             "active_parent": session.active_parent(),
             "settings": {"gateway": settings.gateway, "model": settings.model, "thinking": settings.thinking},
-            "open_run_id": live.open.as_ref().map(|open| open.run_id.clone()),
+            "open_run_id": live.turn.open_run_id(),
         }))
     }
 
@@ -492,7 +623,7 @@ impl Service {
     ) -> ServiceResult<Settings> {
         let live = self.live(id)?;
         let mut live = lock(&live);
-        if live.open.is_some() {
+        if live.turn.is_open() {
             return Err(ServiceError::new(
                 "conflict",
                 "a turn is running; settings change between turns",
@@ -569,14 +700,14 @@ impl Service {
                 }
                 return Ok(Submitted::Replayed(found));
             }
-            if live.open.as_ref().is_some_and(|open| open.run_id == run_id) {
+            if live.turn.is_run_open(run_id) {
                 return Err(ServiceError::new(
                     "conflict",
                     format!("run_id {run_id} is running"),
                 ));
             }
         }
-        if live.open.is_some() {
+        if live.turn.is_open() {
             return Err(ServiceError::new(
                 "conflict",
                 "a turn is running on this session",
@@ -682,13 +813,12 @@ impl Service {
             None => backend,
         };
         let backend = Arc::new(Mutex::new(backend));
-        live.open = Some(OpenTurn {
+        live.turn.start(OpenTurn {
             workspace: workdir,
             actions: request.tools.clone(),
             authority: (request.mode.clone(), policy),
             run_id: run_id.clone(),
             backend: Arc::clone(&backend),
-            cancelled: false,
         });
         let origin = request.origin;
         let turn = Turn {
@@ -725,7 +855,7 @@ impl Service {
     pub(crate) fn turn(&self, id: &str, run_id: &str) -> ServiceResult<Option<Value>> {
         let live = self.live(id)?;
         let live = lock(&live);
-        if live.open.as_ref().is_some_and(|open| open.run_id == run_id) {
+        if live.turn.is_run_open(run_id) {
             return Ok(None);
         }
         live.result_of(run_id).map(Some).ok_or_else(|| {
@@ -737,14 +867,15 @@ impl Service {
     pub(crate) fn cancel(&self, id: &str, run_id: &str) -> ServiceResult<()> {
         let live = self.live(id)?;
         let mut live = lock(&live);
-        let Some(open) = live.open.as_mut().filter(|open| open.run_id == run_id) else {
+        if !live.turn.is_run_open(run_id) {
             return Err(ServiceError::new(
                 "not_found",
                 format!("no turn {run_id} is running on session {id}"),
             ));
-        };
-        open.cancelled = true;
-        lock(&open.backend).cancel();
+        }
+        if let Some(backend) = live.turn.cancel() {
+            lock(&backend).cancel();
+        }
         Ok(())
     }
 
@@ -752,7 +883,7 @@ impl Service {
     pub(crate) fn answer(&self, id: &str, ask_id: &str, allow: &[bool]) -> ServiceResult<()> {
         let live = self.live(id)?;
         let mut live = lock(&live);
-        let Some(ask) = live.asks.remove(ask_id) else {
+        let Some(ask) = live.turn.take_ask(ask_id) else {
             return Err(ServiceError::new(
                 "not_found",
                 format!("no ask {ask_id} is waiting on session {id}"),
@@ -783,7 +914,7 @@ impl Service {
         let before = lives.len();
         lives.retain(|_, live| {
             let mut live = lock(live);
-            if live.open.is_some() {
+            if live.turn.is_open() {
                 return true;
             }
             live.emit(Event::Keepalive);
@@ -798,10 +929,9 @@ impl Service {
         let mut cancelled_turns = 0usize;
         for live in &lives {
             let mut live = lock(live);
-            if let Some(open) = live.open.as_mut() {
-                open.cancelled = true;
+            if let Some(backend) = live.turn.cancel() {
                 cancelled_turns += 1;
-                lock(&open.backend).cancel();
+                lock(&backend).cancel();
             }
         }
         self.inner.emit_trace(
@@ -811,7 +941,7 @@ impl Service {
         );
         let deadline = self.inner.clock.now() + grace;
         while self.inner.clock.now() < deadline
-            && lives.iter().any(|live| lock(live).open.is_some())
+            && lives.iter().any(|live| lock(live).turn.is_open())
         {
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -837,9 +967,8 @@ impl Live {
         Self {
             recorder,
             scratch: Default::default(),
-            open: None,
+            turn: LiveTurn::Idle,
             subscribers: Vec::new(),
-            asks: HashMap::new(),
             results: HashMap::new(),
         }
     }
@@ -978,10 +1107,7 @@ impl Turn {
             }
             self.settle_asks(&mut ledger, &mut probe_at);
             if closing_at.is_none() {
-                let cancelled = lock(&self.live)
-                    .open
-                    .as_ref()
-                    .is_some_and(|open| open.cancelled);
+                let cancelled = lock(&self.live).turn.is_cancelled();
                 let past_deadline = self
                     .deadline
                     .is_some_and(|deadline| self.service.clock.now() >= deadline);
@@ -996,7 +1122,7 @@ impl Turn {
         drop(receiver);
         ledger.close();
         let mut live = lock(&self.live);
-        let cancelled = live.open.as_ref().is_some_and(|open| open.cancelled);
+        let cancelled = live.turn.is_cancelled();
         let (status, error) = match outcome.expect("the loop ends with an outcome") {
             Ok(()) => (Status::Ok, None),
             Err(_) if cancelled => (Status::Cancelled, None),
@@ -1048,8 +1174,7 @@ impl Turn {
         }
         doc["prompt_sha256"] = json!(self.digest);
         live.results.insert(self.run_id.clone(), doc.clone());
-        live.asks.clear();
-        live.open = None;
+        let _ = live.turn.close();
         live.emit(Event::Turn {
             session: self.session.clone(),
             run_id: self.run_id.clone(),
@@ -1124,14 +1249,17 @@ impl Turn {
                             })
                         })
                         .collect();
-                    live.asks.insert(
+                    if !live.turn.insert_ask(
                         ask_id.clone(),
                         PendingAsk {
                             reply: request.reply,
                             calls: count,
                             since: self.service.clock.now(),
                         },
-                    );
+                    ) {
+                        ledger.unattended(count);
+                        return;
+                    }
                     self.service.emit_trace(
                         self.service
                             .trace_event("turn.ask_opened")
@@ -1215,7 +1343,7 @@ impl Turn {
     /// once the last subscriber has left, and any older than `ASK_CEILING`.
     fn settle_asks(&self, ledger: &mut Ledger, probe_at: &mut Instant) {
         let mut live = lock(&self.live);
-        if live.asks.is_empty() {
+        if live.turn.asks().is_none() {
             return;
         }
         let now = self.service.clock.now();
@@ -1225,8 +1353,10 @@ impl Turn {
         }
         let orphaned = live.subscribers.is_empty();
         let settled: Vec<String> = live
-            .asks
-            .iter()
+            .turn
+            .asks()
+            .into_iter()
+            .flatten()
             .filter(|(_, ask)| orphaned || now.duration_since(ask.since) >= ASK_CEILING)
             .map(|(id, _)| id.clone())
             .collect();
@@ -1239,7 +1369,7 @@ impl Turn {
 impl Live {
     /// Answer one waiting ask `Unattended`, counting it in the ledger.
     fn settle_ask(&mut self, ask_id: &str, ledger: &mut Ledger) {
-        if let Some(ask) = self.asks.remove(ask_id) {
+        if let Some(ask) = self.turn.take_ask(ask_id) {
             ledger.unattended(ask.calls);
             ask.reply.send(vec![ToolDecision::Unattended; ask.calls]);
         }
@@ -1250,10 +1380,10 @@ impl Live {
 /// session takes the next turn. Waiting asks are answered `Unattended`.
 fn close_panicked(live: &Arc<Mutex<Live>>, session: &str, run_id: &str, skills: &[String]) {
     let mut live = lock(live);
-    if !live.open.as_ref().is_some_and(|open| open.run_id == run_id) {
+    if !live.turn.is_run_open(run_id) {
         return;
     }
-    for (_, ask) in live.asks.drain() {
+    for ask in live.turn.close() {
         ask.reply.send(vec![ToolDecision::Unattended; ask.calls]);
     }
     let mut doc = json!({
@@ -1278,7 +1408,6 @@ fn close_panicked(live: &Arc<Mutex<Live>>, session: &str, run_id: &str, skills: 
         }
     }
     live.results.insert(run_id.to_string(), doc.clone());
-    live.open = None;
     live.emit(Event::Turn {
         session: session.to_string(),
         run_id: run_id.to_string(),
@@ -1340,22 +1469,21 @@ mod tests {
         {
             let mut live = lock(&live);
             live.recorder.begin_turn_as("r1".into(), "hello");
-            live.asks.insert(
+            live.turn.start(OpenTurn {
+                workspace: PathBuf::new(),
+                actions: None,
+                authority: Default::default(),
+                run_id: "r1".into(),
+                backend: Arc::new(Mutex::new(HttpBackend::new(state.clone()))),
+            });
+            assert!(live.turn.insert_ask(
                 "r1-0".into(),
                 PendingAsk {
                     reply: ApprovalReply::new(0, reply),
                     calls: 2,
                     since: Instant::now(),
                 },
-            );
-            live.open = Some(OpenTurn {
-                workspace: PathBuf::new(),
-                actions: None,
-                authority: Default::default(),
-                run_id: "r1".into(),
-                backend: Arc::new(Mutex::new(HttpBackend::new(state.clone()))),
-                cancelled: false,
-            });
+            ));
         }
         assert_eq!(service.open_turns(), 1);
 
@@ -1367,7 +1495,7 @@ mod tests {
             "the waiting ask is answered"
         );
         assert_eq!(service.open_turns(), 0);
-        assert!(lock(&live).asks.is_empty());
+        assert!(lock(&live).turn.asks().is_none());
         let doc = service.turn(&header.id, "r1").unwrap().unwrap();
         assert_eq!(doc["status"], "failed");
         assert_eq!(doc["error"]["kind"], "turn");
@@ -1476,5 +1604,304 @@ mod tests {
         assert_eq!(events[1].unix_seconds, 1_700_000_456);
         assert_eq!(events[1].detail["cancelled_turns"], 0);
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn mbt_service_live_turn_refines_tla_protocol() {
+        use proptest::prelude::*;
+        use proptest::test_runner::{Config, TestRunner};
+        use std::collections::BTreeSet;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static MBT_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+        #[derive(Debug, Clone)]
+        enum SvcOp {
+            StartTurn,
+            RaiseAsk { calls: usize },
+            AnswerAsk { idx: usize, allow: bool },
+            CancelTurn,
+            PanicTurn,
+            CloseTurnOk,
+            ChangeSettings { model_idx: u8, thinking_idx: u8 },
+            Subscribe,
+            Unsubscribe,
+            ReleaseIdle,
+        }
+
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        enum RefPhase {
+            Idle,
+            Running(String),
+            AwaitingAsk(String, BTreeSet<String>),
+            Cancelling(String),
+        }
+
+        impl RefPhase {
+            fn is_open(&self) -> bool {
+                !matches!(self, Self::Idle)
+            }
+            fn run_id(&self) -> Option<&str> {
+                match self {
+                    Self::Idle => None,
+                    Self::Running(r) | Self::AwaitingAsk(r, _) | Self::Cancelling(r) => Some(r),
+                }
+            }
+        }
+
+        let op_strategy = prop_oneof![
+            3 => Just(SvcOp::StartTurn),
+            3 => (1usize..=3).prop_map(|calls| SvcOp::RaiseAsk { calls }),
+            3 => (0usize..4, any::<bool>()).prop_map(|(idx, allow)| SvcOp::AnswerAsk { idx, allow }),
+            2 => Just(SvcOp::CancelTurn),
+            1 => Just(SvcOp::PanicTurn),
+            3 => Just(SvcOp::CloseTurnOk),
+            2 => (0u8..3, 0u8..4).prop_map(|(model_idx, thinking_idx)| SvcOp::ChangeSettings {
+                model_idx,
+                thinking_idx,
+            }),
+            2 => Just(SvcOp::Subscribe),
+            2 => Just(SvcOp::Unsubscribe),
+            2 => Just(SvcOp::ReleaseIdle),
+        ];
+
+        let mut runner = TestRunner::new(Config {
+            cases: 48,
+            failure_persistence: None,
+            ..Config::default()
+        });
+        runner
+            .run(&prop::collection::vec(op_strategy, 1..=20), |ops| {
+                let n = MBT_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+                let root = std::env::temp_dir()
+                    .join(format!("ahi-service-mbt-{}-{n}", std::process::id()));
+                let _ = std::fs::remove_dir_all(&root);
+                std::fs::create_dir_all(&root).unwrap();
+                let state = Directories::single_root(&root);
+                let service = Service::open(&state);
+                let header = service
+                    .create_session(Some(&root), Some("local"), Some("vendor/m0"), "off")
+                    .unwrap();
+                let mut ref_phase = RefPhase::Idle;
+                let mut ref_model = "vendor/m0".to_string();
+                let mut ref_thinking = "off".to_string();
+                let mut next_run = 1u64;
+                let mut next_ask = 1u64;
+                let mut subs: Vec<Receiver<Event>> = Vec::new();
+                let mut ask_rxs: HashMap<String, Receiver<Vec<ToolDecision>>> = HashMap::new();
+
+                for op in ops {
+                    match op {
+                        SvcOp::StartTurn => {
+                            if !ref_phase.is_open() {
+                                let run_id = format!("r{next_run}");
+                                next_run += 1;
+                                let live = service.live(&header.id).unwrap();
+                                let mut live = lock(&live);
+                                live.recorder.begin_turn_as(run_id.clone(), "prompt");
+                                live.turn.start(OpenTurn {
+                                    workspace: root.clone(),
+                                    actions: None,
+                                    authority: Default::default(),
+                                    run_id: run_id.clone(),
+                                    backend: Arc::new(Mutex::new(HttpBackend::new(state.clone()))),
+                                });
+                                ref_phase = RefPhase::Running(run_id);
+                            }
+                        }
+                        SvcOp::RaiseAsk { calls } => {
+                            let ask_id = format!("a{next_ask}");
+                            next_ask += 1;
+                            let (tx, rx) = mpsc::channel();
+                            let live = service.live(&header.id).unwrap();
+                            let inserted = lock(&live).turn.insert_ask(
+                                ask_id.clone(),
+                                PendingAsk {
+                                    reply: ApprovalReply::new(0, tx),
+                                    calls,
+                                    since: Instant::now(),
+                                },
+                            );
+                            match &mut ref_phase {
+                                RefPhase::Running(run) => {
+                                    prop_assert!(inserted);
+                                    let mut set = BTreeSet::new();
+                                    set.insert(ask_id.clone());
+                                    let run = run.clone();
+                                    ref_phase = RefPhase::AwaitingAsk(run, set);
+                                    ask_rxs.insert(ask_id, rx);
+                                }
+                                RefPhase::AwaitingAsk(_, set) => {
+                                    prop_assert!(inserted);
+                                    set.insert(ask_id.clone());
+                                    ask_rxs.insert(ask_id, rx);
+                                }
+                                RefPhase::Idle | RefPhase::Cancelling(_) => {
+                                    // Statechart invariant: asks cannot attach to Idle or Cancelling;
+                                    // the channel is immediately answered Unattended.
+                                    prop_assert!(!inserted);
+                                    prop_assert_eq!(
+                                        rx.recv().unwrap(),
+                                        vec![ToolDecision::Unattended; calls]
+                                    );
+                                }
+                            }
+                        }
+                        SvcOp::AnswerAsk { idx, allow } => {
+                            let target_ask = match &ref_phase {
+                                RefPhase::AwaitingAsk(_, set) => {
+                                    set.iter().nth(idx % set.len()).cloned()
+                                }
+                                _ => None,
+                            };
+                            if let Some(ask_id) = target_ask {
+                                service.answer(&header.id, &ask_id, &[allow]).unwrap();
+                                let expected = if allow {
+                                    ToolDecision::Approve
+                                } else {
+                                    ToolDecision::Deny
+                                };
+                                let rx = ask_rxs.remove(&ask_id).unwrap();
+                                prop_assert_eq!(rx.recv().unwrap(), vec![expected]);
+                                if let RefPhase::AwaitingAsk(run, mut set) = ref_phase {
+                                    set.remove(&ask_id);
+                                    ref_phase = if set.is_empty() {
+                                        RefPhase::Running(run)
+                                    } else {
+                                        RefPhase::AwaitingAsk(run, set)
+                                    };
+                                }
+                            } else {
+                                let err = service.answer(&header.id, "nonexistent", &[allow]);
+                                prop_assert!(err.is_err());
+                            }
+                        }
+                        SvcOp::CancelTurn => {
+                            if let Some(run_id) = ref_phase.run_id().map(str::to_string) {
+                                service.cancel(&header.id, &run_id).unwrap();
+                                if let RefPhase::AwaitingAsk(_, asks) = &ref_phase {
+                                    for ask_id in asks {
+                                        let rx = ask_rxs.remove(ask_id).unwrap();
+                                        let decisions = rx.recv().unwrap();
+                                        prop_assert!(decisions
+                                            .iter()
+                                            .all(|d| *d == ToolDecision::Unattended));
+                                    }
+                                }
+                                ref_phase = RefPhase::Cancelling(run_id);
+                            } else {
+                                prop_assert!(service.cancel(&header.id, "r999").is_err());
+                            }
+                        }
+                        SvcOp::PanicTurn => {
+                            if let Some(run_id) = ref_phase.run_id().map(str::to_string) {
+                                let live = service.live(&header.id).unwrap();
+                                close_panicked(&live, &header.id, &run_id, &[]);
+                                if let RefPhase::AwaitingAsk(_, asks) = &ref_phase {
+                                    for ask_id in asks {
+                                        let rx = ask_rxs.remove(ask_id).unwrap();
+                                        let decisions = rx.recv().unwrap();
+                                        prop_assert!(decisions
+                                            .iter()
+                                            .all(|d| *d == ToolDecision::Unattended));
+                                    }
+                                }
+                                ref_phase = RefPhase::Idle;
+                            }
+                        }
+                        SvcOp::CloseTurnOk => {
+                            if let Some(run_id) = ref_phase.run_id().map(str::to_string) {
+                                let live = service.live(&header.id).unwrap();
+                                let mut live = lock(&live);
+                                let drained = live.turn.close();
+                                for ask in drained {
+                                    ask.reply.send(vec![ToolDecision::Unattended; ask.calls]);
+                                }
+                                live.recorder.finish_turn(
+                                    Status::Ok,
+                                    json!({"status": "ok", "run_id": run_id}),
+                                );
+                                ask_rxs.clear();
+                                ref_phase = RefPhase::Idle;
+                            }
+                        }
+                        SvcOp::ChangeSettings {
+                            model_idx,
+                            thinking_idx,
+                        } => {
+                            let model = format!("vendor/m{model_idx}");
+                            let thinking = ["off", "low", "medium", "high"][thinking_idx as usize];
+                            let res = service.settings(
+                                &header.id,
+                                Some(("local", &model)),
+                                Some(thinking),
+                            );
+                            if ref_phase.is_open() {
+                                let is_conflict = matches!(res, Err(ref e) if e.kind == "conflict");
+                                prop_assert!(is_conflict);
+                            } else {
+                                let updated = res.unwrap();
+                                prop_assert_eq!(&updated.model, &model);
+                                prop_assert_eq!(&updated.thinking, thinking);
+                                ref_model = model;
+                                ref_thinking = thinking.to_string();
+                            }
+                        }
+                        SvcOp::Subscribe => {
+                            let rx = service.subscribe(&header.id, 0).unwrap();
+                            subs.push(rx);
+                        }
+                        SvcOp::Unsubscribe => {
+                            let _ = subs.pop();
+                        }
+                        SvcOp::ReleaseIdle => {
+                            let released = service.release_idle();
+                            if ref_phase.is_open() || !subs.is_empty() {
+                                prop_assert_eq!(released, 0);
+                            }
+                        }
+                    }
+
+                    // Step-by-step TLA+ refinement invariant assertions against real Service.
+                    prop_assert_eq!(service.open_turns(), usize::from(ref_phase.is_open()));
+                    let info = service.session_info(&header.id).unwrap();
+                    prop_assert_eq!(info["open_run_id"].as_str(), ref_phase.run_id());
+                    prop_assert_eq!(info["settings"]["model"].as_str(), Some(ref_model.as_str()));
+                    prop_assert_eq!(
+                        info["settings"]["thinking"].as_str(),
+                        Some(ref_thinking.as_str())
+                    );
+                    let live = service.live(&header.id).unwrap();
+                    let live = lock(&live);
+                    match &ref_phase {
+                        RefPhase::Idle => {
+                            prop_assert!(!live.turn.is_open());
+                            prop_assert!(live.turn.asks().is_none());
+                            prop_assert!(!live.turn.is_cancelled());
+                        }
+                        RefPhase::Running(_) => {
+                            prop_assert!(live.turn.is_open());
+                            prop_assert!(live.turn.asks().is_none());
+                            prop_assert!(!live.turn.is_cancelled());
+                        }
+                        RefPhase::AwaitingAsk(_, expected_asks) => {
+                            prop_assert!(live.turn.is_open());
+                            prop_assert!(!live.turn.is_cancelled());
+                            let actual: BTreeSet<String> =
+                                live.turn.asks().unwrap().keys().cloned().collect();
+                            prop_assert_eq!(&actual, expected_asks);
+                        }
+                        RefPhase::Cancelling(_) => {
+                            prop_assert!(live.turn.is_open());
+                            prop_assert!(live.turn.is_cancelled());
+                            prop_assert!(live.turn.asks().is_none());
+                        }
+                    }
+                }
+
+                let _ = std::fs::remove_dir_all(&root);
+                Ok(())
+            })
+            .unwrap();
     }
 }
