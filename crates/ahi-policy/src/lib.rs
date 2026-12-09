@@ -261,13 +261,30 @@ mod tests {
     }
 
     #[test]
-    fn normalize_host_path_handles_unix_roots_and_rejects_unsafe_inputs() {
-        assert_eq!(normalize_host_path("/"), Some("/".into()));
-        assert_eq!(normalize_host_path("/tmp/a/b"), Some("/tmp/a/b".into()));
+    fn normalize_host_path_handles_platform_roots_and_rejects_unsafe_inputs() {
+        #[cfg(not(windows))]
+        {
+            assert_eq!(normalize_host_path("/"), Some("/".into()));
+            assert_eq!(normalize_host_path("/tmp/a/b"), Some("/tmp/a/b".into()));
+            assert_eq!(normalize_host_path("/tmp/../etc"), None);
+            assert_eq!(normalize_host_path("/tmp/a\\b"), None);
+            assert_eq!(normalize_host_path("/tmp/\nfoo"), None);
+            assert_eq!(normalize_host_path("/tmp/\u{FEFF}foo"), None);
+        }
+        #[cfg(windows)]
+        {
+            assert_eq!(normalize_host_path("C:\\"), Some("C:/".into()));
+            assert_eq!(
+                normalize_host_path("C:\\tmp\\a\\b"),
+                Some("C:/tmp/a/b".into())
+            );
+            assert_eq!(normalize_host_path("/"), None);
+            assert_eq!(normalize_host_path("C:relative"), None);
+            assert_eq!(normalize_host_path("C:\\tmp\\..\\etc"), None);
+            assert_eq!(normalize_host_path("C:\\tmp\\bad."), None);
+            assert_eq!(normalize_host_path("C:\\tmp\\\nfoo"), None);
+            assert_eq!(normalize_host_path("C:\\tmp\\\u{FEFF}foo"), None);
+        }
         assert_eq!(normalize_host_path("relative/path"), None);
-        assert_eq!(normalize_host_path("/tmp/../etc"), None);
-        assert_eq!(normalize_host_path("/tmp/a\\b"), None);
-        assert_eq!(normalize_host_path("/tmp/\nfoo"), None);
-        assert_eq!(normalize_host_path("/tmp/\u{FEFF}foo"), None);
     }
 }
