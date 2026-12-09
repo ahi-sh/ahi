@@ -7,6 +7,7 @@
 mod backend;
 mod message;
 mod protocol;
+mod trace;
 
 pub use backend::{
     ApprovalReply, ApprovalRequest, ChatRequest, CompletionBackend, ProposedAction, ResponseEvent,
@@ -16,6 +17,7 @@ pub use message::{
     ChatMessage, NativeReplay, ToolCall, ToolPayload, TranscriptRole, MODEL_CUT_PREFIX,
 };
 pub use protocol::Protocol;
+pub use trace::{JsonlFileTraceSink, NoopTraceSink, TraceEvent, TraceSink};
 
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 

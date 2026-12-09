@@ -180,7 +180,19 @@ struct Inner {
     rex: Option<(PathBuf, crate::terminal_host::Target)>,
     state: Directories,
     store: Store,
+    clock: Arc<dyn ahi_agent::Clock>,
+    trace: Arc<dyn ahi_agent::TraceSink>,
     lives: Mutex<HashMap<String, Arc<Mutex<Live>>>>,
+}
+
+impl Inner {
+    fn trace_event(&self, event: &str) -> ahi_agent::TraceEvent {
+        ahi_agent::TraceEvent::new(self.clock.unix_seconds(), event)
+    }
+
+    fn emit_trace(&self, event: ahi_agent::TraceEvent) {
+        self.trace.emit(event);
+    }
 }
 
 /// One session this process has open.
@@ -234,12 +246,38 @@ impl Service {
     pub(crate) fn open(state: &Directories) -> Self {
         Self::with_rex(state, None)
     }
+
+    #[cfg(test)]
+    pub(crate) fn open_with_ports(
+        state: &Directories,
+        clock: Arc<dyn ahi_agent::Clock>,
+        trace: Arc<dyn ahi_agent::TraceSink>,
+    ) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                rex: None,
+                state: state.clone(),
+                store: crate::session::open_store(state),
+                clock,
+                trace,
+                lives: Mutex::new(HashMap::new()),
+            }),
+        }
+    }
+
     fn with_rex(state: &Directories, rex: Option<(PathBuf, crate::terminal_host::Target)>) -> Self {
+        let trace: Arc<dyn ahi_agent::TraceSink> = std::env::var_os("AHI_TRACE_JSONL")
+            .filter(|path| !path.is_empty())
+            .and_then(|path| ahi_agent::JsonlFileTraceSink::open(PathBuf::from(path)).ok())
+            .map(|sink| Arc::new(sink) as Arc<dyn ahi_agent::TraceSink>)
+            .unwrap_or_else(|| Arc::new(ahi_agent::NoopTraceSink));
         Self {
             inner: Arc::new(Inner {
                 rex,
                 state: state.clone(),
                 store: crate::session::open_store(state),
+                clock: Arc::new(ahi_agent::SystemClock),
+                trace,
                 lives: Mutex::new(HashMap::new()),
             }),
         }
@@ -350,6 +388,16 @@ impl Service {
                 session,
                 crate::agent::Origin::Serve,
             )))),
+        );
+        self.inner.emit_trace(
+            self.inner
+                .trace_event("session.created")
+                .with_session(header.id.clone())
+                .with_detail(json!({
+                    "gateway": header.gateway,
+                    "model": header.model,
+                    "thinking": header.thinking,
+                })),
         );
         Ok(header)
     }
@@ -626,7 +674,9 @@ impl Service {
                 origin: request.origin,
                 run_id: Some(run_id.clone()),
             });
-        let deadline = request.timeout.map(|timeout| Instant::now() + timeout);
+        let deadline = request
+            .timeout
+            .map(|timeout| self.inner.clock.now() + timeout);
         let backend = match deadline {
             Some(deadline) => backend.with_deadline(deadline),
             None => backend,
@@ -640,6 +690,7 @@ impl Service {
             backend: Arc::clone(&backend),
             cancelled: false,
         });
+        let origin = request.origin;
         let turn = Turn {
             service: self.inner.clone(),
             session: id.to_string(),
@@ -656,6 +707,13 @@ impl Service {
             digest,
         };
         drop(live);
+        self.inner.emit_trace(
+            self.inner
+                .trace_event("turn.submitted")
+                .with_session(id)
+                .with_run(run_id.clone())
+                .with_detail(json!({"origin": origin.as_str()})),
+        );
         std::thread::Builder::new()
             .name(format!("turn-{run_id}"))
             .spawn(move || turn.run())
@@ -737,15 +795,24 @@ impl Service {
     /// Cancel every open turn and wait up to `grace` for them to close.
     pub(crate) fn shutdown(&self, grace: Duration) {
         let lives: Vec<Arc<Mutex<Live>>> = lock(&self.inner.lives).values().cloned().collect();
+        let mut cancelled_turns = 0usize;
         for live in &lives {
             let mut live = lock(live);
             if let Some(open) = live.open.as_mut() {
                 open.cancelled = true;
+                cancelled_turns += 1;
                 lock(&open.backend).cancel();
             }
         }
-        let deadline = Instant::now() + grace;
-        while Instant::now() < deadline && lives.iter().any(|live| lock(live).open.is_some()) {
+        self.inner.emit_trace(
+            self.inner
+                .trace_event("service.shutdown")
+                .with_detail(json!({"cancelled_turns": cancelled_turns})),
+        );
+        let deadline = self.inner.clock.now() + grace;
+        while self.inner.clock.now() < deadline
+            && lives.iter().any(|live| lock(live).open.is_some())
+        {
             std::thread::sleep(Duration::from_millis(20));
         }
     }
@@ -875,10 +942,10 @@ impl Turn {
         // `CANCEL_GRACE` to report, then the turn closes without it, since a
         // request blocked on a silent server ends only at its own timeout.
         let mut closing_at: Option<Instant> = None;
-        let mut probe_at = Instant::now() + ASK_PROBE;
+        let mut probe_at = self.service.clock.now() + ASK_PROBE;
         let mut outcome: Option<Result<(), (ErrorKind, String)>> = None;
         while outcome.is_none() {
-            let now = Instant::now();
+            let now = self.service.clock.now();
             if closing_at.is_some_and(|at| now >= at) {
                 outcome = Some(Err((ErrorKind::Other, "cancelled".into())));
                 break;
@@ -917,11 +984,11 @@ impl Turn {
                     .is_some_and(|open| open.cancelled);
                 let past_deadline = self
                     .deadline
-                    .is_some_and(|deadline| Instant::now() >= deadline);
+                    .is_some_and(|deadline| self.service.clock.now() >= deadline);
                 if cancelled || past_deadline {
                     timed_out = past_deadline && !cancelled;
                     lock(&self.backend).cancel();
-                    closing_at = Some(Instant::now() + CANCEL_GRACE);
+                    closing_at = Some(self.service.clock.now() + CANCEL_GRACE);
                 }
             }
         }
@@ -989,6 +1056,13 @@ impl Turn {
             status,
             result: doc,
         });
+        self.service.emit_trace(
+            self.service
+                .trace_event("turn.completed")
+                .with_session(self.session.clone())
+                .with_run(self.run_id.clone())
+                .with_detail(json!({"status": status.as_str()})),
+        );
     }
 
     fn handle(
@@ -1055,8 +1129,15 @@ impl Turn {
                         PendingAsk {
                             reply: request.reply,
                             calls: count,
-                            since: Instant::now(),
+                            since: self.service.clock.now(),
                         },
+                    );
+                    self.service.emit_trace(
+                        self.service
+                            .trace_event("turn.ask_opened")
+                            .with_session(self.session.clone())
+                            .with_run(self.run_id.clone())
+                            .with_detail(json!({"ask_id": ask_id, "calls": count})),
                     );
                     // The send is the test: a subscriber whose connection
                     // ended is pruned by it, and an ask nobody heard is
@@ -1083,6 +1164,18 @@ impl Turn {
                 elapsed,
             } => {
                 ledger.returned(exit_code, record.as_deref());
+                self.service.emit_trace(
+                    self.service
+                        .trace_event("turn.tool_result")
+                        .with_session(self.session.clone())
+                        .with_run(self.run_id.clone())
+                        .with_call(call_id.clone())
+                        .with_detail(json!({
+                            "tool": tool,
+                            "exit_code": exit_code,
+                            "elapsed_ms": elapsed.as_millis() as u64,
+                        })),
+                );
                 live.recorder.tool_result(
                     &call_id,
                     &tool,
@@ -1125,7 +1218,7 @@ impl Turn {
         if live.asks.is_empty() {
             return;
         }
-        let now = Instant::now();
+        let now = self.service.clock.now();
         if now >= *probe_at {
             live.emit(Event::Keepalive);
             *probe_at = now + ASK_PROBE;
@@ -1323,6 +1416,65 @@ mod tests {
         // It comes back from the record when asked for again.
         let info = service.session_info(&header.id).unwrap();
         assert_eq!(info["header"]["id"], header.id);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn service_uses_injected_clock_and_emits_correlated_trace_events() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        struct FixedClock {
+            base: Instant,
+            unix: AtomicU64,
+        }
+        impl ahi_agent::Clock for FixedClock {
+            fn now(&self) -> Instant {
+                self.base
+            }
+            fn unix_seconds(&self) -> u64 {
+                self.unix.load(Ordering::Relaxed)
+            }
+        }
+
+        struct RecordingSink {
+            events: Mutex<Vec<ahi_agent::TraceEvent>>,
+        }
+        impl ahi_agent::TraceSink for RecordingSink {
+            fn emit(&self, event: ahi_agent::TraceEvent) {
+                lock(&self.events).push(event);
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!("ahi-service-trace-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let state = Directories::single_root(&root);
+        let clock = Arc::new(FixedClock {
+            base: Instant::now(),
+            unix: AtomicU64::new(1_700_000_123),
+        });
+        let sink = Arc::new(RecordingSink {
+            events: Mutex::new(Vec::new()),
+        });
+        let service = Service::open_with_ports(
+            &state,
+            Arc::clone(&clock) as Arc<dyn ahi_agent::Clock>,
+            Arc::clone(&sink) as Arc<dyn ahi_agent::TraceSink>,
+        );
+        let header = service
+            .create_session(Some(&root), Some("local"), Some("vendor/model"), "low")
+            .unwrap();
+        clock.unix.store(1_700_000_456, Ordering::Relaxed);
+        service.shutdown(Duration::from_secs(1));
+
+        let events = lock(&sink.events).clone();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].event, "session.created");
+        assert_eq!(events[0].unix_seconds, 1_700_000_123);
+        assert_eq!(events[0].session_id.as_deref(), Some(header.id.as_str()));
+        assert_eq!(events[1].event, "service.shutdown");
+        assert_eq!(events[1].unix_seconds, 1_700_000_456);
+        assert_eq!(events[1].detail["cancelled_turns"], 0);
         std::fs::remove_dir_all(&root).unwrap();
     }
 }
