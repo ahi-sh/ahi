@@ -24,7 +24,10 @@ fn exercise(dir: &Path, calls: &[(&str, &str, Value)]) -> Value {
         .find(|function| function["name"] == "inspect_source")
         .unwrap();
     let operations = &schema["parameters"]["properties"]["operation"]["enum"];
-    assert_eq!(operations, &json!(["outline", "trace_entry_point"]));
+    assert_eq!(
+        operations,
+        &json!(["outline", "trace_entry_point", "read_symbol"])
+    );
     wire["messages"].clone()
 }
 

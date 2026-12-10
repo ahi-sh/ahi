@@ -6,6 +6,7 @@
 //! tail names the next `offset` so the model can continue without
 //! rereading.
 
+use serde::Deserialize;
 use std::fmt::Write;
 use std::io::{BufRead, BufReader};
 
@@ -13,10 +14,27 @@ use super::helpers::Workspace;
 
 pub(super) const DEFAULT_LIMIT: usize = 250;
 pub(super) const MAX_LIMIT: usize = 1000;
+/// Maximum number of line slices returned in a single `read_file` call.
+pub(super) const MAX_SLICES: usize = 16;
 /// Output cap, prefixes included.
 pub(super) const MAX_BYTES: usize = 64 * 1024;
 /// Bound the scan needed to count lines and validate UTF-8.
 const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// A requested 1-based line slice for multi-slice `read_file`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ReadSlice {
+    pub(super) offset: usize,
+    pub(super) limit: Option<usize>,
+}
+
+/// Raw JSON representation of one slice entry before validation.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RawReadSlice {
+    pub(super) offset: u64,
+    pub(super) limit: Option<u64>,
+}
 
 /// `offset` is a 1-based first line; `limit` a number of lines, clamped to
 /// `MAX_LIMIT` and defaulting to `DEFAULT_LIMIT`. Returns the page and the
@@ -106,4 +124,129 @@ pub(super) fn run(
         body_bytes -= dropped.len();
     }
     Err("requested line exceeds the 64 KiB page limit with framing; skip it with a later offset")
+}
+
+/// Read up to `MAX_SLICES` line ranges from one regular UTF-8 file in a single
+/// pass, honoring the shared 64 KiB output cap across all slices.
+pub(super) fn run_slices(
+    workspace: &Workspace,
+    relative: &str,
+    slices: &[ReadSlice],
+) -> Result<(String, usize), &'static str> {
+    if slices.is_empty() || slices.len() > MAX_SLICES {
+        return Err("slices must contain between 1 and 16 line ranges");
+    }
+    let opened = workspace.open_read(relative)?;
+    if opened.size > MAX_FILE_BYTES {
+        return Err("file is larger than 64 MiB");
+    }
+    // Validate UTF-8 and collect lines in one pass. Only lines that fall inside
+    // at least one requested slice are retained in memory so large files stay
+    // bounded.
+    let windows: Vec<(usize, usize)> = slices
+        .iter()
+        .map(|s| {
+            let first = s.offset.max(1);
+            let wanted = s.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
+            let last = first.saturating_add(wanted - 1);
+            (first, last)
+        })
+        .collect();
+    let mut reader = BufReader::with_capacity(64 * 1024, opened.file);
+    let mut raw = Vec::new();
+    let mut line_number = 0usize;
+    let mut kept: std::collections::BTreeMap<usize, String> = std::collections::BTreeMap::new();
+    let mut kept_bytes = 0usize;
+    // Allow generous headroom over MAX_BYTES while buffering needed lines.
+    const MAX_KEPT_BYTES: usize = MAX_BYTES * 4;
+    loop {
+        raw.clear();
+        let read = reader
+            .read_until(b'\n', &mut raw)
+            .map_err(|_| "cannot read file")?;
+        if read == 0 {
+            break;
+        }
+        line_number += 1;
+        if raw.contains(&0) {
+            return Err("file is not UTF-8 text");
+        }
+        let text = std::str::from_utf8(&raw).map_err(|_| "file is not UTF-8 text")?;
+        let needed = windows
+            .iter()
+            .any(|&(first, last)| line_number >= first && line_number <= last);
+        if needed && kept_bytes < MAX_KEPT_BYTES {
+            let clean = text
+                .strip_suffix("\r\n")
+                .or_else(|| text.strip_suffix('\n'))
+                .unwrap_or(text);
+            kept_bytes = kept_bytes.saturating_add(clean.len());
+            kept.insert(line_number, clean.to_string());
+        }
+    }
+    let total = line_number;
+    if total == 0 {
+        return Ok(("[empty file]\n".into(), 0));
+    }
+    for &(first, _) in &windows {
+        if first > total {
+            return Err("slice offset is past the end of the file");
+        }
+    }
+
+    let mut out = String::new();
+    let mut total_lines_shown = 0usize;
+    let mut truncated = false;
+    let tail_reserve = "\n[slices truncated at 64 KiB cap]".len();
+
+    for (idx, &(first, req_last)) in windows.iter().enumerate() {
+        let clamped_last = req_last.min(total);
+        let width = clamped_last.ilog10() as usize + 1;
+        let sep = if idx == 0 { "" } else { "\n" };
+        let mut slice_lines: Vec<(usize, &str)> = Vec::new();
+        for n in first..=clamped_last {
+            if let Some(text) = kept.get(&n) {
+                slice_lines.push((n, text.as_str()));
+            } else {
+                truncated = true;
+                break;
+            }
+        }
+        // Fit as many lines of this slice as possible within MAX_BYTES.
+        let mut fitted = Vec::new();
+        let header_max = format!("[lines {first}-{clamped_last} of {total}]\n").len();
+        let mut used = out.len() + sep.len() + header_max + tail_reserve;
+        for (n, text) in slice_lines {
+            let line_len = width + " | \n".len() + text.len();
+            if used + line_len > MAX_BYTES {
+                truncated = true;
+                break;
+            }
+            used += line_len;
+            fitted.push((n, text));
+        }
+        if fitted.is_empty() {
+            if out.is_empty() {
+                return Err(
+                    "requested line exceeds the 64 KiB page limit with framing; skip it with a later offset",
+                );
+            }
+            truncated = true;
+            break;
+        }
+        let last_shown = fitted.last().map_or(first, |(n, _)| *n);
+        out.push_str(sep);
+        writeln!(out, "[lines {first}-{last_shown} of {total}]").expect("writing to String");
+        for (n, text) in &fitted {
+            writeln!(out, "{n:>width$} | {text}").expect("writing to String");
+        }
+        total_lines_shown += fitted.len();
+        if truncated {
+            break;
+        }
+    }
+    if truncated {
+        out.push_str("[slices truncated at 64 KiB cap]");
+    }
+    Ok((out, total_lines_shown))
 }

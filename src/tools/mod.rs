@@ -69,7 +69,10 @@ pub(crate) const FIND_FILES: &str = "find_files";
 pub(crate) const SEARCH_FILES: &str = "search_files";
 pub(crate) const SEARCH_CODE: &str = "search_code";
 pub(crate) const PREVIEW_REPLACEMENT: &str = "preview_replacement";
+pub(crate) const APPLY_REPLACEMENT: &str = "apply_replacement";
 pub(crate) const LOOKUP_SYMBOL: &str = "lookup_symbol";
+pub(crate) const INSPECT_SIGNAL: &str = "inspect_signal";
+pub(crate) const INSPECT_HARDWARE: &str = "inspect_hardware";
 pub(crate) const EDIT_FILE: &str = "edit_file";
 /// Line-range hunks on one file, applied together or not at all.
 pub(crate) const EDIT_LINES: &str = "edit_lines";
@@ -131,12 +134,14 @@ pub(super) enum Arguments {
     BuildContext(Box<build_context::Query>),
     SourceNavigation(Box<source_navigation::Query>),
     CodeSearch(code_search::Query),
+    ApplyReplacement(code_search::Query),
     Symbol(symbol_lookup::Query),
     Inspect(git_inspect::Operation),
     Scratch(plan_scratch::Operation),
     Read {
         offset: Option<usize>,
         limit: Option<usize>,
+        slices: Option<Vec<read_file::ReadSlice>>,
     },
     List,
     Find {
@@ -314,6 +319,9 @@ impl PreparedCall {
                 },
                 write_file::line_count(content)
             ),
+            Arguments::ApplyReplacement(query) => {
+                format!("apply {} replacement", query.kind_label())
+            }
             _ => String::new(),
         }
     }
@@ -373,13 +381,16 @@ pub(super) fn schemas(
     BUILTIN
         .iter()
         .filter(|name| enabled.iter().any(|tool| tool == *name))
-        .map(|name| match *name {
-            "inspect_build_context" => build_context::schema(),
-            "inspect_source" => source_navigation::schema(),
-            "git_inspect" => git_inspect::schema(),
-            "plan_scratch" => plan_scratch::schema(),
-            SEARCH_CODE | PREVIEW_REPLACEMENT => code_search::schema(name, dir_path),
-            LOOKUP_SYMBOL => ToolSchema {
+        .filter_map(|name| match *name {
+            "inspect_build_context" => Some(build_context::schema()),
+            "inspect_source" => Some(source_navigation::schema()),
+            "git_inspect" => Some(git_inspect::schema()),
+            "plan_scratch" => Some(plan_scratch::schema()),
+            SEARCH_CODE | PREVIEW_REPLACEMENT | APPLY_REPLACEMENT => {
+                Some(code_search::schema(name, dir_path))
+            }
+            INSPECT_SIGNAL | INSPECT_HARDWARE => None,
+            LOOKUP_SYMBOL => Some(ToolSchema {
                 name: LOOKUP_SYMBOL,
                 description: "Resolve a source position to a declaration or its references with a language-specific analyzer. Scope C/C++ to a compilation database entry and HDL to a selected Verilator index.".into(),
                 parameters: json!({"type":"object","properties":{
@@ -395,8 +406,8 @@ pub(super) fn schemas(
                     "operation":{"type":"string","enum":["definition","references"]},
                     "limit":{"type":"integer","minimum":1,"maximum":100}
                 },"required":["file","operation","line","column"],"additionalProperties":false}),
-            },
-            LOAD_SKILL => ToolSchema {
+            }),
+            LOAD_SKILL => Some(ToolSchema {
                 name: LOAD_SKILL,
                 description: skill_description(skills).into(),
                 parameters: json!({
@@ -408,22 +419,37 @@ pub(super) fn schemas(
                     "required": ["name"],
                     "additionalProperties": false
                 }),
-            },
-            READ_FILE => ToolSchema {
+            }),
+            READ_FILE => Some(ToolSchema {
                 name: READ_FILE,
-                description: format!("Read a regular UTF-8 file {inside} as numbered lines ('N | text'). Each 64 KiB page includes its header and, when more lines remain, the next offset. The default is 250 lines per page, with a maximum of 1000. If a single line cannot fit, skip it with a later offset.").into(),
+                description: format!("Read a regular UTF-8 file {inside} as numbered lines ('N | text'). Each 64 KiB page includes its header and, when more lines remain, the next offset. The default is 250 lines per page, with a maximum of 1000. Optionally pass `slices` (up to 16 `{{offset, limit}}` ranges, mutually exclusive with top-level `offset`/`limit`) to fetch several disjoint regions in one call. If a single line cannot fit, skip it with a later offset.").into(),
                 parameters: json!({
                     "type": "object",
                     "properties": {
                         "path": string(file_path),
                         "offset": integer("First line to return, 1-based", 1),
-                        "limit": integer("Maximum number of lines on this page; default 250, maximum 1000", 1)
+                        "limit": integer("Maximum number of lines on this page; default 250, maximum 1000", 1),
+                        "slices": {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": read_file::MAX_SLICES,
+                            "description": "Up to 16 line ranges to read in a single call; mutually exclusive with top-level offset/limit",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "offset": integer("First line of slice, 1-based", 1),
+                                    "limit": integer("Maximum lines in this slice; default 250, maximum 1000", 1)
+                                },
+                                "required": ["offset"],
+                                "additionalProperties": false
+                            }
+                        }
                     },
                     "required": ["path"],
                     "additionalProperties": false
                 }),
-            },
-            LIST_DIR => ToolSchema {
+            }),
+            LIST_DIR => Some(ToolSchema {
                 name: LIST_DIR,
                 description: format!("List a directory {inside}. Directories end with '/', symbolic links with '@'. At most 500 entries.").into(),
                 parameters: json!({
@@ -431,8 +457,8 @@ pub(super) fn schemas(
                     "properties": {"path": string(dir_path)},
                     "additionalProperties": false
                 }),
-            },
-            FIND_FILES => ToolSchema {
+            }),
+            FIND_FILES => Some(ToolSchema {
                 name: FIND_FILES,
                 description: "Find files under a directory by glob. A pattern without '/' matches names at any depth ('*.rs'); with '/' it matches paths below the directory ('src/**/*.rs'). Honors .gitignore; never follows symbolic links. Sorted; default 200 results, maximum 1000.".into(),
                 parameters: json!({
@@ -445,8 +471,8 @@ pub(super) fn schemas(
                     "required": ["pattern"],
                     "additionalProperties": false
                 }),
-            },
-            SEARCH_FILES => ToolSchema {
+            }),
+            SEARCH_FILES => Some(ToolSchema {
                 name: SEARCH_FILES,
                 description: "Search text files under a directory for a regular expression (Rust syntax) or a literal string. Returns 'path:line:text' with files sorted and lines ascending; with context_lines, surrounding lines follow as 'path:line-text' and '--' separates distant groups. Paths containing colons, quotes or control characters are JSON-quoted; use the decoded path with other tools. Binary files and .gitignore'd paths are skipped. Default 100 matches, maximum 500, output capped at 64 KiB.".into(),
                 parameters: json!({
@@ -463,8 +489,8 @@ pub(super) fn schemas(
                     "required": ["pattern"],
                     "additionalProperties": false
                 }),
-            },
-            EDIT_FILE => ToolSchema {
+            }),
+            EDIT_FILE => Some(ToolSchema {
                 name: EDIT_FILE,
                 description: format!("Replace text in a UTF-8 file {inside}. old must occur exactly once (include enough surrounding lines to make it unique) unless replace_all is true. Exact match: no whitespace normalization. Reports the occurrence count when old is absent or ambiguous without changing the file.").into(),
                 parameters: json!({
@@ -478,8 +504,8 @@ pub(super) fn schemas(
                     "required": ["path", "old", "new"],
                     "additionalProperties": false
                 }),
-            },
-            EDIT_LINES => ToolSchema {
+            }),
+            EDIT_LINES => Some(ToolSchema {
                 name: EDIT_LINES,
                 description: format!("Replace whole lines of a UTF-8 file {inside} by 1-based line number in one atomic edit of 1 to 64 non-overlapping hunks. Each hunk replaces lines start_line through end_line (inclusive; end_line defaults to start_line) with new, whose lines may be fewer, more, or none (an empty new deletes the range). To insert, replace a neighbouring line with itself plus the new lines. Line numbers address the file as it is now, so take them from a fresh result and do not reuse numbers after another edit. Returns counts and old and new line ranges. A deletion's empty new range is anchored at the preceding line. Existing line endings and the file's final newline state are preserved.").into(),
                 parameters: json!({
@@ -506,8 +532,8 @@ pub(super) fn schemas(
                     "required": ["path", "edits"],
                     "additionalProperties": false
                 }),
-            },
-            WRITE_FILE => ToolSchema {
+            }),
+            WRITE_FILE => Some(ToolSchema {
                 name: WRITE_FILE,
                 description: format!("Create a UTF-8 file {inside} with the given content. Fails if the file exists unless overwrite is true; with overwrite the file must already exist. Parent directories must exist. Prefer edit_file for changes to an existing file.").into(),
                 parameters: json!({
@@ -520,8 +546,8 @@ pub(super) fn schemas(
                     "required": ["path", "content"],
                     "additionalProperties": false
                 }),
-            },
-            DELEGATE => ToolSchema {
+            }),
+            DELEGATE => Some(ToolSchema {
                 name: DELEGATE,
                 description: "Hand a task to a worker named by label and wait for its answer. The worker is another ahi on a host the operator configured; policy approves labels. Returns the worker's answer, its status, and whether it changed anything (effects: none, some, or unknown). Pass the returned task id to continue the same worker conversation.".into(),
                 parameters: json!({
@@ -535,8 +561,8 @@ pub(super) fn schemas(
                     "required": ["worker", "prompt"],
                     "additionalProperties": false
                 }),
-            },
-            _ => {
+            }),
+            RUN_COMMAND => {
                 let mut description = String::from("Run a program in a workspace directory. Returns the exit code, stdout and stderr (32 KiB per stream). Default timeout 120 s, maximum 600.");
                 let mut properties = json!({
                     "path": string("Working directory relative to the workspace; defaults to '.'"),
@@ -562,7 +588,7 @@ pub(super) fn schemas(
                         description.push_str(". Use exactly one command form and omit fields belonging to the other.");
                     }
                 }
-                ToolSchema {
+                Some(ToolSchema {
                     name: RUN_COMMAND,
                     description: description.into(),
                     parameters: {
@@ -576,8 +602,9 @@ pub(super) fn schemas(
                         }
                         schema
                     },
-                }
-            },
+                })
+            }
+            _ => None,
         })
         .collect()
 }
@@ -624,6 +651,7 @@ struct RawArguments {
     path: Option<String>,
     offset: Option<u64>,
     limit: Option<u64>,
+    slices: Option<Vec<read_file::RawReadSlice>>,
     pattern: Option<String>,
     glob: Option<String>,
     literal: Option<bool>,
@@ -680,8 +708,18 @@ pub(super) fn prepare_with_targets(
     if tool == "plan_scratch" {
         return plan_scratch::prepare(call);
     }
-    if matches!(tool, SEARCH_CODE | PREVIEW_REPLACEMENT) {
+    if matches!(tool, SEARCH_CODE | PREVIEW_REPLACEMENT | APPLY_REPLACEMENT) {
         return code_search::prepare(call, tool, host_paths);
+    }
+    if tool == INSPECT_SIGNAL {
+        return Err(
+            "tool `inspect_signal` is not enabled in this build (enable Cargo feature `tools-signal`)",
+        );
+    }
+    if tool == INSPECT_HARDWARE {
+        return Err(
+            "tool `inspect_hardware` is not enabled in this build (enable Cargo feature `tools-hdl`)",
+        );
     }
     if tool == "inspect_source" {
         return source_navigation::prepare(call);
@@ -750,7 +788,7 @@ pub(super) fn prepare_with_targets(
         && raw.edits.is_none()
         && raw.content.is_none()
         && raw.overwrite.is_none();
-    let no_paging = raw.offset.is_none() && raw.limit.is_none();
+    let no_paging = raw.offset.is_none() && raw.limit.is_none() && raw.slices.is_none();
     let no_command = raw.target.is_none()
         && raw.argv.is_none()
         && raw.diagnostics.is_none()
@@ -915,9 +953,28 @@ pub(super) fn prepare_with_targets(
                 return Err("read_file needs a file path");
             }
             only(no_search && no_write)?;
+            let slices = match raw.slices {
+                None => None,
+                Some(raw_slices) => {
+                    if raw.offset.is_some() || raw.limit.is_some() {
+                        return Err("use slices or top-level offset/limit, not both");
+                    }
+                    if raw_slices.is_empty() || raw_slices.len() > read_file::MAX_SLICES {
+                        return Err("slices must contain between 1 and 16 line ranges");
+                    }
+                    let mut parsed = Vec::with_capacity(raw_slices.len());
+                    for s in raw_slices {
+                        let offset = small(Some(s.offset))?.ok_or(INVALID)?;
+                        let limit = small(s.limit)?;
+                        parsed.push(read_file::ReadSlice { offset, limit });
+                    }
+                    Some(parsed)
+                }
+            };
             Arguments::Read {
                 offset: small(raw.offset)?,
                 limit: small(raw.limit)?,
+                slices,
             }
         }
         LIST_DIR => {
@@ -927,6 +984,7 @@ pub(super) fn prepare_with_targets(
         FIND_FILES => {
             only(
                 raw.offset.is_none()
+                    && raw.slices.is_none()
                     && raw.glob.is_none()
                     && raw.literal.is_none()
                     && raw.ignore_case.is_none()
@@ -996,7 +1054,7 @@ pub(super) fn prepare_with_targets(
             }
         }
         _ => {
-            only(raw.offset.is_none() && no_write)?;
+            only(raw.offset.is_none() && raw.slices.is_none() && no_write)?;
             let pattern = raw.pattern.ok_or(INVALID)?;
             if pattern.is_empty() || pattern.len() > 512 {
                 return Err("pattern must be 1 to 512 bytes");
@@ -1092,6 +1150,14 @@ pub(super) fn execute(
             content: code_search::run(workspace, &call.path, query, cancel)?,
             ..Default::default()
         }),
+        Arguments::ApplyReplacement(query) => {
+            let (content, write) = code_search::apply(workspace, &call.path, query, cancel)?;
+            Ok(Executed {
+                content,
+                write,
+                ..Default::default()
+            })
+        }
         Arguments::Symbol(query) => Ok(Executed {
             content: symbol_lookup::run(workspace, &call.path, query, cancel)?,
             ..Default::default()
@@ -1268,8 +1334,15 @@ pub(super) fn execute(
                 }),
             })
         }
-        Arguments::Read { offset, limit } => {
-            let (content, lines) = read_file::run(workspace, &call.path, *offset, *limit)?;
+        Arguments::Read {
+            offset,
+            limit,
+            slices,
+        } => {
+            let (content, lines) = match slices {
+                Some(slices) => read_file::run_slices(workspace, &call.path, slices)?,
+                None => read_file::run(workspace, &call.path, *offset, *limit)?,
+            };
             Ok(Executed {
                 detail: Some(ToolDetail::Read {
                     offset: *offset,
@@ -1379,7 +1452,8 @@ mod tests {
                 path: "src/main.rs".into(),
                 arguments: Arguments::Read {
                     offset: None,
-                    limit: None
+                    limit: None,
+                    slices: None,
                 }
             }
         );
@@ -1387,7 +1461,8 @@ mod tests {
             ok(READ_FILE, json!({"path": "a", "offset": 10, "limit": 5})).arguments,
             Arguments::Read {
                 offset: Some(10),
-                limit: Some(5)
+                limit: Some(5),
+                slices: None,
             }
         );
         assert_eq!(ok(LIST_DIR, json!({})).target(), ".");
@@ -1652,6 +1727,7 @@ mod tests {
                 arguments: Arguments::Read {
                     offset: None,
                     limit: None,
+                    slices: None,
                 },
             },
             workspace,
@@ -1928,7 +2004,11 @@ mod tests {
                 &PreparedCall {
                     tool: READ_FILE,
                     path: path.into(),
-                    arguments: Arguments::Read { offset, limit },
+                    arguments: Arguments::Read {
+                        offset,
+                        limit,
+                        slices: None,
+                    },
                 },
                 &workspace,
             )
@@ -3037,6 +3117,248 @@ mod tests {
         assert_eq!(lines[0], "f000");
         assert_eq!(lines[499], "f499");
         assert_eq!(lines[500], "[10 more entries not shown]");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn read_file_supports_multiple_disjoint_slices() {
+        let root = crate::fixture_directory::create_unique_fixture_directory("tools-slices");
+        let body: String = (1..=30).map(|n| format!("row {n}\n")).collect();
+        fs::write(root.join("big.txt"), &body).unwrap();
+        let workspace = Workspace::open(
+            &root,
+            &crate::directories::Directories::single_root(root.join(".state")),
+        )
+        .unwrap();
+
+        let prepared = prepare(&call(
+            "s1",
+            READ_FILE,
+            json!({
+                "path": "big.txt",
+                "slices": [
+                    {"offset": 2, "limit": 2},
+                    {"offset": 25, "limit": 3}
+                ]
+            }),
+        ))
+        .unwrap();
+        let out = run_text(&prepared, &workspace).unwrap();
+        assert_eq!(
+            out,
+            "[lines 2-3 of 30]\n2 | row 2\n3 | row 3\n\n[lines 25-27 of 30]\n25 | row 25\n26 | row 26\n27 | row 27\n"
+        );
+
+        // Mutually exclusive with top-level offset/limit.
+        assert!(prepare(&call(
+            "s2",
+            READ_FILE,
+            json!({"path": "big.txt", "offset": 1, "slices": [{"offset": 2, "limit": 1}]}),
+        ))
+        .is_err());
+
+        // Empty or >16 slices rejected.
+        assert!(prepare(&call(
+            "s3",
+            READ_FILE,
+            json!({"path": "big.txt", "slices": []})
+        ))
+        .is_err());
+        let too_many: Vec<Value> = (1..=17).map(|i| json!({"offset": i, "limit": 1})).collect();
+        assert!(prepare(&call(
+            "s4",
+            READ_FILE,
+            json!({"path": "big.txt", "slices": too_many}),
+        ))
+        .is_err());
+
+        // Past-EOF slice fails clearly.
+        let past_eof = prepare(&call(
+            "s5",
+            READ_FILE,
+            json!({"path": "big.txt", "slices": [{"offset": 31, "limit": 1}]}),
+        ))
+        .unwrap();
+        assert!(run_text(&past_eof, &workspace).is_err());
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn inspect_source_read_symbol_returns_numbered_body_and_suggestions() {
+        let root = crate::fixture_directory::create_unique_fixture_directory("tools-read-symbol");
+        fs::write(
+            root.join("sample.rs"),
+            "pub struct Alpha;\n\nimpl Alpha {\n    pub fn compute(x: i32) -> i32 {\n        x + 1\n    }\n}\n\npub fn helper() -> bool {\n    true\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("mod.sv"),
+            "module fir_tap #(parameter int W = 8) (\n  input logic clk,\n  input logic [W-1:0] din\n);\nendmodule\n",
+        )
+        .unwrap();
+        let workspace = Workspace::open(
+            &root,
+            &crate::directories::Directories::single_root(root.join(".state")),
+        )
+        .unwrap();
+
+        let prepared = prepare(&call(
+            "rs1",
+            "inspect_source",
+            json!({
+                "operation": "read_symbol",
+                "language": "rust",
+                "source": "sample.rs",
+                "symbol": "compute"
+            }),
+        ))
+        .unwrap();
+        let out: Value = serde_json::from_str(&run_text(&prepared, &workspace).unwrap()).unwrap();
+        let matches = out["matches"].as_array().unwrap();
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0]["kind"], "method");
+        assert_eq!(matches[0]["start_line"], 4);
+        assert_eq!(matches[0]["end_line"], 6);
+        assert!(matches[0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("4 |     pub fn compute"));
+
+        // SystemVerilog module lookup.
+        let sv_call = prepare(&call(
+            "sv1",
+            "inspect_source",
+            json!({
+                "operation": "read_symbol",
+                "language": "systemverilog",
+                "source": "mod.sv",
+                "symbol": "fir_tap"
+            }),
+        ))
+        .unwrap();
+        let sv_out: Value = serde_json::from_str(&run_text(&sv_call, &workspace).unwrap()).unwrap();
+        assert_eq!(sv_out["matches"].as_array().unwrap().len(), 1);
+        assert!(sv_out["matches"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("module fir_tap"));
+
+        // Missing symbol returns empty matches + available_symbols list.
+        let missing = prepare(&call(
+            "rs2",
+            "inspect_source",
+            json!({
+                "operation": "read_symbol",
+                "language": "rust",
+                "source": "sample.rs",
+                "symbol": "does_not_exist"
+            }),
+        ))
+        .unwrap();
+        let miss_out: Value =
+            serde_json::from_str(&run_text(&missing, &workspace).unwrap()).unwrap();
+        assert!(miss_out["matches"].as_array().unwrap().is_empty());
+        assert!(miss_out["available_symbols"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "helper"));
+
+        // Validation: symbol required and offset rejected.
+        assert!(prepare(&call(
+            "rs3",
+            "inspect_source",
+            json!({"operation": "read_symbol", "language": "rust", "source": "sample.rs"}),
+        ))
+        .is_err());
+        assert!(prepare(&call(
+            "rs4",
+            "inspect_source",
+            json!({"operation": "read_symbol", "language": "rust", "source": "sample.rs", "symbol": "helper", "offset": 1}),
+        ))
+        .is_err());
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn apply_replacement_applies_atomically_and_refuses_protected_paths() {
+        let root = crate::fixture_directory::create_unique_fixture_directory("tools-apply-repl");
+        fs::create_dir(root.join("src")).unwrap();
+        fs::write(root.join("src/a.rs"), "fn foo() { old_call(1); }\n").unwrap();
+        fs::write(root.join("src/b.rs"), "fn bar() { old_call(2); }\n").unwrap();
+        fs::write(root.join("AGENTS.md"), "mentions old_call(0)\n").unwrap();
+        let workspace = Workspace::open(
+            &root,
+            &crate::directories::Directories::single_root(root.join(".state")),
+        )
+        .unwrap();
+
+        // Matching across root would touch protected AGENTS.md -> entire apply must fail with ZERO writes!
+        let bad = prepare(&call(
+            "ar1",
+            APPLY_REPLACEMENT,
+            json!({
+                "kind": "literal",
+                "pattern": "old_call",
+                "replacement": "new_call"
+            }),
+        ))
+        .unwrap();
+        let err = run_text(&bad, &workspace).unwrap_err();
+        assert!(err.contains("protected"), "unexpected error: {err}");
+        assert_eq!(
+            fs::read_to_string(root.join("src/a.rs")).unwrap(),
+            "fn foo() { old_call(1); }\n"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("AGENTS.md")).unwrap(),
+            "mentions old_call(0)\n"
+        );
+
+        // Scoped to src/ succeeds across both files and returns a WriteReport.
+        let good = prepare(&call(
+            "ar2",
+            APPLY_REPLACEMENT,
+            json!({
+                "path": "src",
+                "kind": "regex",
+                "pattern": r"old_call\((\d+)\)",
+                "replacement": "new_call($1, true)"
+            }),
+        ))
+        .unwrap();
+        assert_eq!(good.detail(), "apply regex replacement");
+        let auth = crate::tool_policy::AuthorizedCall::from_approve(
+            crate::tool_policy::Verdict::Approve {
+                rule_id: "test".into(),
+            },
+        )
+        .unwrap();
+        let executed = execute(
+            &auth,
+            &good,
+            &workspace,
+            &crate::skills::Catalog::default(),
+            &[],
+            &NEVER,
+            |_| {},
+        )
+        .unwrap();
+        assert!(executed
+            .content
+            .starts_with("applied 2 replacements across 2 files"));
+        assert!(executed.write.is_some());
+        assert_eq!(
+            fs::read_to_string(root.join("src/a.rs")).unwrap(),
+            "fn foo() { new_call(1, true); }\n"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("src/b.rs")).unwrap(),
+            "fn bar() { new_call(2, true); }\n"
+        );
+
         fs::remove_dir_all(root).unwrap();
     }
 }

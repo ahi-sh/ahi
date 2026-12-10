@@ -42,3 +42,4 @@ docs/*
 !docs/ANALYSIS_TOOLS.md
 
 !docs/BUILD_CONTEXT.md
+!docs/TOOLS_AND_IP_ARCHITECTURE.md

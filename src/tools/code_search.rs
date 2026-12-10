@@ -1,13 +1,15 @@
 use super::helpers::{glob::Glob, walk, Workspace};
+use super::write_file::{line_count, WriteReport, MAX_EDIT_BYTES};
 use super::{
-    normalize_host_path, normalize_relative_path, Arguments, PreparedCall, ToolCall, ToolSchema,
-    INVALID, PREVIEW_REPLACEMENT, SEARCH_CODE,
+    normalize_host_path, normalize_relative_path, protected, Arguments, PreparedCall, ToolCall,
+    ToolSchema, APPLY_REPLACEMENT, INVALID, PREVIEW_REPLACEMENT, SEARCH_CODE,
 };
 use regex::{Regex, RegexBuilder};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 const MAX_FILE: u64 = 2 * 1024 * 1024;
@@ -51,6 +53,10 @@ pub(super) fn schema(name: &'static str, directory: &str) -> ToolSchema {
     });
     let (description, required) = if name == SEARCH_CODE {
         ("Find structural patterns in source code. Returns exact matched source and 1-based start and exclusive end positions (UTF-16 columns) in file order.", vec!["pattern", "language"])
+    } else if name == APPLY_REPLACEMENT {
+        properties["kind"] = json!({"type":"string","enum":["literal","regex","structural"]});
+        properties["replacement"] = json!({"type":"string","description":"Literal text, regex replacement with $1 or ${name} captures, or an ast-grep rewrite"});
+        ("Apply literal, regex, or structural replacements across matched files under path. Validates all target files (including protected paths and symlinks) before writing atomically, and returns a unified diff summary. Structural replacements require a language.", vec!["kind", "pattern", "replacement"])
     } else {
         properties["kind"] = json!({"type":"string","enum":["literal","regex","structural"]});
         properties["replacement"] = json!({"type":"string","description":"Literal text, regex replacement with $1 or ${name} captures, or an ast-grep rewrite"});
@@ -93,11 +99,14 @@ pub(super) fn prepare(
             return Err(INVALID);
         }
         query.kind = Some(Kind::Structural);
-    } else if tool != PREVIEW_REPLACEMENT
+    } else if !matches!(tool, PREVIEW_REPLACEMENT | APPLY_REPLACEMENT)
         || query.kind.is_none()
         || query.replacement.as_ref().is_none_or(|s| s.len() > 8192)
     {
         return Err("a replacement of at most 8 KiB and a match kind are required");
+    }
+    if tool == APPLY_REPLACEMENT && !path.is_empty() && protected(&path) {
+        return Err("path is protected: AGENTS.md, ahi policy files, hook configuration, .gitignore, .git, .agents/skills, and .ahi/skills are never written by file tools");
     }
     if let Some(language) = &query.language {
         if !LANGUAGES.contains(&language.as_str()) {
@@ -138,10 +147,15 @@ pub(super) fn prepare(
             return Err("selector and inside require a syntax node kind such as call_expression");
         }
     }
+    let arguments = if tool == APPLY_REPLACEMENT {
+        Arguments::ApplyReplacement(query)
+    } else {
+        Arguments::CodeSearch(query)
+    };
     Ok(PreparedCall {
         tool,
         path,
-        arguments: Arguments::CodeSearch(query),
+        arguments,
     })
 }
 
@@ -172,6 +186,15 @@ fn language_matches(path: &str, language: &str) -> bool {
 }
 
 impl Query {
+    pub(super) fn kind_label(&self) -> &'static str {
+        match self.kind {
+            Some(Kind::Literal) => "literal",
+            Some(Kind::Regex) => "regex",
+            Some(Kind::Structural) => "structural",
+            None => "pattern",
+        }
+    }
+
     fn text_regex(&self) -> Result<Option<Regex>, &'static str> {
         if self.kind == Some(Kind::Structural) {
             return Ok(None);
@@ -459,6 +482,302 @@ pub(super) fn run(
         ));
     }
     Ok(out.trim_end_matches('\n').to_owned())
+}
+
+struct PendingWrite {
+    rel_path: String,
+    disk_path: PathBuf,
+    before: String,
+    after: String,
+    replacements: usize,
+    lines_added: usize,
+    lines_removed: usize,
+}
+
+/// Apply literal, regex, or structural replacements across matched files under
+/// `path`. Validates every target file (workspace containment, protected-path
+/// exclusions, non-symlink regular file, size cap, non-overlapping rewrites)
+/// in memory before writing any file atomically.
+pub(super) fn apply(
+    workspace: &Workspace,
+    path: &str,
+    query: &Query,
+    cancel: &AtomicBool,
+) -> Result<(String, Option<WriteReport>), &'static str> {
+    let directory = workspace.resolve(path)?;
+    if !directory.is_dir() {
+        return Err("not a directory");
+    }
+    let tree = walk::walk(workspace, &directory, path)?;
+    let glob = query.glob.as_deref().and_then(Glob::new);
+    let mut candidates = tree.files().filter(|file| {
+        glob.as_ref()
+            .is_none_or(|g| g.matches(walk::below(file, path)))
+            && query
+                .language
+                .as_ref()
+                .is_none_or(|l| language_matches(file, l))
+    });
+    let regex = query.text_regex()?;
+    let analyzer_language = query.language.as_deref().filter(|language| {
+        regex.is_none()
+            && !(matches!(*language, "verilog" | "systemverilog")
+                && query.selector.is_none()
+                && query.inside.is_none()
+                && query.metavariable_prefix.is_none()
+                && super::hdl::syntax::is_instance_pattern(&query.pattern))
+    });
+    let grammar_configuration = match analyzer_language {
+        Some("verilog" | "systemverilog") => Some(super::hdl_grammar::configuration(
+            workspace.root(),
+            &directory,
+            &query.pattern,
+            query.replacement.as_deref(),
+            query.metavariable_prefix.as_deref().unwrap_or("$"),
+        )?),
+        _ => None,
+    };
+    let request = analyzer_language.map(|language| super::structural_search::Request {
+        language,
+        pattern: &query.pattern,
+        selector: query.selector.as_deref(),
+        inside: query.inside.as_deref(),
+        grammar_configuration: grammar_configuration.as_deref(),
+        search_directory: &directory,
+        replacement: query.replacement.as_deref(),
+    });
+    let parsed = if let Some(request) = &request {
+        super::structural_search::check(request, workspace.root(), cancel)?
+    } else {
+        None
+    };
+
+    let mut budget = SCAN_BUDGET;
+    let mut remaining = query.limit.unwrap_or(500);
+    let mut skipped = 0usize;
+    let mut limit_reached = false;
+    let mut pending: Vec<PendingWrite> = Vec::new();
+
+    loop {
+        let mut files = Vec::new();
+        for name in candidates.by_ref() {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("replacement cancelled");
+            }
+            let Ok(open) = workspace.open_read(name) else {
+                skipped += 1;
+                continue;
+            };
+            if open.size > MAX_FILE {
+                skipped += 1;
+                continue;
+            }
+            if open.size > budget {
+                return Err(
+                    "replacement scan exceeded budget; narrow path or glob before applying",
+                );
+            }
+            let mut bytes = Vec::new();
+            open.file
+                .take(MAX_FILE.min(budget) + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|_| "cannot read replacement input")?;
+            if bytes.len() as u64 > budget {
+                return Err(
+                    "replacement scan exceeded budget; narrow path or glob before applying",
+                );
+            }
+            budget -= bytes.len() as u64;
+            if bytes.len() as u64 > MAX_FILE || bytes.contains(&0) {
+                skipped += 1;
+                continue;
+            }
+            let Ok(source) = String::from_utf8(bytes) else {
+                skipped += 1;
+                continue;
+            };
+            files.push((name.to_owned(), source));
+            if files.len() == BATCH {
+                break;
+            }
+        }
+        if files.is_empty() {
+            break;
+        }
+        let mut hits = if let Some(regex) = &regex {
+            query.text_matches(&files, regex, remaining + 1)?
+        } else if let Some(request) = &request {
+            super::structural_search::matches(
+                &files,
+                request,
+                remaining + 1,
+                workspace.root(),
+                cancel,
+            )?
+        } else {
+            super::hdl::matches(
+                &files,
+                &query.pattern,
+                query.replacement.as_deref(),
+                remaining + 1,
+                cancel,
+            )?
+        };
+        if hits.len() > remaining {
+            hits.truncate(remaining);
+            limit_reached = true;
+        }
+        remaining -= hits.len();
+
+        for group in hits.chunk_by(|a, b| a.file == b.file) {
+            let (name, source) = files
+                .get(group[0].file)
+                .ok_or("invalid replacement result file")?;
+            let mut after = String::new();
+            let mut offset = 0;
+            for hit in group {
+                let unchanged = source
+                    .get(offset..hit.start)
+                    .ok_or("overlapping or invalid rewrite ranges")?;
+                after.push_str(unchanged);
+                after.push_str(
+                    hit.replacement
+                        .as_deref()
+                        .ok_or("missing replacement from parser")?,
+                );
+                offset = hit.end;
+            }
+            after.push_str(source.get(offset..).ok_or("invalid rewrite range")?);
+            if &after == source {
+                continue;
+            }
+            if protected(name) {
+                return Err("replacement matched a protected path; narrow path or glob");
+            }
+            if after.len() as u64 > MAX_EDIT_BYTES || after.contains('\0') {
+                return Err("rewritten file exceeds 8 MiB or contains NUL");
+            }
+            let (disk_path, exists) = workspace.resolve_for_write(name)?;
+            if !exists {
+                return Err("matched file no longer exists");
+            }
+            let before_lines = line_count(source);
+            let after_lines = line_count(&after);
+            pending.push(PendingWrite {
+                rel_path: name.clone(),
+                disk_path,
+                before: source.clone(),
+                after,
+                replacements: group.len(),
+                lines_added: after_lines.saturating_sub(before_lines),
+                lines_removed: before_lines.saturating_sub(after_lines),
+            });
+        }
+        if limit_reached {
+            break;
+        }
+    }
+
+    if pending.is_empty() {
+        let mut out = String::from("[no changes");
+        if let Some(kind) = &parsed {
+            out.push_str(&format!("; the pattern parses as {kind}"));
+        }
+        out.push(']');
+        if skipped > 0 {
+            out.push_str(&format!(
+                "\n[{skipped} unreadable, binary, or oversized files skipped]"
+            ));
+        }
+        return Ok((out, None));
+    }
+
+    // All targets validated in memory; apply atomically file by file.
+    let mut before_hasher = Sha256::new();
+    let mut after_hasher = Sha256::new();
+    let mut total_replacements = 0usize;
+    let mut total_added = 0usize;
+    let mut total_removed = 0usize;
+    let mut diffs = String::new();
+    let mut diff_truncated = false;
+
+    for write in &pending {
+        crate::execution::fs::atomic_replace(&write.disk_path, write.after.as_bytes())
+            .map_err(|_| "cannot write replacement target file")?;
+        before_hasher.update(write.rel_path.as_bytes());
+        before_hasher.update(b"\0");
+        before_hasher.update(write.before.as_bytes());
+        after_hasher.update(write.rel_path.as_bytes());
+        after_hasher.update(b"\0");
+        after_hasher.update(write.after.as_bytes());
+        total_replacements += write.replacements;
+        total_added += write.lines_added;
+        total_removed += write.lines_removed;
+
+        if !diff_truncated {
+            let space = OUTPUT_BUDGET.saturating_sub(256 + diffs.len());
+            let name = Some(Path::new(&write.rel_path));
+            if let Ok(mut patch) = git2::Patch::from_buffers(
+                write.before.as_bytes(),
+                name,
+                write.after.as_bytes(),
+                name,
+                None,
+            ) {
+                if patch.size(true, true, true) <= space {
+                    if let Ok(buffer) = patch.to_buf() {
+                        if let Ok(text) = buffer.as_str() {
+                            if text.len() <= space {
+                                diffs.push_str(text);
+                            } else {
+                                diff_truncated = true;
+                            }
+                        }
+                    }
+                } else {
+                    diff_truncated = true;
+                }
+            }
+        }
+    }
+
+    let hex = |digest: [u8; 32]| -> String {
+        let mut s = String::with_capacity(64);
+        for b in digest {
+            s.push_str(&format!("{b:02x}"));
+        }
+        s
+    };
+    let report = WriteReport {
+        before: Some(hex(before_hasher.finalize().into())),
+        after: hex(after_hasher.finalize().into()),
+        lines_added: total_added,
+        lines_removed: total_removed,
+    };
+
+    let files_word = if pending.len() == 1 { "file" } else { "files" };
+    let repl_word = if total_replacements == 1 {
+        "replacement"
+    } else {
+        "replacements"
+    };
+    let mut out = format!(
+        "applied {total_replacements} {repl_word} across {} {files_word}\n",
+        pending.len()
+    );
+    out.push_str(&diffs);
+    if diff_truncated {
+        out.push_str("[diff output truncated; all replacements above were applied]\n");
+    }
+    if limit_reached {
+        out.push_str("[match limit reached; re-run to inspect remaining matches]\n");
+    }
+    if skipped > 0 {
+        out.push_str(&format!(
+            "[{skipped} unreadable, binary, or oversized files skipped]\n"
+        ));
+    }
+    Ok((out.trim_end_matches('\n').to_owned(), Some(report)))
 }
 
 #[cfg(test)]
