@@ -29,6 +29,15 @@ test:
 check-arch:
     cargo test --locked --test architecture
 
+# verify optional feature combinations and fail-closed schema behavior
+check-features:
+    cargo check --no-default-features --locked
+    cargo check --no-default-features --features tools-signal --locked
+    cargo check --no-default-features --features tools-hdl --locked
+    cargo check --no-default-features --features ip --locked
+    cargo check --no-default-features --features tools-ip --locked
+    cargo test --no-default-features --locked --lib tools::tests::every_builtin_tool_has_explicit_schema_or_feature_fail_closed
+
 # run mutation testing on the pure ahi-policy crate (requires cargo-mutants)
 mutants *args:
     cargo mutants --package ahi-policy --exclude '**/kani_proofs.rs' {{args}} -- --locked
@@ -67,8 +76,8 @@ check-published:
 build:
     cargo build --release --locked
 
-# format, lint, test, document, verify doc links, and package like CI
-check: fmt-check lint test doc-check check-links package check-published
+# format, lint, feature-matrix, test, document, verify doc links, and package like CI
+check: fmt-check lint check-features test doc-check check-links package check-published
 
 # run the same checks and build mirrored by CI, plus supply-chain checks and the version smoke
 ci: check build

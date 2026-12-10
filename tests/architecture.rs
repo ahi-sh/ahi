@@ -326,3 +326,152 @@ fn module_dependency_rules_match_ratcheted_baseline() {
         }
     );
 }
+
+/// Pure/domain workspace crates must never pull in HTTP, Git, TUI, CLI, or OS-unsafe crates.
+const FORBIDDEN_PURE_CRATE_DEPS: &[&str] = &[
+    "ahi-unix",
+    "ahi-win32",
+    "clap",
+    "crossterm",
+    "git2",
+    "ratatui-core",
+    "ratatui-crossterm",
+    "rustix",
+    "rustls",
+    "ureq",
+];
+
+/// Platform crates that are explicitly permitted to hold audited `unsafe` blocks.
+const UNSAFE_ALLOWED_CRATES: &[&str] = &["ahi-unix", "ahi-win32"];
+
+/// Pure domain / tool / policy / runtime crates that must stay zero-UI, zero-HTTP,
+/// zero-Git, zero-CLI, and enforce workspace lints + `deny(clippy::unwrap_used)`.
+fn is_pure_domain_crate(crate_name: &str) -> bool {
+    matches!(crate_name, "ahi-policy" | "ahi-agent" | "ahi-ip")
+        || crate_name.starts_with("ahi-tools-")
+}
+
+#[test]
+fn workspace_member_crates_enforce_safety_and_dependency_invariants() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root_manifest_text =
+        fs::read_to_string(root.join("Cargo.toml")).expect("read root Cargo.toml");
+    let root_manifest: toml::Value =
+        toml::from_str(&root_manifest_text).expect("parse root Cargo.toml");
+    let workspace_members: BTreeSet<String> = root_manifest
+        .get("workspace")
+        .and_then(|w| w.get("members"))
+        .and_then(toml::Value::as_array)
+        .expect("root [workspace] members")
+        .iter()
+        .filter_map(toml::Value::as_str)
+        .map(str::to_owned)
+        .collect();
+
+    let mut crate_dirs: Vec<PathBuf> = fs::read_dir(root.join("crates"))
+        .expect("read crates/")
+        .map(|entry| entry.expect("dir entry").path())
+        .filter(|path| path.is_dir() && path.join("Cargo.toml").is_file())
+        .collect();
+    crate_dirs.sort();
+    assert!(
+        !crate_dirs.is_empty(),
+        "expected member crates under crates/"
+    );
+
+    let mut violations: Vec<String> = Vec::new();
+
+    for dir in crate_dirs {
+        let rel_dir = dir
+            .strip_prefix(root)
+            .expect("under repo root")
+            .to_string_lossy()
+            .replace('\\', "/");
+        if !workspace_members.contains(&rel_dir) {
+            violations.push(format!(
+                "{rel_dir}: not listed in root Cargo.toml [workspace].members"
+            ));
+        }
+
+        let manifest_text =
+            fs::read_to_string(dir.join("Cargo.toml")).expect("read member Cargo.toml");
+        let manifest: toml::Value = toml::from_str(&manifest_text)
+            .unwrap_or_else(|e| panic!("parse {rel_dir}/Cargo.toml: {e}"));
+        let pkg = manifest
+            .get("package")
+            .and_then(toml::Value::as_table)
+            .expect("member [package]");
+        let name = pkg
+            .get("name")
+            .and_then(toml::Value::as_str)
+            .expect("member package.name");
+
+        if pkg.get("rust-version").and_then(toml::Value::as_str) != Some("1.88") {
+            violations.push(format!("{name}: must pin `rust-version = \"1.88\"`"));
+        }
+        if pkg.get("license").and_then(toml::Value::as_str) != Some("MIT") {
+            violations.push(format!("{name}: must declare `license = \"MIT\"`"));
+        }
+        if is_pure_domain_crate(name)
+            && manifest
+                .get("lints")
+                .and_then(|l| l.get("workspace"))
+                .and_then(toml::Value::as_bool)
+                != Some(true)
+        {
+            violations.push(format!("{name}: must set `[lints] workspace = true`"));
+        }
+
+        // Check dependency pin hygiene and pure-crate isolation across [dependencies] and [dev-dependencies].
+        for section in ["dependencies", "dev-dependencies"] {
+            let Some(deps) = manifest.get(section).and_then(toml::Value::as_table) else {
+                continue;
+            };
+            for (dep_name, spec) in deps {
+                let version = match spec {
+                    toml::Value::String(s) => Some(s.as_str()),
+                    toml::Value::Table(t) => t.get("version").and_then(toml::Value::as_str),
+                    _ => None,
+                };
+                if let Some(ver) = version {
+                    if !ver.starts_with('=') {
+                        violations.push(format!(
+                            "{name} [{section}]: dependency `{dep_name}` version `{ver}` must use an exact `=x.y.z` pin"
+                        ));
+                    }
+                }
+                if section == "dependencies"
+                    && is_pure_domain_crate(name)
+                    && FORBIDDEN_PURE_CRATE_DEPS.contains(&dep_name.as_str())
+                {
+                    violations.push(format!(
+                        "{name}: pure domain crate must not depend on `{dep_name}`"
+                    ));
+                }
+            }
+        }
+
+        // Check `#![forbid(unsafe_code)]` and `#![cfg_attr(not(test), deny(clippy::unwrap_used))]`.
+        let lib_rs = fs::read_to_string(dir.join("src/lib.rs"))
+            .unwrap_or_else(|e| panic!("read {rel_dir}/src/lib.rs: {e}"));
+        if !UNSAFE_ALLOWED_CRATES.contains(&name)
+            && name != "ahi-widgets"
+            && !lib_rs.contains("#![forbid(unsafe_code)]")
+        {
+            violations.push(format!(
+                "{name}: src/lib.rs must declare `#![forbid(unsafe_code)]`"
+            ));
+        }
+        if is_pure_domain_crate(name) && !lib_rs.contains("deny(clippy::unwrap_used)") {
+            violations.push(format!(
+                "{name}: src/lib.rs must deny `clippy::unwrap_used` in production builds"
+            ));
+        }
+    }
+
+    assert!(
+        violations.is_empty(),
+        "Workspace member crate invariant check failed:\n  - {}",
+        violations.join("\n  - ")
+    );
+}
