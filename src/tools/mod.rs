@@ -28,6 +28,8 @@ mod python_symbols;
 mod edit_file;
 mod edit_lines;
 mod git_inspect;
+#[cfg(feature = "tools-hdl")]
+mod hardware;
 mod plan_scratch;
 mod source_navigation;
 mod structural_search;
@@ -139,6 +141,8 @@ pub(super) enum Arguments {
     ApplyReplacement(code_search::Query),
     #[cfg(feature = "tools-signal")]
     Signal(Box<signal::Query>),
+    #[cfg(feature = "tools-hdl")]
+    Hardware(Box<hardware::Query>),
     Symbol(symbol_lookup::Query),
     Inspect(git_inspect::Operation),
     Scratch(plan_scratch::Operation),
@@ -397,6 +401,9 @@ pub(super) fn schemas(
             INSPECT_SIGNAL => Some(signal::schema()),
             #[cfg(not(feature = "tools-signal"))]
             INSPECT_SIGNAL => None,
+            #[cfg(feature = "tools-hdl")]
+            INSPECT_HARDWARE => Some(hardware::schema()),
+            #[cfg(not(feature = "tools-hdl"))]
             INSPECT_HARDWARE => None,
             LOOKUP_SYMBOL => Some(ToolSchema {
                 name: LOOKUP_SYMBOL,
@@ -728,6 +735,9 @@ pub(super) fn prepare_with_targets(
         );
     }
     if tool == INSPECT_HARDWARE {
+        #[cfg(feature = "tools-hdl")]
+        return hardware::prepare(call);
+        #[cfg(not(feature = "tools-hdl"))]
         return Err(
             "tool `inspect_hardware` is not enabled in this build (enable Cargo feature `tools-hdl`)",
         );
@@ -1172,6 +1182,15 @@ pub(super) fn execute(
         #[cfg(feature = "tools-signal")]
         Arguments::Signal(query) => {
             let content = signal::run(workspace, &call.path, query)
+                .map_err(|message| ToolFailure { message, ran: None })?;
+            Ok(Executed {
+                content,
+                ..Default::default()
+            })
+        }
+        #[cfg(feature = "tools-hdl")]
+        Arguments::Hardware(query) => {
+            let content = hardware::run(workspace, &call.path, query)
                 .map_err(|message| ToolFailure { message, ran: None })?;
             Ok(Executed {
                 content,
@@ -3435,6 +3454,62 @@ mod tests {
             .unwrap()
             .iter()
             .any(|v| v.as_str().unwrap_or("").starts_with("bit_slip(-1)")));
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(feature = "tools-hdl")]
+    #[test]
+    fn inspect_hardware_runs_vcd_regmap_and_report_queries() {
+        let root = crate::fixture_directory::create_unique_fixture_directory("tools-hardware");
+        fs::write(
+            root.join("sim.vcd"),
+            "$timescale 1ns $end\n$scope module tb $end\n$var wire 1 ! clk $end\n$var reg 8 \" val $end\n$upscope $end\n$enddefinitions $end\n#0\n0!\nb00000001 \"\n#5\n1!\nb00000011 \"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("regs.yaml"),
+            "name: DSP\nbase_address: 0x40000000\nregisters:\n  - name: CTRL\n    offset: 0x00\n    reset: 0x01\n    fields:\n      - name: EN\n        bits: '[0:0]'\n      - name: GAIN\n        bits: '[7:4]'\n",
+        )
+        .unwrap();
+        let workspace = Workspace::open(
+            &root,
+            &crate::directories::Directories::single_root(root.join(".state")),
+        )
+        .unwrap();
+
+        let sample_call = prepare(&call(
+            "hw1",
+            INSPECT_HARDWARE,
+            json!({
+                "operation": "waveform_sample",
+                "path": "sim.vcd",
+                "signals": ["tb.val"],
+                "clock_signal": "tb.clk",
+                "radix": "hex"
+            }),
+        ))
+        .unwrap();
+        let sample: Value =
+            serde_json::from_str(&run_text(&sample_call, &workspace).unwrap()).unwrap();
+        assert_eq!(sample["rows"].as_array().unwrap().len(), 1);
+        assert_eq!(sample["rows"][0]["values"]["tb.val"], "0x03");
+
+        let reg_call = prepare(&call(
+            "hw2",
+            INSPECT_HARDWARE,
+            json!({
+                "operation": "regmap_decode",
+                "path": "regs.yaml",
+                "register": "CTRL",
+                "raw_value": "0x21"
+            }),
+        ))
+        .unwrap();
+        let reg: Value = serde_json::from_str(&run_text(&reg_call, &workspace).unwrap()).unwrap();
+        assert_eq!(reg["fields"][1]["name"], "GAIN");
+        assert_eq!(reg["fields"][1]["value_dec"], 2);
+        assert_eq!(reg["fields"][1]["differs_from_reset"], true);
 
         fs::remove_dir_all(root).unwrap();
     }

@@ -62,6 +62,7 @@ publish_member ahi-durable crates/ahi-durable/Cargo.toml
 publish_member ahi-policy crates/ahi-policy/Cargo.toml
 publish_member ahi-agent crates/ahi-agent/Cargo.toml
 publish_member ahi-tools-signal crates/ahi-tools-signal/Cargo.toml
+publish_member ahi-tools-hdl crates/ahi-tools-hdl/Cargo.toml
 
 # shellcheck disable=SC2086
 cargo publish --verbose $dry_run --package ahi

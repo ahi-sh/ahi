@@ -1,0 +1,21 @@
+[package]
+name = "ahi-tools-hdl"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+license = "MIT"
+repository = "https://github.com/ahi-sh/ahi"
+description = "Pure HDL waveform (VCD), netlist/CDC, register map (SVD/YAML/JSON), timing report, and SystemVerilog unit inspection primitives for ahi"
+readme = "README.md"
+
+[dependencies]
+quick-xml = "=0.42.0"
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = { version = "=1.0.157", features = ["preserve_order"] }
+yaml-rust2 = "=0.13.2"
+
+[dev-dependencies]
+proptest = "=1.12.0"
+
+[lints]
+workspace = true

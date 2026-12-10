@@ -21,10 +21,12 @@ members = [
     "crates/ahi-policy",
     "crates/ahi-agent",
     "crates/ahi-tools-signal",
+    "crates/ahi-tools-hdl",
 ]
 
 [features]
-default = ["tools-signal"]
+default = ["tools-hdl", "tools-signal"]
+tools-hdl = ["dep:ahi-tools-hdl"]
 tools-signal = ["dep:ahi-tools-signal"]
 
 [lib]
@@ -43,6 +45,7 @@ ahi-durable = { path = "crates/ahi-durable", version = "=0.2.0" }
 ahi-policy = { path = "crates/ahi-policy", version = "=0.2.0" }
 ahi-agent = { path = "crates/ahi-agent", version = "=0.2.0" }
 ahi-tools-signal = { path = "crates/ahi-tools-signal", version = "=0.1.0", optional = true }
+ahi-tools-hdl = { path = "crates/ahi-tools-hdl", version = "=0.1.0", optional = true }
 clap = { version = "=4.6.10", features = ["derive"] }
 crossterm = "=0.29.0"
 flate2 = "=1.1.11"
