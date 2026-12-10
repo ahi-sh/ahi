@@ -60,6 +60,11 @@ eval-offline:
     cargo build --locked --bin ahi
     python3 scripts/eval-core-prompt.py --candidate target/debug/ahi
 
+# run deterministic offline domain-tool workflow eval (signal, HDL, IP, Plan boundary)
+eval-domain:
+    cargo build --locked --bin ahi
+    python3 scripts/eval-domain-tools.py --candidate target/debug/ahi
+
 # check documentation with rustdoc warnings denied
 doc-check:
     RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps --locked

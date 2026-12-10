@@ -16,6 +16,7 @@ use super::search_files::MAX_OUTPUT_BYTES;
 pub(super) const MAX_DOMAIN_ARTIFACT_BYTES: u64 = 32 * 1024 * 1024;
 
 /// Read a workspace-confined binary artifact up to [`MAX_DOMAIN_ARTIFACT_BYTES`].
+#[allow(dead_code)] // Used by binary-artifact domain adapters (e.g. tools-signal).
 pub(super) fn read_bounded_bytes(
     workspace: &Workspace,
     rel_path: &str,
@@ -37,6 +38,7 @@ pub(super) fn read_bounded_bytes(
 }
 
 /// Read a workspace-confined UTF-8 text artifact up to [`MAX_DOMAIN_ARTIFACT_BYTES`].
+#[allow(dead_code)] // Used by text-artifact domain adapters (e.g. tools-hdl).
 pub(super) fn read_bounded_text(
     workspace: &Workspace,
     rel_path: &str,

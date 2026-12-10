@@ -76,6 +76,11 @@ jobs:
       - name: Build project
         run: cargo build --release --locked
 
+      - name: Offline domain-tool workflow evals
+        if: runner.os == 'Linux'
+        shell: bash
+        run: python3 scripts/eval-domain-tools.py --candidate target/release/ahi
+
       - name: Check documentation links
         if: runner.os == 'Linux'
         shell: bash
