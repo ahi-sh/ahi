@@ -326,13 +326,7 @@ fn format_bits(raw: &str, width: usize, radix: Radix) -> String {
             if has_xz {
                 return format!("0b{clean}");
             }
-            if width <= 128 {
-                if let Ok(v) = u128::from_str_radix(&clean, 2) {
-                    let digits = width.div_ceil(4).max(1);
-                    return format!("0x{v:0digits$x}");
-                }
-            }
-            format!("0b{clean}")
+            bits_to_hex(&clean, width)
         }
         Radix::Unsigned => {
             if has_xz {
@@ -362,6 +356,34 @@ fn format_bits(raw: &str, width: usize, radix: Radix) -> String {
                 .unwrap_or_else(|| format!("0b{clean}"))
         }
     }
+}
+
+fn bits_to_hex(bits: &str, width: usize) -> String {
+    let target_bits = width.max(bits.len()).max(1);
+    let nibbles = target_bits.div_ceil(4);
+    let padded_bits = nibbles * 4;
+    let pad = padded_bits.saturating_sub(bits.len());
+    let bytes = bits.as_bytes();
+    let mut out = String::with_capacity(2 + nibbles);
+    out.push_str("0x");
+    for n in 0..nibbles {
+        let mut val = 0u8;
+        for b in 0..4 {
+            let idx = n * 4 + b;
+            let bit = if idx < pad {
+                0
+            } else {
+                u8::from(bytes[idx - pad] == b'1')
+            };
+            val = (val << 1) | bit;
+        }
+        let ch = match val {
+            0..=9 => (b'0' + val) as char,
+            _ => (b'a' + (val - 10)) as char,
+        };
+        out.push(ch);
+    }
+    out
 }
 
 fn format_signed_int(bits: &str, width: usize) -> Option<i128> {

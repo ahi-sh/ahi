@@ -107,3 +107,92 @@ fn fuzz_corpus_durable_presentation_never_panics() {
         }
     }
 }
+
+#[cfg(any(feature = "tools-signal", feature = "tools-hdl", feature = "ip"))]
+fn domain_adversarial_inputs() -> Vec<Vec<u8>> {
+    let mut inputs = adversarial_bytes();
+    for path in corpus_files("domain_parsers") {
+        inputs.push(fs::read(&path).expect("read domain fuzz seed"));
+    }
+    inputs.extend([
+        // Truncated NPY v1 and v2 magic headers
+        b"\x93NUMPY\x01\x00\xff\xff{'descr':'<c8'}".to_vec(),
+        b"\x93NUMPY\x02\x00\x01\x00\x00\x00".to_vec(),
+        // Truncated classic PCAP and PCAPNG magic headers
+        [0xd4, 0xc3, 0xb2, 0xa1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff].to_vec(),
+        [0x0a, 0x0d, 0x0d, 0x0a, 28, 0, 0, 0, 0x4d, 0x3c, 0x2b, 0x1a, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0].to_vec(),
+        // Malformed VCD with huge/corrupt vector and timestamp
+        b"$var wire 999999 ! big $end\n$enddefinitions $end\n#99999999999999999999999999\nb10xz !\n".to_vec(),
+        // Deeply nested / broken SVD XML
+        b"<device><peripherals><peripheral derivedFrom=\"SELF\"><name>SELF</name><register><field><bitRange>[999:0]</bitRange></field></register></peripheral></peripherals></device>".to_vec(),
+        // Malformed SystemVerilog with unterminated comment & string
+        b"module foo /* unterminated\n`include \"unterminated\nimport ::;\n".to_vec(),
+        // Malformed TOML / IP manifest
+        b"[package]\nname = \"\"\nversion = \"\"\n[dependencies]\na = { git = \"x\", path = \"y\" }\n".to_vec(),
+    ]);
+    inputs
+}
+
+#[cfg(feature = "tools-signal")]
+#[test]
+fn fuzz_corpus_signal_parsers_never_panic() {
+    use ahi_tools_signal::{
+        decode_frame, diff_frames, parse_capture, pcap_summary, CaptureFormat, HexParseOptions,
+    };
+    let formats = [
+        CaptureFormat::Npy,
+        CaptureFormat::Csv,
+        CaptureFormat::Cf32,
+        CaptureFormat::Cs16,
+        CaptureFormat::F32,
+        CaptureFormat::I16,
+        CaptureFormat::Hex,
+    ];
+    for bytes in domain_adversarial_inputs() {
+        for fmt in formats {
+            let _ = parse_capture(&bytes, fmt, Some(HexParseOptions::default()));
+        }
+        let _ = pcap_summary(&bytes, 10);
+        if let Ok(text) = std::str::from_utf8(&bytes) {
+            let _ = decode_frame(text, &[], None, None);
+            let _ = diff_frames(text, text);
+        }
+    }
+}
+
+#[cfg(feature = "tools-hdl")]
+#[test]
+fn fuzz_corpus_hdl_parsers_never_panic() {
+    use ahi_tools_hdl::{
+        clock_domains, netlist_trace, param_matrix, parse_report, regmap_decode, regmap_lookup,
+        scan_sv_source, waveform_find, waveform_sample, waveform_signals, FindCondition, Radix,
+        TraceDirection,
+    };
+    for bytes in domain_adversarial_inputs() {
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            continue;
+        };
+        let _ = waveform_signals(text, None, 20);
+        let _ = waveform_sample(text, &["m.c".into()], 0, None, None, Radix::Hex, 10);
+        let _ = waveform_find(text, "c", &FindCondition::XOrZ, 0, 10);
+        let _ = netlist_trace(text, None, "sig", TraceDirection::Both, 3);
+        let _ = clock_domains(text, None);
+        let _ = param_matrix(text, None);
+        let _ = regmap_lookup(text, "0x0", 10);
+        let _ = regmap_decode(text, "REG", "0x1");
+        let _ = parse_report(text, None);
+        let _ = scan_sv_source(text);
+    }
+}
+
+#[cfg(feature = "ip")]
+#[test]
+fn fuzz_corpus_ip_manifest_and_lockfile_parsers_never_panic() {
+    for bytes in domain_adversarial_inputs() {
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            continue;
+        };
+        let _ = ahi_ip::IpManifest::parse_str(text);
+        let _ = ahi_ip::IpLockfile::parse_str(text);
+    }
+}
