@@ -3513,6 +3513,65 @@ mod tests {
 
         fs::remove_dir_all(root).unwrap();
     }
+
+    #[cfg(feature = "tools-ip")]
+    #[test]
+    fn inspect_hardware_runs_read_only_ip_graph_check_and_emit_preview() {
+        let root = crate::fixture_directory::create_unique_fixture_directory("tools-ip");
+        fs::create_dir_all(root.join("rtl")).unwrap();
+        fs::write(
+            root.join("rtl/dsp_pkg.sv"),
+            "package dsp_pkg;\n  typedef logic [15:0] s16_t;\nendpackage\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("rtl/top.sv"),
+            "module top import dsp_pkg::*; (input logic clk);\nendmodule\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("ahi.ip.toml"),
+            "[package]\nname = \"dsp_top\"\nversion = \"0.1.0\"\ntop = \"top\"\n[sources]\npackages = [\"rtl/dsp_pkg.sv\"]\nrtl = [\"rtl/top.sv\"]\n",
+        )
+        .unwrap();
+        let workspace = Workspace::open(
+            &root,
+            &crate::directories::Directories::single_root(root.join(".state")),
+        )
+        .unwrap();
+
+        let graph_call = prepare(&call(
+            "ip1",
+            INSPECT_HARDWARE,
+            json!({"operation": "ip_graph", "path": "ahi.ip.toml"}),
+        ))
+        .unwrap();
+        let graph: Value =
+            serde_json::from_str(&run_text(&graph_call, &workspace).unwrap()).unwrap();
+        assert_eq!(graph["root_core"], "dsp_top");
+        assert_eq!(graph["ordered_files"].as_array().unwrap().len(), 2);
+
+        let check_call = prepare(&call(
+            "ip2",
+            INSPECT_HARDWARE,
+            json!({"operation": "ip_check", "path": "ahi.ip.toml"}),
+        ))
+        .unwrap();
+        let check: Value =
+            serde_json::from_str(&run_text(&check_call, &workspace).unwrap()).unwrap();
+        assert_eq!(check["check"]["ok"], true);
+
+        let emit_call = prepare(&call(
+            "ip3",
+            INSPECT_HARDWARE,
+            json!({"operation": "ip_emit_preview", "path": "ahi.ip.toml", "emit_target": "verilator-f"}),
+        ))
+        .unwrap();
+        let emit: Value = serde_json::from_str(&run_text(&emit_call, &workspace).unwrap()).unwrap();
+        assert!(emit["content"].as_str().unwrap().contains("rtl/dsp_pkg.sv"));
+
+        fs::remove_dir_all(root).unwrap();
+    }
 }
 
 #[cfg(test)]

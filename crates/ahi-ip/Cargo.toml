@@ -1,0 +1,23 @@
+[package]
+name = "ahi-ip"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+license = "MIT"
+repository = "https://github.com/ahi-sh/ahi"
+description = "Deterministic, offline-first Verilog and SystemVerilog IP core manager (manifest, DAG resolver, SV namespace guard, SHA-256 lockfile, and build filelist emitter) for ahi"
+readme = "README.md"
+
+[dependencies]
+ahi-tools-hdl = { path = "../ahi-tools-hdl", version = "=0.1.0" }
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = { version = "=1.0.157", features = ["preserve_order"] }
+sha2 = "=0.11.3"
+toml = "=1.2.3"
+
+[dev-dependencies]
+proptest = "=1.12.0"
+tempfile = "=3.27.0"
+
+[lints]
+workspace = true

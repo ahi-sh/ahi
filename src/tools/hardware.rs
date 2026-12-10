@@ -33,6 +33,12 @@ enum Operation {
     RegmapDecode,
     ParseReport,
     SvUnits,
+    #[cfg(feature = "tools-ip")]
+    IpGraph,
+    #[cfg(feature = "tools-ip")]
+    IpCheck,
+    #[cfg(feature = "tools-ip")]
+    IpEmitPreview,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -57,44 +63,76 @@ pub(crate) struct Query {
     raw_value: Option<String>,
     tool: Option<ReportTool>,
     limit: Option<usize>,
+    #[cfg(feature = "tools-ip")]
+    #[serde(default)]
+    features: Vec<String>,
+    #[cfg(feature = "tools-ip")]
+    #[serde(default)]
+    include_sim: bool,
+    #[cfg(feature = "tools-ip")]
+    #[serde(default)]
+    include_formal: bool,
+    #[cfg(feature = "tools-ip")]
+    emit_target: Option<String>,
+    #[cfg(feature = "tools-ip")]
+    lockfile_path: Option<String>,
 }
 
 pub(super) fn schema() -> ToolSchema {
+    #[allow(unused_mut)]
+    let mut ops = vec![
+        "waveform_signals",
+        "waveform_sample",
+        "waveform_find",
+        "waveform_diff",
+        "netlist_trace",
+        "clock_domains",
+        "param_matrix",
+        "regmap_lookup",
+        "regmap_decode",
+        "parse_report",
+        "sv_units",
+    ];
+    #[allow(unused_mut)]
+    let mut properties = json!({
+        "operation": {"type": "string", "enum": ops},
+        "path": {"type": "string", "description": "Workspace-relative artifact path (.vcd, netlist .json, .svd/.yaml/.json regmap, timing/utilization report, .sv/.v source, or ahi.ip.toml). For waveform_diff this is the golden VCD."},
+        "candidate_path": {"type": "string", "description": "Workspace-relative candidate VCD path for waveform_diff."},
+        "scope_filter": {"type": "string", "description": "Optional hierarchical substring filter for waveform_signals."},
+        "signals": {"type": "array", "items": {"type": "string"}, "description": "Signal names for waveform_sample / waveform_diff."},
+        "signal": {"type": "string", "description": "Target signal name for waveform_find / netlist_trace."},
+        "clock_signal": {"type": "string", "description": "Optional clock signal name for rising-edge cycle sampling in waveform_sample / waveform_diff."},
+        "start_time": {"type": "integer", "minimum": 0},
+        "end_time": {"type": "integer", "minimum": 0},
+        "radix": {"description": "Formatting radix: \"hex\", \"bin\", \"unsigned\", \"signed\", or {\"fixed\":{\"frac_bits\":N}}."},
+        "condition": {"type": "object", "description": "Search condition for waveform_find: {\"kind\":\"x_or_z\"|\"posedge\"|\"negedge\"|\"change\"} or {\"kind\":\"equals\",\"value\":\"0xff\"}."},
+        "module": {"type": "string", "description": "Optional module name/filter for netlist_trace, clock_domains, or param_matrix."},
+        "direction": {"type": "string", "enum": ["drivers", "loads", "both"]},
+        "max_depth": {"type": "integer", "minimum": 1, "maximum": 16},
+        "query": {"type": "string", "description": "Register name substring or hex address/offset for regmap_lookup."},
+        "register": {"type": "string", "description": "Register name (e.g. PERIPH.REG) or address for regmap_decode."},
+        "raw_value": {"type": "string", "description": "Raw hex/decimal register value for regmap_decode."},
+        "tool": {"type": "string", "enum": ["vivado", "quartus", "yosys", "nextpnr", "unknown"]},
+        "limit": {"type": "integer", "minimum": 1, "maximum": 500}
+    });
+    #[cfg(feature = "tools-ip")]
+    {
+        ops.extend(["ip_graph", "ip_check", "ip_emit_preview"]);
+        properties["operation"] = json!({"type": "string", "enum": ops});
+        properties["features"] = json!({"type": "array", "items": {"type": "string"}, "description": "Optional IP manifest features for ip_graph / ip_check / ip_emit_preview."});
+        properties["include_sim"] = json!({"type": "boolean", "description": "Include sim_only sources in ip_graph / ip_emit_preview."});
+        properties["include_formal"] = json!({"type": "boolean", "description": "Include formal sources in ip_graph / ip_emit_preview."});
+        properties["emit_target"] = json!({"type": "string", "enum": ["verilator-f", "icarus-f", "yosys-ys", "vivado-tcl", "quartus-tcl", "compile-ip-json"], "description": "Build artifact format for ip_emit_preview."});
+        properties["lockfile_path"] = json!({"type": "string", "description": "Optional workspace-relative ahi.ip.lock path for ip_check."});
+    }
     ToolSchema {
         name: INSPECT_HARDWARE,
-        description: "Inspect HDL verification and synthesis artifacts without writing ad-hoc scripts. Supports VCD waveform signal listing/sampling/condition search/diffing, Yosys/Verilator netlist tracing/CDC/parameter inspection, CMSIS-SVD/YAML/JSON register lookup & bitfield decoding, Vivado/Quartus/Yosys/nextpnr timing & utilization reports, and SystemVerilog unit/dependency scanning.".into(),
+        description: "Inspect HDL verification, synthesis, and IP core artifacts without writing ad-hoc scripts. Supports VCD waveform signal listing/sampling/condition search/diffing, Yosys/Verilator netlist tracing/CDC/parameter inspection, CMSIS-SVD/YAML/JSON register lookup & bitfield decoding, Vivado/Quartus/Yosys/nextpnr timing & utilization reports, SystemVerilog unit scanning, and read-only ahi.ip.toml graph/check/emit previews.".into(),
         parameters: json!({
             "type": "object",
             "additionalProperties": false,
             "required": ["operation", "path"],
-            "properties": {
-                "operation": {
-                    "type": "string",
-                    "enum": [
-                        "waveform_signals", "waveform_sample", "waveform_find", "waveform_diff",
-                        "netlist_trace", "clock_domains", "param_matrix",
-                        "regmap_lookup", "regmap_decode", "parse_report", "sv_units"
-                    ]
-                },
-                "path": {"type": "string", "description": "Workspace-relative artifact path (.vcd, netlist .json, .svd/.yaml/.json regmap, timing/utilization report, or .sv/.v source). For waveform_diff this is the golden VCD."},
-                "candidate_path": {"type": "string", "description": "Workspace-relative candidate VCD path for waveform_diff."},
-                "scope_filter": {"type": "string", "description": "Optional hierarchical substring filter for waveform_signals."},
-                "signals": {"type": "array", "items": {"type": "string"}, "description": "Signal names for waveform_sample / waveform_diff."},
-                "signal": {"type": "string", "description": "Target signal name for waveform_find / netlist_trace."},
-                "clock_signal": {"type": "string", "description": "Optional clock signal name for rising-edge cycle sampling in waveform_sample / waveform_diff."},
-                "start_time": {"type": "integer", "minimum": 0},
-                "end_time": {"type": "integer", "minimum": 0},
-                "radix": {"description": "Formatting radix: \"hex\", \"bin\", \"unsigned\", \"signed\", or {\"fixed\":{\"frac_bits\":N}}."},
-                "condition": {"type": "object", "description": "Search condition for waveform_find: {\"kind\":\"x_or_z\"|\"posedge\"|\"negedge\"|\"change\"} or {\"kind\":\"equals\",\"value\":\"0xff\"}."},
-                "module": {"type": "string", "description": "Optional module name/filter for netlist_trace, clock_domains, or param_matrix."},
-                "direction": {"type": "string", "enum": ["drivers", "loads", "both"]},
-                "max_depth": {"type": "integer", "minimum": 1, "maximum": 16},
-                "query": {"type": "string", "description": "Register name substring or hex address/offset for regmap_lookup."},
-                "register": {"type": "string", "description": "Register name (e.g. PERIPH.REG) or address for regmap_decode."},
-                "raw_value": {"type": "string", "description": "Raw hex/decimal register value for regmap_decode."},
-                "tool": {"type": "string", "enum": ["vivado", "quartus", "yosys", "nextpnr", "unknown"]},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 500}
-            }
+            "properties": properties
         }),
     }
 }
@@ -112,6 +150,12 @@ pub(super) fn prepare(call: &ToolCall) -> Result<PreparedCall, &'static str> {
         *cand = normalize_relative_path(cand)
             .filter(|p| !p.is_empty())
             .ok_or("candidate_path must be a workspace-relative file")?;
+    }
+    #[cfg(feature = "tools-ip")]
+    if let Some(lock) = &mut query.lockfile_path {
+        *lock = normalize_relative_path(lock)
+            .filter(|p| !p.is_empty())
+            .ok_or("lockfile_path must be a workspace-relative file")?;
     }
     match query.operation {
         Operation::WaveformSample => {
@@ -139,6 +183,21 @@ pub(super) fn prepare(call: &ToolCall) -> Result<PreparedCall, &'static str> {
                 return Err("regmap_decode requires `register` and `raw_value`");
             }
         }
+        #[cfg(feature = "tools-ip")]
+        Operation::IpEmitPreview => {
+            if query
+                .emit_target
+                .as_deref()
+                .and_then(ahi_ip::EmitTarget::parse)
+                .is_none()
+            {
+                return Err(
+                    "ip_emit_preview requires a valid `emit_target` (verilator-f, icarus-f, yosys-ys, vivado-tcl, quartus-tcl, compile-ip-json)",
+                );
+            }
+        }
+        #[cfg(feature = "tools-ip")]
+        Operation::IpGraph | Operation::IpCheck => {}
         Operation::WaveformSignals
         | Operation::ClockDomains
         | Operation::ParamMatrix
@@ -293,6 +352,47 @@ pub(super) fn run(workspace: &Workspace, path: &str, query: &Query) -> Result<St
             let text = read_text_bounded(workspace, path)?;
             let report = scan_sv_source(&text);
             serde_json::to_value(report).map_err(|e| e.to_string())?
+        }
+        #[cfg(feature = "tools-ip")]
+        Operation::IpGraph => {
+            let manifest = workspace.resolve(path).map_err(str::to_owned)?;
+            let summary = ahi_tools_ip::ip_graph(
+                &manifest,
+                &query.features,
+                query.include_sim,
+                query.include_formal,
+            )
+            .map_err(|e| e.to_string())?;
+            serde_json::to_value(summary).map_err(|e| e.to_string())?
+        }
+        #[cfg(feature = "tools-ip")]
+        Operation::IpCheck => {
+            let manifest = workspace.resolve(path).map_err(str::to_owned)?;
+            let lock = match &query.lockfile_path {
+                Some(p) => Some(workspace.resolve(p).map_err(str::to_owned)?),
+                None => None,
+            };
+            let report = ahi_tools_ip::ip_check(&manifest, &query.features, lock.as_deref())
+                .map_err(|e| e.to_string())?;
+            serde_json::to_value(report).map_err(|e| e.to_string())?
+        }
+        #[cfg(feature = "tools-ip")]
+        Operation::IpEmitPreview => {
+            let manifest = workspace.resolve(path).map_err(str::to_owned)?;
+            let target = query
+                .emit_target
+                .as_deref()
+                .and_then(ahi_ip::EmitTarget::parse)
+                .ok_or_else(|| "invalid emit_target".to_owned())?;
+            let emitted = ahi_tools_ip::ip_emit_preview(
+                &manifest,
+                target,
+                &query.features,
+                query.include_sim,
+                query.include_formal,
+            )
+            .map_err(|e| e.to_string())?;
+            serde_json::to_value(emitted).map_err(|e| e.to_string())?
         }
     };
 

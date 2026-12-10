@@ -14,8 +14,10 @@ version = "0.38.0"
 dependencies = [
  "ahi-agent",
  "ahi-durable",
+ "ahi-ip",
  "ahi-policy",
  "ahi-tools-hdl",
+ "ahi-tools-ip",
  "ahi-tools-signal",
  "ahi-unix",
  "ahi-widgets",
@@ -68,6 +70,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "ahi-ip"
+version = "0.1.0"
+dependencies = [
+ "ahi-tools-hdl",
+ "proptest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "toml",
+]
+
+[[package]]
 name = "ahi-policy"
 version = "0.2.0"
 dependencies = [
@@ -84,6 +99,16 @@ dependencies = [
  "serde",
  "serde_json",
  "yaml-rust2",
+]
+
+[[package]]
+name = "ahi-tools-ip"
+version = "0.1.0"
+dependencies = [
+ "ahi-ip",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

@@ -1,4 +1,6 @@
 mod delegate;
+#[cfg(feature = "ip")]
+mod ip;
 mod precommit;
 mod terminal_host;
 mod tool_policy;
@@ -101,6 +103,12 @@ enum Command {
     Precommit {
         #[command(subcommand)]
         command: precommit::Command,
+    },
+    /// Manage Verilog/SystemVerilog IP cores (`ahi.ip.toml`, `ahi.ip.lock`, filelists, TCL).
+    #[cfg(feature = "ip")]
+    Ip {
+        #[command(subcommand)]
+        command: ip::Command,
     },
     /// Deprecated: use `ahi precommit run` with the same arguments.
     ///
@@ -524,6 +532,8 @@ pub fn run() -> ExitCode {
         },
         Command::InternalWorker(args) => ExitCode::from(delegate::worker(args)),
         Command::Precommit { command } => precommit::dispatch(&cli, command),
+        #[cfg(feature = "ip")]
+        Command::Ip { command } => ip::dispatch(command),
         Command::Run(args) => precommit::run_precommit(&cli, args),
         Command::ListChecks(args) => precommit::list_checks(&args.format),
         Command::Explain(args) => precommit::explain(&args.id),

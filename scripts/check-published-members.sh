@@ -24,7 +24,7 @@ source "$(dirname "${BASH_SOURCE[0]}")/python_runner.sh"
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
 
-members=(crates/ahi-win32 crates/ahi-widgets crates/ahi-unix crates/ahi-durable crates/ahi-policy crates/ahi-agent crates/ahi-tools-signal crates/ahi-tools-hdl)
+members=(crates/ahi-win32 crates/ahi-widgets crates/ahi-unix crates/ahi-durable crates/ahi-policy crates/ahi-agent crates/ahi-tools-signal crates/ahi-tools-hdl crates/ahi-ip crates/ahi-tools-ip)
 status=0
 
 manifest_version() {
