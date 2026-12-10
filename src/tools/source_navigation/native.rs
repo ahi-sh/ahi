@@ -1,4 +1,4 @@
-use super::{evidence_path, Operation, Query, Workspace};
+use super::{evidence_path, OutlineDeclaration, OutlineReport, Query, Workspace};
 use crate::tools::build_context::Language;
 use crate::tools::compilation_database::{
     input_path, linked_objects, scoped_path, select_record, CompilationUnit,
@@ -12,53 +12,76 @@ mod link;
 mod outline;
 use link::{frontend_argv, link_command};
 
-pub(super) fn inspect(
-    workspace: &Workspace,
-    scope: &str,
+fn analyzer_for<'a>(
+    workspace: &'a Workspace,
+    scope: &'a str,
     query: &Query,
-    cancel: &AtomicBool,
-) -> Result<Value, &'static str> {
+    cancel: &'a AtomicBool,
+) -> Result<(Analyzer<'a>, &'a str), &'static str> {
     let directory = workspace.resolve(scope)?;
     let language = if query.language == Language::Cpp {
         "c++"
     } else {
         "c"
     };
-    let config = query.config.as_deref().unwrap_or("compile_commands.json");
-    let analyzer = Analyzer {
-        workspace,
-        scope,
-        cancel,
-        directory,
+    Ok((
+        Analyzer {
+            workspace,
+            scope,
+            cancel,
+            directory,
+            language,
+        },
         language,
+    ))
+}
+
+pub(super) fn outline_file(
+    workspace: &Workspace,
+    scope: &str,
+    query: &Query,
+    cancel: &AtomicBool,
+) -> Result<OutlineReport, &'static str> {
+    let (analyzer, _) = analyzer_for(workspace, scope, query, cancel)?;
+    let config = query.config.as_deref().unwrap_or("compile_commands.json");
+    let source = query
+        .source
+        .as_deref()
+        .ok_or("C/C++ outline requires source")?;
+    let unit = if query.config.is_some() {
+        select_record(
+            workspace,
+            scope,
+            config,
+            Some(source),
+            query.select.as_deref(),
+            query.entry,
+        )?
+    } else {
+        analyzer.source_unit(
+            &analyzer.directory,
+            Path::new(source),
+            vec!["clang".into(), "-c".into(), source.into()],
+        )?
     };
-    if query.operation == Operation::Outline {
-        let source = query
-            .source
-            .as_deref()
-            .ok_or("C/C++ outline requires source")?;
-        let unit = if query.config.is_some() {
-            select_record(
-                workspace,
-                scope,
-                config,
-                Some(source),
-                query.select.as_deref(),
-                query.entry,
-            )?
-        } else {
-            analyzer.source_unit(
-                &analyzer.directory,
-                Path::new(source),
-                vec!["clang".into(), "-c".into(), source.into()],
-            )?
-        };
-        let reported_source = analyzer.name(&unit)?;
-        let (declarations, _) = analyzer.parse(unit, None)?;
-        return Ok(
-            json!({"path":evidence_path(scope,&reported_source),"declarations":declarations}),
-        );
-    }
+    let reported_source = analyzer.name(&unit)?;
+    let (declarations, _) = analyzer.parse(unit, None)?;
+    Ok(OutlineReport {
+        path: evidence_path(scope, &reported_source),
+        declarations,
+        offset: None,
+        next_offset: None,
+    })
+}
+
+pub(super) fn trace_entry(
+    workspace: &Workspace,
+    scope: &str,
+    query: &Query,
+    cancel: &AtomicBool,
+) -> Result<Value, &'static str> {
+    let (analyzer, _) = analyzer_for(workspace, scope, query, cancel)?;
+    let config = query.config.as_deref().unwrap_or("compile_commands.json");
     analyzer.entry(config, query)
 }
 
@@ -100,7 +123,7 @@ impl Analyzer<'_> {
         &self,
         mut unit: CompilationUnit,
         symbol: Option<&str>,
-    ) -> Result<(Vec<Value>, Vec<Value>), &'static str> {
+    ) -> Result<(Vec<OutlineDeclaration>, Vec<Value>), &'static str> {
         unit.argv = frontend_argv(&unit.argv)?;
         let source = self.name(&unit)?;
         let reported = evidence_path(self.scope, &source);

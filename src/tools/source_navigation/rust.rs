@@ -1,4 +1,4 @@
-use super::{evidence_path, read_source, Operation, Query, Workspace};
+use super::{evidence_path, read_source, OutlineDeclaration, OutlineReport, Query, Workspace};
 use proc_macro2::Span;
 use serde_json::{json, Value};
 use syn::spanned::Spanned;
@@ -6,38 +6,65 @@ use syn::{ImplItem, Item, TraitItem};
 
 mod target;
 
-pub(super) fn inspect(
+pub(super) fn outline_file(
     workspace: &Workspace,
     scope: &str,
     query: &Query,
-) -> Result<Value, &'static str> {
-    if query.operation == Operation::TraceEntryPoint {
-        return target::inspect(workspace, scope, query);
-    }
+) -> Result<OutlineReport, &'static str> {
     let path = query
         .source
         .as_deref()
         .ok_or("Rust outline requires a source")?;
     let source = read_source(workspace, scope, path)?;
     let file = parse(&source)?;
+    let reported = evidence_path(scope, path);
     let mut declarations = Vec::new();
-    outline(&file.items, &source, None, &mut declarations);
-    let path = evidence_path(scope, path);
-    for row in &mut declarations {
-        row["path"] = json!(path);
-    }
-    Ok(json!({"path":path,"declarations":declarations}))
+    outline(&file.items, &source, &reported, None, &mut declarations);
+    Ok(OutlineReport {
+        path: reported,
+        declarations,
+        offset: None,
+        next_offset: None,
+    })
+}
+
+pub(super) fn trace_entry(
+    workspace: &Workspace,
+    scope: &str,
+    query: &Query,
+) -> Result<Value, &'static str> {
+    target::inspect(workspace, scope, query)
 }
 
 fn parse(source: &str) -> Result<syn::File, &'static str> {
     syn::parse_file(source).map_err(|_| "Rust parser could not parse the selected source")
 }
 
-fn declaration(kind: &str, name: &str, parent: Option<&str>, span: Span) -> Value {
-    json!({"kind":kind,"name":name,"parent":parent,"start_line":span.start().line,"end_line":span.end().line})
+fn declaration(
+    kind: &str,
+    name: &str,
+    parent: Option<&str>,
+    path: &str,
+    span: Span,
+) -> OutlineDeclaration {
+    OutlineDeclaration {
+        kind: kind.to_owned(),
+        name: name.to_owned(),
+        parent: parent.map(str::to_owned),
+        module: None,
+        path: path.to_owned(),
+        start_line: span.start().line,
+        end_line: span.end().line,
+    }
 }
 
-fn outline(items: &[Item], source: &str, parent: Option<&str>, result: &mut Vec<Value>) {
+fn outline(
+    items: &[Item],
+    source: &str,
+    path: &str,
+    parent: Option<&str>,
+    result: &mut Vec<OutlineDeclaration>,
+) {
     for item in items {
         let (kind, name) = match item {
             Item::Mod(d) => ("module", d.ident.to_string()),
@@ -62,12 +89,12 @@ fn outline(items: &[Item], source: &str, parent: Option<&str>, result: &mut Vec<
             }
             _ => continue,
         };
-        result.push(declaration(kind, &name, parent, item.span()));
+        result.push(declaration(kind, &name, parent, path, item.span()));
         let qualified = parent.map(|p| format!("{p}::{name}")).unwrap_or(name);
         match item {
             Item::Mod(d) => {
                 if let Some((_, items)) = &d.content {
-                    outline(items, source, Some(&qualified), result);
+                    outline(items, source, path, Some(&qualified), result);
                 }
             }
             Item::Impl(d) => {
@@ -82,6 +109,7 @@ fn outline(items: &[Item], source: &str, parent: Option<&str>, result: &mut Vec<
                         kind,
                         &ident.to_string(),
                         Some(&qualified),
+                        path,
                         member.span(),
                     ));
                 }
@@ -98,6 +126,7 @@ fn outline(items: &[Item], source: &str, parent: Option<&str>, result: &mut Vec<
                         kind,
                         &ident.to_string(),
                         Some(&qualified),
+                        path,
                         member.span(),
                     ));
                 }

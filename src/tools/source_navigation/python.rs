@@ -1,4 +1,4 @@
-use super::{evidence_path, read_source, Operation, Query, Value, Workspace};
+use super::{evidence_path, read_source, OutlineReport, Query, Value, Workspace};
 use crate::tools::helpers::{analysis, analysis_program};
 use serde::Deserialize;
 use serde_json::json;
@@ -149,14 +149,33 @@ fn entry_source(
     Ok((source, Some(callable.to_owned())))
 }
 
-pub(super) fn inspect(
+pub(super) fn outline(
+    workspace: &Workspace,
+    scope: &str,
+    query: &Query,
+    cancel: &AtomicBool,
+) -> Result<OutlineReport, &'static str> {
+    let val = run_python(workspace, scope, query, true, cancel)?;
+    serde_json::from_value(val).map_err(|_| "invalid Python outline result")
+}
+
+pub(super) fn trace_entry(
     workspace: &Workspace,
     scope: &str,
     query: &Query,
     cancel: &AtomicBool,
 ) -> Result<Value, &'static str> {
+    run_python(workspace, scope, query, false, cancel)
+}
+
+fn run_python(
+    workspace: &Workspace,
+    scope: &str,
+    query: &Query,
+    outline: bool,
+    cancel: &AtomicBool,
+) -> Result<Value, &'static str> {
     let mut steps = Vec::new();
-    let outline = query.operation == Operation::Outline;
     let (source, symbol) = if outline {
         (query.source.clone().ok_or("outline requires source")?, None)
     } else {
