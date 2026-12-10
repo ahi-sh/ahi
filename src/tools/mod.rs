@@ -44,6 +44,8 @@ pub(crate) mod read_file;
 mod remote_diagnostics;
 mod run_command;
 mod search_files;
+#[cfg(feature = "tools-signal")]
+mod signal;
 pub(crate) mod ssh_target;
 mod write_file;
 
@@ -135,6 +137,8 @@ pub(super) enum Arguments {
     SourceNavigation(Box<source_navigation::Query>),
     CodeSearch(code_search::Query),
     ApplyReplacement(code_search::Query),
+    #[cfg(feature = "tools-signal")]
+    Signal(Box<signal::Query>),
     Symbol(symbol_lookup::Query),
     Inspect(git_inspect::Operation),
     Scratch(plan_scratch::Operation),
@@ -389,7 +393,11 @@ pub(super) fn schemas(
             SEARCH_CODE | PREVIEW_REPLACEMENT | APPLY_REPLACEMENT => {
                 Some(code_search::schema(name, dir_path))
             }
-            INSPECT_SIGNAL | INSPECT_HARDWARE => None,
+            #[cfg(feature = "tools-signal")]
+            INSPECT_SIGNAL => Some(signal::schema()),
+            #[cfg(not(feature = "tools-signal"))]
+            INSPECT_SIGNAL => None,
+            INSPECT_HARDWARE => None,
             LOOKUP_SYMBOL => Some(ToolSchema {
                 name: LOOKUP_SYMBOL,
                 description: "Resolve a source position to a declaration or its references with a language-specific analyzer. Scope C/C++ to a compilation database entry and HDL to a selected Verilator index.".into(),
@@ -712,6 +720,9 @@ pub(super) fn prepare_with_targets(
         return code_search::prepare(call, tool, host_paths);
     }
     if tool == INSPECT_SIGNAL {
+        #[cfg(feature = "tools-signal")]
+        return signal::prepare(call);
+        #[cfg(not(feature = "tools-signal"))]
         return Err(
             "tool `inspect_signal` is not enabled in this build (enable Cargo feature `tools-signal`)",
         );
@@ -1155,6 +1166,15 @@ pub(super) fn execute(
             Ok(Executed {
                 content,
                 write,
+                ..Default::default()
+            })
+        }
+        #[cfg(feature = "tools-signal")]
+        Arguments::Signal(query) => {
+            let content = signal::run(workspace, &call.path, query)
+                .map_err(|message| ToolFailure { message, ran: None })?;
+            Ok(Executed {
+                content,
                 ..Default::default()
             })
         }
@@ -3358,6 +3378,63 @@ mod tests {
             fs::read_to_string(root.join("src/b.rs")).unwrap(),
             "fn bar() { new_call(2, true); }\n"
         );
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(feature = "tools-signal")]
+    #[test]
+    fn inspect_signal_runs_capture_metrics_fixed_point_and_framing() {
+        let root = crate::fixture_directory::create_unique_fixture_directory("tools-signal");
+        fs::write(
+            root.join("ref.csv"),
+            "i,q\n1.0,0.0\n0.0,1.0\n-1.0,0.0\n0.0,-1.0\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("dut.csv"),
+            "i,q\n0.0,0.0\n1.0,0.0\n0.0,1.0\n-1.0,0.0\n0.0,-1.0\n",
+        )
+        .unwrap();
+        let workspace = Workspace::open(
+            &root,
+            &crate::directories::Directories::single_root(root.join(".state")),
+        )
+        .unwrap();
+
+        let stats_call = prepare(&call(
+            "sig1",
+            INSPECT_SIGNAL,
+            json!({"operation": "stats", "path": "ref.csv"}),
+        ))
+        .unwrap();
+        let stats: Value =
+            serde_json::from_str(&run_text(&stats_call, &workspace).unwrap()).unwrap();
+        assert_eq!(stats["count"], 4);
+        assert_eq!(stats["is_complex"], true);
+
+        let cmp_call = prepare(&call(
+            "sig2",
+            INSPECT_SIGNAL,
+            json!({"operation": "compare_golden", "path": "ref.csv", "candidate_path": "dut.csv", "max_lag": 4}),
+        ))
+        .unwrap();
+        let cmp: Value = serde_json::from_str(&run_text(&cmp_call, &workspace).unwrap()).unwrap();
+        assert_eq!(cmp["best_lag"], 1);
+        assert_eq!(cmp["exceeds_tol_count"], 0);
+
+        let diff_call = prepare(&call(
+            "sig3",
+            INSPECT_SIGNAL,
+            json!({"operation": "diff_frames", "expected_hex": "12345678", "actual_hex": "2468acf0"}),
+        ))
+        .unwrap();
+        let diff: Value = serde_json::from_str(&run_text(&diff_call, &workspace).unwrap()).unwrap();
+        assert!(diff["hypotheses"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str().unwrap_or("").starts_with("bit_slip(-1)")));
 
         fs::remove_dir_all(root).unwrap();
     }

@@ -1,0 +1,19 @@
+[package]
+name = "ahi-tools-signal"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+license = "MIT"
+repository = "https://github.com/ahi-sh/ahi"
+description = "Pure DSP, fixed-point, waveform/IQ capture, and comms framing inspection primitives for ahi"
+readme = "README.md"
+
+[dependencies]
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = { version = "=1.0.157", features = ["preserve_order"] }
+
+[dev-dependencies]
+proptest = "=1.12.0"
+
+[lints]
+workspace = true

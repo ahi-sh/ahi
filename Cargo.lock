@@ -15,6 +15,7 @@ dependencies = [
  "ahi-agent",
  "ahi-durable",
  "ahi-policy",
+ "ahi-tools-signal",
  "ahi-unix",
  "ahi-widgets",
  "ahi-win32",
@@ -69,6 +70,15 @@ dependencies = [
 name = "ahi-policy"
 version = "0.2.0"
 dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "ahi-tools-signal"
+version = "0.1.0"
+dependencies = [
+ "proptest",
  "serde",
  "serde_json",
 ]
