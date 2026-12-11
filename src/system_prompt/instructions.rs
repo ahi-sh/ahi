@@ -46,7 +46,7 @@ impl Instructions {
 
     pub(crate) fn for_turn(self, mode: &str, workspace: &Path, has_tools: bool) -> String {
         let tools = if has_tools {
-            "Available tools are listed in the schemas. Runtime policy checks every call."
+            super::TOOL_GUIDANCE
         } else {
             "No tools available."
         };
@@ -217,4 +217,46 @@ fn open_file(path: &Path, source: &Path) -> Result<fs::File> {
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     let file = fs::File::open(path);
     file.map_err(|_| invalid_file(source, "cannot open the instruction file"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tool_routing_guidance_is_included_only_when_tools_are_enabled() {
+        let with_tools = Instructions {
+            guidance: String::new(),
+        }
+        .for_turn("Trusted", Path::new("/tmp/repo"), true);
+        assert!(with_tools.starts_with(crate::system_prompt::CORE));
+        for tool in [
+            "inspect_repo",
+            "list_dir(depth)",
+            "read_files",
+            "read_file slices",
+            "inspect_source",
+            "read_pdf",
+            "git_inspect",
+            "inspect_signal",
+            "inspect_hardware",
+            "preview_replacement",
+            "apply_replacement",
+        ] {
+            assert!(
+                with_tools.contains(tool),
+                "expected tool guidance to mention `{tool}`: {with_tools}"
+            );
+        }
+
+        let without_tools = Instructions {
+            guidance: String::new(),
+        }
+        .for_turn("Plan", Path::new("/tmp/repo"), false);
+        assert!(without_tools.starts_with(crate::system_prompt::CORE));
+        assert!(without_tools.contains("No tools available."));
+        assert!(!without_tools.contains("inspect_repo"));
+        assert!(!without_tools.contains("read_pdf"));
+        assert!(!without_tools.contains("inspect_signal"));
+    }
 }
