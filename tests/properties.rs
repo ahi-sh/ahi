@@ -381,6 +381,28 @@ proptest! {
     }
 
     #[test]
+    fn evaluate_paths_enforces_strict_deny_over_ask_over_approve(
+        policy in arb_policy(),
+        tool in arb_tool_name(),
+        paths in prop::collection::vec(arb_rel_path(), 1..8),
+        argv in arb_argv(),
+    ) {
+        let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+        let batch = policy.evaluate_paths(tool, &refs, &argv);
+        let min_rank = refs
+            .iter()
+            .map(|p| verdict_rank(&policy.evaluate(tool, p, &argv)))
+            .min()
+            .expect("non-empty paths");
+        prop_assert_eq!(verdict_rank(&batch), min_rank);
+        if min_rank == 0 {
+            prop_assert!(AuthorizedCall::from_approve(batch.clone()).is_none());
+            prop_assert!(AuthorizedCall::from_operator_approval(batch.clone(), true).is_none());
+            prop_assert!(AuthorizedCall::from_session_grant(batch, true).is_none());
+        }
+    }
+
+    #[test]
     fn parse_selection_round_trips_gateway_and_slashed_model(
         gateway in "[a-zA-Z0-9._-]{1,16}",
         model_parts in prop::collection::vec("[a-zA-Z0-9._:-]{1,12}", 1..4),

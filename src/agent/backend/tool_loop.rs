@@ -293,9 +293,14 @@ impl ToolRuntime {
                         && matches!(
                             prepared.tool,
                             tools::READ_FILE
+                                | tools::READ_FILES
+                                | tools::READ_PDF
                                 | tools::LIST_DIR
                                 | tools::FIND_FILES
                                 | tools::SEARCH_FILES
+                                | tools::INSPECT_REPO
+                                | tools::INSPECT_SOURCE
+                                | tools::GIT_INSPECT
                         ) =>
                 {
                     reads.push((call, prepared, rule));
@@ -411,9 +416,11 @@ impl ToolRuntime {
                     .evaluate_skill_command(&argv[0], &argv[1], &prepared.path, &argv[2..])
             }
             Arguments::Skill { .. } => self.policy.evaluate_skill(prepared.target()),
-            _ => self
-                .policy
-                .evaluate(prepared.tool, &prepared.path, prepared.argv()),
+            _ => {
+                let paths = prepared.policy_paths();
+                self.policy
+                    .evaluate_paths(prepared.tool, &paths, prepared.argv())
+            }
         };
         match verdict {
             Verdict::Deny {
@@ -450,24 +457,27 @@ impl ToolRuntime {
 
     fn granted(&self, prepared: &PreparedCall) -> bool {
         let skill_script = matches!(prepared.arguments, Arguments::SkillCommand { .. });
+        let paths = prepared.policy_paths();
         self.grants.lock().is_ok_and(|grants| {
-            grants.iter().any(|grant| {
-                grant.mode == self.mode
-                    && grant.root == self.workspace.root()
-                    && grant.gateway == self.gateway
-                    && grant.destination == self.destination
-                    && grant.tool == prepared.tool
-                    && path_within(&grant.prefix, &prepared.path)
-                    && grant.ssh
-                        == prepared
-                            .ssh()
-                            .map(tools::ssh_target::Destination::grant_scope)
-                    && grant.skill_script == skill_script
-                    && if skill_script {
-                        prepared.argv() == grant.argv
-                    } else {
-                        prepared.argv().starts_with(&grant.argv)
-                    }
+            paths.iter().all(|path| {
+                grants.iter().any(|grant| {
+                    grant.mode == self.mode
+                        && grant.root == self.workspace.root()
+                        && grant.gateway == self.gateway
+                        && grant.destination == self.destination
+                        && grant.tool == prepared.tool
+                        && path_within(&grant.prefix, path)
+                        && grant.ssh
+                            == prepared
+                                .ssh()
+                                .map(tools::ssh_target::Destination::grant_scope)
+                        && grant.skill_script == skill_script
+                        && if skill_script {
+                            prepared.argv() == grant.argv
+                        } else {
+                            prepared.argv().starts_with(&grant.argv)
+                        }
+                })
             })
         })
     }

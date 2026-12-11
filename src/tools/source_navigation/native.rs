@@ -1,5 +1,4 @@
-use super::{evidence_path, OutlineDeclaration, OutlineReport, Query, Workspace};
-use crate::tools::build_context::Language;
+use super::{evidence_path, OutlineDeclaration, OutlineReport, Query, SourceLanguage, Workspace};
 use crate::tools::compilation_database::{
     input_path, linked_objects, scoped_path, select_record, CompilationUnit,
 };
@@ -19,7 +18,7 @@ fn analyzer_for<'a>(
     cancel: &'a AtomicBool,
 ) -> Result<(Analyzer<'a>, &'a str), &'static str> {
     let directory = workspace.resolve(scope)?;
-    let language = if query.language == Language::Cpp {
+    let language = if query.language == SourceLanguage::Cpp {
         "c++"
     } else {
         "c"

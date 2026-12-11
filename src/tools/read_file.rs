@@ -16,6 +16,8 @@ pub(super) const DEFAULT_LIMIT: usize = 250;
 pub(super) const MAX_LIMIT: usize = 1000;
 /// Maximum number of line slices returned in a single `read_file` call.
 pub(super) const MAX_SLICES: usize = 16;
+/// Maximum number of files returned in a single `read_files` batch call.
+pub(super) const MAX_BATCH_FILES: usize = 16;
 /// Output cap, prefixes included.
 pub(super) const MAX_BYTES: usize = 64 * 1024;
 /// Bound the scan needed to count lines and validate UTF-8.
@@ -34,6 +36,25 @@ pub(crate) struct ReadSlice {
 pub(super) struct RawReadSlice {
     pub(super) offset: u64,
     pub(super) limit: Option<u64>,
+}
+
+/// Validated file entry for `read_files` batch reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BatchReadItem {
+    pub(super) path: String,
+    pub(super) offset: Option<usize>,
+    pub(super) limit: Option<usize>,
+    pub(super) slices: Option<Vec<ReadSlice>>,
+}
+
+/// Raw JSON entry for `read_files`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RawBatchReadItem {
+    pub(super) path: String,
+    pub(super) offset: Option<u64>,
+    pub(super) limit: Option<u64>,
+    pub(super) slices: Option<Vec<RawReadSlice>>,
 }
 
 /// `offset` is a 1-based first line; `limit` a number of lines, clamped to
@@ -249,4 +270,71 @@ pub(super) fn run_slices(
         out.push_str("[slices truncated at 64 KiB cap]");
     }
     Ok((out, total_lines_shown))
+}
+
+/// Read up to `MAX_BATCH_FILES` files in one bounded call, sharing the 64 KiB
+/// output budget fairly across files so one large file early in the list cannot
+/// starve later files. Unused budget carries forward.
+pub(super) fn run_batch(
+    workspace: &Workspace,
+    items: &[BatchReadItem],
+    max_bytes_per_file: Option<usize>,
+) -> Result<(String, usize), &'static str> {
+    if items.is_empty() || items.len() > MAX_BATCH_FILES {
+        return Err("files must contain between 1 and 16 entries");
+    }
+    let user_cap = max_bytes_per_file.map(|n| n.clamp(1024, MAX_BYTES));
+    let mut out = String::new();
+    let mut total_lines = 0usize;
+    let total_files = items.len();
+    let tail_reserve = 64usize;
+
+    for (idx, item) in items.iter().enumerate() {
+        let remaining_files = total_files - idx;
+        let remaining_budget = MAX_BYTES.saturating_sub(out.len() + tail_reserve);
+        let sep = if idx == 0 { "" } else { "\n\n" };
+        let header = format!("=== {} ===\n", item.path);
+        if remaining_budget <= sep.len() + header.len() + 64 {
+            out.push_str("\n[batch truncated at 64 KiB cap; narrow file list or offsets]");
+            break;
+        }
+        // Guarantee fair share to remaining files while letting unused bytes carry forward.
+        let fair_share = (remaining_budget / remaining_files).max(1024);
+        let file_budget = user_cap
+            .map_or(fair_share, |cap| cap.min(fair_share))
+            .min(remaining_budget.saturating_sub(sep.len() + header.len()));
+
+        out.push_str(sep);
+        out.push_str(&header);
+
+        let read_res = match &item.slices {
+            Some(slices) => run_slices(workspace, &item.path, slices),
+            None => run(workspace, &item.path, item.offset, item.limit),
+        };
+        match read_res {
+            Ok((mut content, lines)) => {
+                if content.len() > file_budget {
+                    let note = "\n[file output truncated to fit batch budget; read_file with offset to continue]";
+                    let keep = file_budget.saturating_sub(note.len());
+                    let mut cut = keep.min(content.len());
+                    while cut > 0 && !content.is_char_boundary(cut) {
+                        cut -= 1;
+                    }
+                    // Prefer cutting cleanly on a newline boundary.
+                    if let Some(nl) = content[..cut].rfind('\n') {
+                        cut = nl;
+                    }
+                    content.truncate(cut);
+                    content.push_str(note);
+                }
+                total_lines += lines;
+                out.push_str(content.trim_end_matches('\n'));
+            }
+            Err(err) => {
+                out.push_str(&format!("[error: {err}]"));
+            }
+        }
+    }
+
+    Ok((out, total_lines))
 }
