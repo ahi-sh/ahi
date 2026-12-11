@@ -107,6 +107,7 @@ fn input(messages: &[ChatMessage]) -> Vec<Value> {
                     call_id, content, ..
                 }) = &message.tool
                 {
+                    let content = exchanges.replay_content(index, content);
                     items.push(json!({
                         "type": "function_call_output",
                         "call_id": call_id,

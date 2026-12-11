@@ -5,7 +5,17 @@
 //! assistant message that requested it. A turn that failed between a request
 //! and its results therefore never produces an invalid follow-up request.
 
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
+
 use crate::agent::message::{ChatMessage, ToolPayload, TranscriptRole};
+use crate::tools::ToolCall;
+
+/// Total paired tool-result bytes below which replay stays 100% verbatim to
+/// preserve provider KV-cache prefixes on short/medium sessions.
+const FOLD_TRIGGER_BYTES: usize = 64 * 1024;
+/// Minimum single tool-result size eligible for superseded folding.
+const MIN_FOLDABLE_BYTES: usize = 1024;
 
 /// Fixed-size bit set over message indexes.
 struct BitSet(Vec<u64>);
@@ -26,27 +36,41 @@ impl BitSet {
     }
 }
 
-/// Which calls and results form complete exchanges in a transcript.
+/// Which calls and results form complete exchanges in a transcript, plus
+/// KV-cache-safe superseded tool-result tombstones for long sessions.
 pub(super) struct Exchanges {
     /// Result messages whose call was found in the preceding assistant message.
     paired_results: BitSet,
     /// `(assistant message index, position of the call in its batch)`, sorted.
     answered: Vec<(u32, u16)>,
+    /// Compact tombstones replacing strictly superseded large tool outputs in
+    /// provider replay once total tool-result bytes exceed `FOLD_TRIGGER_BYTES`.
+    /// The durable JSONL session log always retains full outputs.
+    folded: HashMap<usize, String>,
 }
 
 impl Exchanges {
     pub(super) fn of(messages: &[ChatMessage]) -> Self {
         let mut paired_results = BitSet::new(messages.len());
         let mut answered = Vec::new();
+        // Record `(result_msg_index, assistant_msg_index, &ToolCall, content_len)`
+        // for potential superseded-output folding.
+        let mut paired_meta: Vec<(usize, usize, &ToolCall, usize)> = Vec::new();
+        let mut total_result_bytes = 0usize;
         // The open assistant batch: its index and which positions are answered.
-        let mut open: Option<(usize, &[crate::tools::ToolCall], u64)> = None;
+        let mut open: Option<(usize, &[ToolCall], u64)> = None;
         for (index, message) in messages.iter().enumerate() {
             match (&message.role, &message.tool) {
                 (TranscriptRole::Assistant, Some(ToolPayload::Calls { calls, .. })) => {
                     open = Some((index, calls, 0));
                 }
                 (TranscriptRole::Assistant | TranscriptRole::Operator, _) => open = None,
-                (TranscriptRole::Tool { .. }, Some(ToolPayload::Result { call_id, .. })) => {
+                (
+                    TranscriptRole::Tool { .. },
+                    Some(ToolPayload::Result {
+                        call_id, content, ..
+                    }),
+                ) => {
                     if let Some((assistant, calls, taken)) = &mut open {
                         // First unanswered call with this id; a batch has at
                         // most 32 calls, so a u64 occupancy mask suffices.
@@ -58,6 +82,8 @@ impl Exchanges {
                             *taken |= 1 << position;
                             answered.push((*assistant as u32, position as u16));
                             paired_results.set(index);
+                            total_result_bytes = total_result_bytes.saturating_add(content.len());
+                            paired_meta.push((index, *assistant, &calls[position], content.len()));
                         }
                     }
                 }
@@ -65,9 +91,15 @@ impl Exchanges {
             }
         }
         answered.sort_unstable();
+        let folded = if total_result_bytes > FOLD_TRIGGER_BYTES {
+            compute_superseded_folds(&paired_meta)
+        } else {
+            HashMap::new()
+        };
         Self {
             paired_results,
             answered,
+            folded,
         }
     }
 
@@ -87,6 +119,195 @@ impl Exchanges {
     /// assistant message.
     pub(super) fn is_paired_result(&self, index: usize) -> bool {
         self.paired_results.get(index)
+    }
+
+    /// Content to replay to the model for a paired tool result at `index`.
+    /// Returns the original slice untouched unless this result is large and
+    /// strictly superseded by a later call in a long session.
+    pub(super) fn replay_content<'a>(&'a self, index: usize, content: &'a str) -> Cow<'a, str> {
+        match self.folded.get(&index) {
+            Some(tombstone) => Cow::Borrowed(tombstone.as_str()),
+            None => Cow::Borrowed(content),
+        }
+    }
+}
+
+/// Identify strictly superseded large tool results by scanning backwards from
+/// newest assistant batch to oldest. Never folds results from the latest
+/// assistant batch, and never lets a call supersede a sibling in the same batch.
+fn compute_superseded_folds(paired: &[(usize, usize, &ToolCall, usize)]) -> HashMap<usize, String> {
+    let mut folded = HashMap::new();
+    let Some(&(_, latest_assistant, _, _)) = paired.last() else {
+        return folded;
+    };
+
+    // Track paths mutated or re-read in strictly later assistant batches, and
+    // exact repeat keys seen in strictly later assistant batches.
+    let mut mutated_paths: HashSet<String> = HashSet::new();
+    let mut global_mutation = false;
+    let mut seen_repeat_keys: HashSet<String> = HashSet::new();
+
+    // Process one assistant batch at a time from newest to oldest.
+    let mut end = paired.len();
+    while end > 0 {
+        let batch_assistant = paired[end - 1].1;
+        let mut start = end - 1;
+        while start > 0 && paired[start - 1].1 == batch_assistant {
+            start -= 1;
+        }
+        let batch = &paired[start..end];
+
+        if batch_assistant < latest_assistant {
+            for &(result_idx, _, call, byte_len) in batch {
+                if byte_len < MIN_FOLDABLE_BYTES {
+                    continue;
+                }
+                let repeat_key = call_repeat_key(call);
+                let read_target = call_read_path(call);
+                let superseded_reason = if let Some(path) = read_target.as_deref() {
+                    if global_mutation || mutated_paths.contains(path) {
+                        Some(format!("later edit of `{path}`"))
+                    } else if repeat_key
+                        .as_deref()
+                        .is_some_and(|k| seen_repeat_keys.contains(k))
+                    {
+                        Some(format!("newer read of `{path}`"))
+                    } else {
+                        None
+                    }
+                } else if repeat_key
+                    .as_deref()
+                    .is_some_and(|k| seen_repeat_keys.contains(k))
+                {
+                    Some(format!("newer `{}` call", call.name))
+                } else {
+                    None
+                };
+
+                if let Some(reason) = superseded_reason {
+                    folded.insert(
+                        result_idx,
+                        format!(
+                            "[superseded by {reason}; {byte_len} bytes omitted from replay — full output preserved in session log]"
+                        ),
+                    );
+                }
+            }
+        }
+
+        // Commit this batch's keys/mutations only for strictly earlier batches.
+        for &(_, _, call, _) in batch {
+            if let Some(key) = call_repeat_key(call) {
+                seen_repeat_keys.insert(key);
+            }
+            collect_mutated_paths(call, &mut mutated_paths, &mut global_mutation);
+        }
+
+        end = start;
+    }
+
+    folded
+}
+
+fn call_read_path(call: &ToolCall) -> Option<String> {
+    match call.name.as_str() {
+        "read_file" | "read_pdf" => call
+            .arguments
+            .get("path")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned),
+        _ => None,
+    }
+}
+
+fn call_repeat_key(call: &ToolCall) -> Option<String> {
+    match call.name.as_str() {
+        "read_file" => {
+            let path = call.arguments.get("path")?.as_str()?;
+            let offset = call
+                .arguments
+                .get("offset")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(1);
+            let limit = call
+                .arguments
+                .get("limit")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(250);
+            Some(format!("read_file:{path}:{offset}:{limit}"))
+        }
+        "read_pdf" => {
+            let path = call.arguments.get("path")?.as_str()?;
+            let op = call
+                .arguments
+                .get("operation")
+                .and_then(|v| v.as_str())
+                .unwrap_or("read");
+            let pages = call
+                .arguments
+                .get("pages")
+                .and_then(|v| v.as_str())
+                .unwrap_or("1-3");
+            Some(format!("read_pdf:{path}:{op}:{pages}"))
+        }
+        "run_command" => {
+            let argv = call.arguments.get("argv")?;
+            let path = call
+                .arguments
+                .get("path")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            Some(format!("run_command:{path}:{argv}"))
+        }
+        "inspect_repo" => {
+            let path = call
+                .arguments
+                .get("path")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            Some(format!("inspect_repo:{path}"))
+        }
+        "git_inspect" => {
+            let op = call.arguments.get("operation")?.as_str()?;
+            let path = call
+                .arguments
+                .get("path")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            Some(format!("git_inspect:{op}:{path}"))
+        }
+        _ => None,
+    }
+}
+
+fn collect_mutated_paths(call: &ToolCall, mutated: &mut HashSet<String>, global: &mut bool) {
+    match call.name.as_str() {
+        "edit_file" | "edit_lines" | "write_file" => {
+            if let Some(p) = call.arguments.get("path").and_then(|v| v.as_str()) {
+                mutated.insert(p.to_owned());
+            }
+        }
+        "edit_files" => {
+            if call.arguments.get("dry_run").and_then(|v| v.as_bool()) == Some(true) {
+                return;
+            }
+            if let Some(edits) = call.arguments.get("edits").and_then(|v| v.as_array()) {
+                for entry in edits {
+                    if let Some(p) = entry.get("path").and_then(|v| v.as_str()) {
+                        mutated.insert(p.to_owned());
+                    }
+                }
+            }
+        }
+        "apply_replacement" => {
+            *global = true;
+        }
+        "workspace_checkpoint"
+            if call.arguments.get("operation").and_then(|v| v.as_str()) == Some("restore") =>
+        {
+            *global = true;
+        }
+        _ => {}
     }
 }
 
@@ -147,5 +368,77 @@ mod tests {
         set.set(129);
         assert!(set.get(0) && set.get(64) && set.get(129));
         assert!(!set.get(1) && !set.get(65) && !set.get(500));
+    }
+
+    #[test]
+    fn replay_stays_verbatim_below_trigger_and_folds_superseded_outputs_above_trigger() {
+        let big_body = "x".repeat(40_000);
+        let mk_call = |id: &str, name: &str, args: serde_json::Value| {
+            let mut msg = ChatMessage::new(TranscriptRole::Assistant, "");
+            msg.tool = Some(ToolPayload::Calls {
+                calls: vec![call(id, name, args)],
+                native: None,
+            });
+            msg
+        };
+        let mk_res = |id: &str, name: &str, content: &str| {
+            let mut msg = ChatMessage::new(TranscriptRole::Tool { exit_code: 0 }, "");
+            msg.tool = Some(ToolPayload::Result {
+                call_id: id.into(),
+                name: name.into(),
+                content: content.into(),
+            });
+            msg
+        };
+
+        // Below 64 KiB: 100% verbatim for KV-cache prefix stability.
+        let small = vec![
+            ChatMessage::new(TranscriptRole::Operator, "edit a.rs"),
+            mk_call("c1", "read_file", json!({"path": "a.rs"})),
+            mk_res("c1", "read_file", &"y".repeat(2000)),
+            mk_call(
+                "c2",
+                "edit_file",
+                json!({"path": "a.rs", "old": "a", "new": "b"}),
+            ),
+            mk_res("c2", "edit_file", "edited a.rs"),
+        ];
+        let small_ex = Exchanges::of(&small);
+        assert_eq!(
+            small_ex.replay_content(2, &"y".repeat(2000)),
+            "y".repeat(2000)
+        );
+
+        // Above 64 KiB: superseded read_file + superseded run_command fold cleanly;
+        // non-superseded read_file and latest batch stay untouched.
+        let large = vec![
+            ChatMessage::new(TranscriptRole::Operator, "fix a.rs"),
+            mk_call("r1", "read_file", json!({"path": "a.rs"})),
+            mk_res("r1", "read_file", &big_body),
+            mk_call("r2", "read_file", json!({"path": "keep.rs"})),
+            mk_res("r2", "read_file", &"k".repeat(4000)),
+            mk_call("cmd1", "run_command", json!({"argv": ["cargo", "test"]})),
+            mk_res("cmd1", "run_command", &big_body),
+            mk_call(
+                "e1",
+                "edit_files",
+                json!({"edits": [{"path": "a.rs", "old": "a", "new": "b"}]}),
+            ),
+            mk_res("e1", "edit_files", "applied 1 file edit"),
+            mk_call("cmd2", "run_command", json!({"argv": ["cargo", "test"]})),
+            mk_res("cmd2", "run_command", "test result: ok"),
+        ];
+        let ex = Exchanges::of(&large);
+        assert!(ex
+            .replay_content(2, &big_body)
+            .starts_with("[superseded by later edit of `a.rs`; 40000 bytes omitted"));
+        // keep.rs was never edited or re-read -> untouched
+        assert_eq!(ex.replay_content(4, &"k".repeat(4000)), "k".repeat(4000));
+        // cmd1 superseded by identical cmd2 -> folded
+        assert!(ex
+            .replay_content(6, &big_body)
+            .starts_with("[superseded by newer `run_command` call; 40000 bytes omitted"));
+        // latest batch cmd2 -> untouched
+        assert_eq!(ex.replay_content(10, "test result: ok"), "test result: ok");
     }
 }

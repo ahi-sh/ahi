@@ -3,7 +3,7 @@
 //! `libgit2` reads the repository directly: no shell, git executable, pager,
 //! hooks, external filters, or textconv commands.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::atomic::Ordering;
 
@@ -63,6 +63,10 @@ pub(crate) enum Operation {
         #[serde(default)]
         end_line: Option<usize>,
     },
+    Impact {
+        #[serde(default)]
+        base: Option<String>,
+    },
 }
 
 fn default_count() -> usize {
@@ -81,7 +85,7 @@ impl Operation {
             | Self::Log { paths, .. }
             | Self::Show { paths, .. }
             | Self::FileHistory { paths } => paths,
-            Self::Blame { .. } => &[],
+            Self::Blame { .. } | Self::Impact { .. } => &[],
         }
     }
 
@@ -92,7 +96,7 @@ impl Operation {
             | Self::Log { paths, .. }
             | Self::Show { paths, .. }
             | Self::FileHistory { paths } => Some(paths),
-            Self::Blame { .. } => None,
+            Self::Blame { .. } | Self::Impact { .. } => None,
         }
     }
 }
@@ -100,7 +104,7 @@ impl Operation {
 pub(super) fn schema() -> ToolSchema {
     ToolSchema {
         name: "git_inspect",
-        description: "Inspect this workspace Git repository without running external commands or hooks. Supports single `path` or multi-file `paths[]` (up to 64 literal workspace paths, not globs). Operations: `status` (branch and changed paths), `diff` (staged, unstaged, or `base`/`target` ref diff with optional `stat_only`), `log` (recent commits with optional `rev` range and `include_files`), `show` (commit metadata + diffstat/patch), `file_history` (batch status + last-modified commit summary across up to 32 files in one call), and `blame` (bounded line attribution for a file).".into(),
+        description: "Inspect this workspace Git repository without running external commands or hooks. Supports single `path` or multi-file `paths[]` (up to 64 literal workspace paths, not globs). Operations: `status` (branch and changed paths), `diff` (staged, unstaged, or `base`/`target` ref diff with optional `stat_only`), `log` (recent commits with optional `rev` range and `include_files`), `show` (commit metadata + diffstat/patch), `file_history` (batch status + last-modified commit summary across up to 32 files in one call), `blame` (bounded line attribution for a file), and `impact` (maps changed files to affected workspace Cargo packages, transitive dependents, and targeted fast test commands).".into(),
         parameters: json!({
             "type": "object",
             "additionalProperties": false,
@@ -108,7 +112,7 @@ pub(super) fn schema() -> ToolSchema {
             "properties": {
                 "operation": {
                     "type": "string",
-                    "enum": ["status", "diff", "log", "show", "file_history", "blame"]
+                    "enum": ["status", "diff", "log", "show", "file_history", "blame", "impact"]
                 },
                 "path": {"type": "string", "description": "Single literal workspace-relative file or directory path"},
                 "paths": {
@@ -211,6 +215,11 @@ pub(super) fn prepare(call: &ToolCall) -> Result<PreparedCall, &'static str> {
                 if end < *start_line || end - *start_line + 1 > MAX_BLAME_LINES {
                     return Err("blame line range must be valid and at most 200 lines");
                 }
+            }
+        }
+        Operation::Impact { base } => {
+            if base.as_deref().is_some_and(|r| !valid_rev(r)) {
+                return Err("invalid Git revision specification");
             }
         }
         Operation::Status { .. } => {}
@@ -334,6 +343,9 @@ pub(super) fn run(
 
     if matches!(op, Operation::FileHistory { .. }) {
         return run_file_history(&repo, &filters, cancel);
+    }
+    if let Operation::Impact { base } = op {
+        return run_impact(ws, &repo, base.as_deref());
     }
 
     let mut out = Vec::new();
@@ -595,7 +607,7 @@ pub(super) fn run(
                 }
             }
         }
-        Operation::FileHistory { .. } => unreachable!("handled above"),
+        Operation::FileHistory { .. } | Operation::Impact { .. } => unreachable!("handled above"),
     }
 
     if cancel.load(Ordering::Relaxed) {
@@ -693,4 +705,187 @@ fn run_file_history(
         return Err("file_history output exceeds 32 KiB; pass fewer paths");
     }
     Ok(text)
+}
+
+fn run_impact(
+    ws: &Workspace,
+    repo: &Repository,
+    base: Option<&str>,
+) -> Result<String, &'static str> {
+    let mut changed: BTreeSet<String> = BTreeSet::new();
+    // 1. Collect working-tree + staged + untracked files.
+    let mut status_opts = StatusOptions::new();
+    status_opts
+        .no_refresh(true)
+        .update_index(false)
+        .include_untracked(true)
+        .recurse_untracked_dirs(true)
+        .exclude_submodules(true);
+    if let Ok(statuses) = repo.statuses(Some(&mut status_opts)) {
+        for entry in statuses.iter() {
+            let p = String::from_utf8_lossy(entry.path_bytes()).into_owned();
+            if !p.is_empty() && !ws.overlaps_state(&p) {
+                changed.insert(p);
+            }
+        }
+    }
+    // 2. Optionally include files changed since `base` revision up to HEAD.
+    if let Some(base_rev) = base {
+        let base_tree = resolve_tree(repo, base_rev)?;
+        let head_tree = repo.head().ok().and_then(|h| h.peel_to_tree().ok());
+        let mut opts = DiffOptions::new();
+        opts.ignore_submodules(true);
+        if let Ok(diff) =
+            repo.diff_tree_to_tree(Some(&base_tree), head_tree.as_ref(), Some(&mut opts))
+        {
+            for delta in diff.deltas() {
+                if let Some(p) = delta.new_file().path().or_else(|| delta.old_file().path()) {
+                    let s = p.to_string_lossy().replace('\\', "/");
+                    if !s.is_empty() && !ws.overlaps_state(&s) {
+                        changed.insert(s);
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Parse root + workspace member Cargo.toml manifests (pure local read, zero subprocesses).
+    let mut pkg_roots: Vec<(String, String)> = Vec::new(); // (rel_dir, package_name)
+    let mut deps_by_pkg: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    if let Ok(root_toml) = read_small_manifest(ws, "Cargo.toml") {
+        let mut member_dirs: BTreeSet<String> = BTreeSet::new();
+        if let Some(members) = root_toml
+            .get("workspace")
+            .and_then(|w| w.get("members"))
+            .and_then(toml::Value::as_array)
+        {
+            for m in members {
+                if let Some(s) = m.as_str() {
+                    let clean = if s == "." { "" } else { s.trim_matches('/') };
+                    member_dirs.insert(clean.to_owned());
+                }
+            }
+        }
+        if root_toml.get("package").is_some() {
+            member_dirs.insert(String::new());
+        }
+        for dir in member_dirs {
+            let manifest_path = if dir.is_empty() {
+                "Cargo.toml".to_owned()
+            } else {
+                format!("{dir}/Cargo.toml")
+            };
+            if let Ok(doc) = read_small_manifest(ws, &manifest_path) {
+                if let Some(name) = doc
+                    .get("package")
+                    .and_then(|p| p.get("name"))
+                    .and_then(toml::Value::as_str)
+                {
+                    pkg_roots.push((dir.clone(), name.to_owned()));
+                    let mut deps = Vec::new();
+                    for section in ["dependencies", "dev-dependencies", "build-dependencies"] {
+                        if let Some(tbl) = doc.get(section).and_then(toml::Value::as_table) {
+                            deps.extend(tbl.keys().cloned());
+                        }
+                    }
+                    deps_by_pkg.insert(name.to_owned(), deps);
+                }
+            }
+        }
+    }
+    // Longest directory prefix first so `crates/ahi-policy` wins over root `""`.
+    pkg_roots.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
+
+    let mut direct_packages: BTreeSet<String> = BTreeSet::new();
+    let mut integration_tests: BTreeSet<String> = BTreeSet::new();
+    let mut python_tests: BTreeSet<String> = BTreeSet::new();
+    let mut hdl_files: Vec<String> = Vec::new();
+
+    for file in &changed {
+        if let Some(rest) = file.strip_prefix("tests/") {
+            if let Some(stem) = rest.strip_suffix(".rs") {
+                if !stem.contains('/') {
+                    integration_tests.insert(stem.to_owned());
+                }
+            }
+        }
+        if file.ends_with(".py") && (file.contains("test") || file.starts_with("tests/")) {
+            python_tests.insert(file.clone());
+        }
+        if file.ends_with(".sv") || file.ends_with(".v") || file.ends_with("ahi.ip.toml") {
+            hdl_files.push(file.clone());
+        }
+        for (dir, pkg) in &pkg_roots {
+            if dir.is_empty() || file == dir || file.starts_with(&format!("{dir}/")) {
+                direct_packages.insert(pkg.clone());
+                break;
+            }
+        }
+    }
+
+    // Compute transitive reverse dependents within workspace packages.
+    let mut reverse_deps: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (pkg, deps) in &deps_by_pkg {
+        for dep in deps {
+            if deps_by_pkg.contains_key(dep) {
+                reverse_deps
+                    .entry(dep.clone())
+                    .or_default()
+                    .push(pkg.clone());
+            }
+        }
+    }
+    let mut transitive_dependents: BTreeSet<String> = BTreeSet::new();
+    let mut queue: Vec<String> = direct_packages.iter().cloned().collect();
+    while let Some(cur) = queue.pop() {
+        if let Some(rdeps) = reverse_deps.get(&cur) {
+            for dep in rdeps {
+                if !direct_packages.contains(dep) && transitive_dependents.insert(dep.clone()) {
+                    queue.push(dep.clone());
+                }
+            }
+        }
+    }
+
+    // Build concrete fast targeted verification commands.
+    let mut suggested_commands: Vec<String> = Vec::new();
+    for pkg in &direct_packages {
+        suggested_commands.push(format!("cargo test -p {pkg} --lib --locked"));
+    }
+    for test_target in &integration_tests {
+        suggested_commands.push(format!("cargo test --locked --test {test_target}"));
+    }
+    for py in &python_tests {
+        suggested_commands.push(format!("python3 -m unittest {py}"));
+    }
+    if !direct_packages.is_empty() || !transitive_dependents.is_empty() {
+        suggested_commands.push("cargo test --locked --test architecture".to_owned());
+    }
+
+    let payload = json!({
+        "base": base,
+        "changed_file_count": changed.len(),
+        "changed_files": changed.iter().take(128).collect::<Vec<_>>(),
+        "direct_packages": direct_packages.into_iter().collect::<Vec<_>>(),
+        "transitive_dependents": transitive_dependents.into_iter().collect::<Vec<_>>(),
+        "integration_tests": integration_tests.into_iter().collect::<Vec<_>>(),
+        "hdl_files": hdl_files,
+        "suggested_fast_checks": suggested_commands,
+    });
+    serde_json::to_string_pretty(&payload).map_err(|_| "cannot serialize impact report")
+}
+
+fn read_small_manifest(ws: &Workspace, rel: &str) -> Result<toml::Value, &'static str> {
+    use std::io::Read;
+    let opened = ws.open_read(rel)?;
+    if opened.size > 512 * 1024 {
+        return Err("manifest too large");
+    }
+    let mut text = String::new();
+    opened
+        .file
+        .take(512 * 1024 + 1)
+        .read_to_string(&mut text)
+        .map_err(|_| "cannot read manifest")?;
+    toml::from_str(&text).map_err(|_| "invalid TOML")
 }

@@ -126,6 +126,7 @@ pub(super) fn messages(
                     content,
                 }) = &message.tool
                 {
+                    let content = exchanges.replay_content(index, content);
                     let mut value =
                         json!({"role": "tool", "tool_call_id": call_id, "content": content});
                     if compat.requires_tool_result_name == Some(true) {

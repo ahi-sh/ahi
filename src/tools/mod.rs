@@ -15,17 +15,12 @@
 //! exclusion, and output rules apply there; only the anchor differs.
 
 pub(crate) mod build_context;
+mod checkpoint;
 mod code_search;
 mod compilation_database;
 pub(crate) mod delegate;
-mod hdl;
-mod hdl_grammar;
-
-mod native_symbols;
-
-mod python_symbols;
-
 mod edit_file;
+mod edit_files;
 mod edit_lines;
 mod git_inspect;
 #[cfg(feature = "tools-hdl")]
@@ -34,14 +29,19 @@ mod plan_scratch;
 mod source_navigation;
 mod structural_search;
 mod symbol_lookup;
+pub(crate) use checkpoint::CheckpointStore;
 pub(crate) use plan_scratch::Scratch;
 mod diagnostics;
 #[cfg(any(feature = "tools-signal", feature = "tools-hdl"))]
 mod domain_adapter;
 mod find_files;
+mod hdl;
+mod hdl_grammar;
 mod helpers;
 mod list_dir;
 mod load_skill;
+mod native_symbols;
+mod python_symbols;
 
 pub(crate) use load_skill::SkillReport;
 pub(crate) mod read_file;
@@ -53,6 +53,7 @@ mod search_files;
 #[cfg(feature = "tools-signal")]
 mod signal;
 pub(crate) mod ssh_target;
+mod verify_diagnostics;
 mod write_file;
 
 use serde::Deserialize;
@@ -90,9 +91,12 @@ pub(crate) const INSPECT_SIGNAL: &str = "inspect_signal";
 #[cfg(feature = "tools-hdl")]
 pub(crate) const INSPECT_HARDWARE: &str = "inspect_hardware";
 pub(crate) const EDIT_FILE: &str = "edit_file";
+pub(crate) const EDIT_FILES: &str = edit_files::EDIT_FILES;
 /// Line-range hunks on one file, applied together or not at all.
 pub(crate) const EDIT_LINES: &str = "edit_lines";
 pub(crate) const WRITE_FILE: &str = "write_file";
+#[cfg(test)]
+pub(crate) const WORKSPACE_CHECKPOINT: &str = checkpoint::WORKSPACE_CHECKPOINT;
 pub(crate) const RUN_COMMAND: &str = "run_command";
 pub(crate) const DELEGATE: &str = "delegate";
 /// The builtin tool that reads a skill's text, governed by `action: skill`
@@ -104,7 +108,7 @@ pub(crate) use crate::tool_policy::{BUILTIN, PROTECTED};
 /// The file tools that accept an absolute host path under Full Access.
 /// Commands keep a workspace working directory; Git inspection and the
 /// scratch draft take no host path at all.
-const FILE_TOOLS: [&str; 9] = [
+const FILE_TOOLS: [&str; 10] = [
     READ_FILE,
     READ_FILES,
     READ_PDF,
@@ -112,6 +116,7 @@ const FILE_TOOLS: [&str; 9] = [
     FIND_FILES,
     SEARCH_FILES,
     EDIT_FILE,
+    EDIT_FILES,
     EDIT_LINES,
     WRITE_FILE,
 ];
@@ -195,6 +200,7 @@ pub(super) enum Arguments {
         new: String,
         replace_all: bool,
     },
+    EditBatch(Box<edit_files::BatchEdit>),
     /// `edit_lines`: validated, non-overlapping hunks in ascending order.
     EditLines {
         hunks: Vec<edit_lines::Hunk>,
@@ -203,17 +209,20 @@ pub(super) enum Arguments {
         content: String,
         overwrite: bool,
     },
+    Checkpoint(checkpoint::Operation),
     Command {
         ssh: Option<Box<ssh_target::Destination>>,
         argv: Vec<String>,
         timeout_secs: u64,
         diagnostics: Option<diagnostics::Request>,
+        structured_output: bool,
     },
     SkillCommand {
         // Scoped ID, relative script path, then arguments.
         argv: Vec<String>,
         timeout_secs: u64,
         diagnostics: Option<diagnostics::Request>,
+        structured_output: bool,
     },
     /// `load_skill`: `name` holds the one skill name, as a list so policy
     /// and grants match it the way they match an argv prefix; `file` names
@@ -352,6 +361,13 @@ impl PreparedCall {
                 },
                 write_file::line_count(content)
             ),
+            Arguments::EditBatch(batch) => edit_files::detail(batch),
+            Arguments::Checkpoint(op) => match op {
+                checkpoint::Operation::Save { label, .. } => format!("save checkpoint `{label}`"),
+                checkpoint::Operation::List => "list checkpoints".into(),
+                checkpoint::Operation::Diff { id } => format!("diff checkpoint `{id}`"),
+                checkpoint::Operation::Restore { id, .. } => format!("restore checkpoint `{id}`"),
+            },
             Arguments::ApplyReplacement(query) => {
                 format!("apply {} replacement", query.kind_label())
             }
@@ -368,6 +384,17 @@ impl PreparedCall {
         match &self.arguments {
             Arguments::ReadBatch { files, .. } => {
                 files.iter().map(|item| item.path.as_str()).collect()
+            }
+            Arguments::EditBatch(batch) => {
+                batch.edits.iter().map(|item| item.path.as_str()).collect()
+            }
+            Arguments::Checkpoint(op) => {
+                let extra = op.extra_paths();
+                if extra.is_empty() {
+                    vec![self.path.as_str()]
+                } else {
+                    extra.iter().map(String::as_str).collect()
+                }
             }
             Arguments::Inspect(op) => {
                 let extra = op.extra_paths();
@@ -402,8 +429,10 @@ impl PreparedCall {
                 | BuiltinTool::ReadFiles
                 | BuiltinTool::ReadPdf
                 | BuiltinTool::EditFile
+                | BuiltinTool::EditFiles
                 | BuiltinTool::EditLines
                 | BuiltinTool::WriteFile
+                | BuiltinTool::WorkspaceCheckpoint
                 | BuiltinTool::InspectSignal
                 | BuiltinTool::InspectHardware,
             ) => self
@@ -657,6 +686,8 @@ pub(super) fn schemas(
                     "additionalProperties": false
                 }),
             }),
+            BuiltinTool::EditFiles => Some(edit_files::schema(host_paths)),
+            BuiltinTool::WorkspaceCheckpoint => Some(checkpoint::schema()),
             BuiltinTool::EditLines => Some(ToolSchema {
                 name: EDIT_LINES,
                 description: format!("Replace whole lines of a UTF-8 file {inside} by 1-based line number in one atomic edit of 1 to 64 non-overlapping hunks. Each hunk replaces lines start_line through end_line (inclusive; end_line defaults to start_line) with new, whose lines may be fewer, more, or none (an empty new deletes the range). To insert, replace a neighbouring line with itself plus the new lines. Line numbers address the file as it is now, so take them from a fresh result and do not reuse numbers after another edit. Returns counts and old and new line ranges. A deletion's empty new range is anchored at the preceding line. Existing line endings and the file's final newline state are preserved.").into(),
@@ -715,10 +746,11 @@ pub(super) fn schemas(
                 }),
             }),
             BuiltinTool::RunCommand => {
-                let mut description = String::from("Run a program in a workspace directory. Returns the exit code, stdout and stderr (32 KiB per stream). Default timeout 120 s, maximum 600.");
+                let mut description = String::from("Run a program in a workspace directory. Returns the exit code, stdout and stderr (32 KiB per stream). Set `structured_output: true` on build/test/lint commands (cargo, pytest, ruff, mypy, verilator, yosys) to receive compact deduplicated JSON diagnostics with auto-inlined source context lines instead of raw stdout/stderr. Default timeout 120 s, maximum 600.");
                 let mut properties = json!({
                     "path": string("Working directory relative to the workspace; defaults to '.'"),
                     "timeout": integer("Seconds before the program is killed", 1),
+                    "structured_output": {"type":"boolean","description":"Parse build/test/lint output into compact deduplicated JSON diagnostics with auto-inlined ±3 numbered source lines around each error (default false)."},
                     "diagnostics": {"type":"object","description":"Report build/test diagnostics from command output. Full private logs are retained only when enabled by the operator.",
                         "properties":{"target":string("Selected build target or top module, when known")},"additionalProperties":false}
                 });
@@ -820,6 +852,7 @@ struct RawArguments {
     overwrite: Option<bool>,
     argv: Option<Vec<String>>,
     timeout: Option<u64>,
+    structured_output: Option<bool>,
     diagnostics: Option<diagnostics::Request>,
     worker: Option<String>,
     prompt: Option<String>,
@@ -882,6 +915,8 @@ pub(super) fn prepare_with_targets(
         BuiltinTool::InspectSource => return source_navigation::prepare(call),
         BuiltinTool::InspectRepo => return repo::prepare(call),
         BuiltinTool::ReadPdf => return read_pdf::prepare(call, host_paths),
+        BuiltinTool::EditFiles => return edit_files::prepare(call, host_paths),
+        BuiltinTool::WorkspaceCheckpoint => return checkpoint::prepare(call),
         BuiltinTool::InspectBuildContext => return build_context::prepare(call),
         BuiltinTool::LookupSymbol => return symbol_lookup::prepare(call),
         BuiltinTool::Delegate if call.arguments.contains_key("local") => {
@@ -963,6 +998,7 @@ pub(super) fn prepare_with_targets(
         && raw.include_stats.is_none();
     let no_command = raw.target.is_none()
         && raw.argv.is_none()
+        && raw.structured_output.is_none()
         && raw.diagnostics.is_none()
         && raw.skill.is_none()
         && raw.script.is_none()
@@ -1105,11 +1141,13 @@ pub(super) fn prepare_with_targets(
                     return Err("SSH command diagnostics require a report from the execution host");
                 }
             }
+            let structured_output = raw.structured_output.unwrap_or(false);
             if scoped {
                 Arguments::SkillCommand {
                     argv,
                     timeout_secs,
                     diagnostics,
+                    structured_output,
                 }
             } else {
                 Arguments::Command {
@@ -1117,6 +1155,7 @@ pub(super) fn prepare_with_targets(
                     argv,
                     timeout_secs,
                     diagnostics,
+                    structured_output,
                 }
             }
         }
@@ -1353,6 +1392,8 @@ pub(super) fn prepare_with_targets(
         | BuiltinTool::InspectSource
         | BuiltinTool::InspectRepo
         | BuiltinTool::ReadPdf
+        | BuiltinTool::EditFiles
+        | BuiltinTool::WorkspaceCheckpoint
         | BuiltinTool::InspectBuildContext
         | BuiltinTool::LookupSymbol => {
             unreachable!("delegated above before RawArguments parsing")
@@ -1504,12 +1545,14 @@ pub(super) fn execute(
             argv,
             timeout_secs,
             diagnostics,
+            structured_output,
             ..
         }
         | Arguments::SkillCommand {
             argv,
             timeout_secs,
             diagnostics,
+            structured_output,
         } => {
             let ssh = call.ssh();
             let (content, report, output) =
@@ -1574,6 +1617,17 @@ pub(super) fn execute(
                         }
                     })?
                 };
+            let content = if *structured_output && diagnostics.is_none() {
+                verify_diagnostics::format_structured(
+                    workspace,
+                    report.exit_code,
+                    report.duration_ms,
+                    &output.stdout,
+                    &output.stderr,
+                )
+            } else {
+                content
+            };
             Ok(Executed {
                 content,
                 detail: Some(ToolDetail::Command {
@@ -1588,6 +1642,22 @@ pub(super) fn execute(
                 command: Some(report),
                 delegation: None,
                 skill: None,
+            })
+        }
+        Arguments::EditBatch(batch) => {
+            let (content, write) = edit_files::run(workspace, batch)?;
+            Ok(Executed {
+                content,
+                write,
+                ..Default::default()
+            })
+        }
+        Arguments::Checkpoint(op) => {
+            let (content, write) = checkpoint::run(workspace, op)?;
+            Ok(Executed {
+                content,
+                write,
+                ..Default::default()
             })
         }
         Arguments::Edit {
@@ -3270,6 +3340,7 @@ mod tests {
                 argv: vec!["sh".into(), "-c".into(), "echo 'a b'".into()],
                 timeout_secs: run_command::MAX_TIMEOUT_SECS,
                 diagnostics: None,
+                structured_output: false,
             },
             "timeout is clamped"
         );
@@ -3335,6 +3406,7 @@ mod tests {
                         argv: argv.iter().map(|t| t.to_string()).collect(),
                         timeout_secs: timeout,
                         diagnostics: None,
+                        structured_output: false,
                     },
                 },
                 &workspace,
@@ -3413,6 +3485,7 @@ mod tests {
                     argv: vec!["sh".into(), "-c".into(), "sleep 30 & sleep 30".into()],
                     timeout_secs: 60,
                     diagnostics: None,
+                    structured_output: false,
                 },
             },
             &workspace,
@@ -4451,6 +4524,244 @@ mod tests {
 
         // Path traversal rejected
         assert!(prepare(&call("pdf-esc", READ_PDF, json!({"path": "../etc/a.pdf"}))).is_err());
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn edit_files_is_transactional_supports_dry_run_and_records_auto_checkpoint() {
+        let root = crate::fixture_directory::create_unique_fixture_directory("tools-edit-files");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/a.rs"), "pub fn alpha() -> i32 {\n    1\n}\n").unwrap();
+        fs::write(root.join("src/b.rs"), "line 1\nline 2\nline 3\n").unwrap();
+        let workspace = Workspace::open(
+            &root,
+            &crate::directories::Directories::single_root(root.join("state")),
+        )
+        .unwrap();
+
+        // 1. Atomic rollback when the second edit fails: src/a.rs MUST remain unchanged.
+        let failing = prepare(&call(
+            "ef-fail",
+            EDIT_FILES,
+            json!({
+                "edits": [
+                    {"path": "src/a.rs", "old": "1", "new": "99"},
+                    {"path": "src/b.rs", "old": "DOES_NOT_EXIST", "new": "x"}
+                ]
+            }),
+        ))
+        .unwrap();
+        assert!(run_text(&failing, &workspace).is_err());
+        assert_eq!(
+            fs::read_to_string(root.join("src/a.rs")).unwrap(),
+            "pub fn alpha() -> i32 {\n    1\n}\n",
+            "failed edit_files transaction must not mutate earlier files"
+        );
+
+        // 2. Dry-run validates literal + line hunks + new file without modifying disk.
+        let dry = prepare(&call(
+            "ef-dry",
+            EDIT_FILES,
+            json!({
+                "dry_run": true,
+                "edits": [
+                    {"path": "src/a.rs", "old": "1", "new": "42"},
+                    {"path": "src/b.rs", "hunks": [{"start_line": 2, "new": "line TWO"}]},
+                    {"path": "src/c.rs", "content": "pub const C: u8 = 7;\n"}
+                ]
+            }),
+        ))
+        .unwrap();
+        assert_eq!(dry.policy_paths(), vec!["src/a.rs", "src/b.rs", "src/c.rs"]);
+        let dry_out = run_text(&dry, &workspace).unwrap();
+        assert!(dry_out.contains("dry-run ok: 3 files validated"));
+        assert!(!root.join("src/c.rs").exists());
+
+        // 3. Real commit writes all 3 files and records automatic undo checkpoint cp-1.
+        let commit = prepare(&call(
+            "ef-ok",
+            EDIT_FILES,
+            json!({
+                "label": "refactor alpha",
+                "edits": [
+                    {"path": "src/a.rs", "old": "1", "new": "42"},
+                    {"path": "src/b.rs", "hunks": [{"start_line": 2, "new": "line TWO"}]},
+                    {"path": "src/c.rs", "content": "pub const C: u8 = 7;\n"}
+                ]
+            }),
+        ))
+        .unwrap();
+        let out = run_text(&commit, &workspace).unwrap();
+        assert!(out.contains("applied 3 file edits"));
+        assert!(out.contains("undo checkpoint: cp-1"), "got:\n{out}");
+        assert!(fs::read_to_string(root.join("src/a.rs"))
+            .unwrap()
+            .contains("42"));
+        assert_eq!(
+            fs::read_to_string(root.join("src/b.rs")).unwrap(),
+            "line 1\nline TWO\nline 3\n"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("src/c.rs")).unwrap(),
+            "pub const C: u8 = 7;\n"
+        );
+
+        // 4. workspace_checkpoint diff & restore undo all 3 files (and delete created src/c.rs).
+        let diff_call = prepare(&call(
+            "cp-diff",
+            WORKSPACE_CHECKPOINT,
+            json!({"operation": "diff", "id": "cp-1"}),
+        ))
+        .unwrap();
+        let diff_out = run_text(&diff_call, &workspace).unwrap();
+        assert!(diff_out.contains("=== src/a.rs ==="));
+        assert!(diff_out.contains("=== src/c.rs ==="));
+
+        let restore_call = prepare(&call(
+            "cp-restore",
+            WORKSPACE_CHECKPOINT,
+            json!({"operation": "restore", "id": "cp-1"}),
+        ))
+        .unwrap();
+        let restore_out = run_text(&restore_call, &workspace).unwrap();
+        assert!(restore_out.contains("2 file(s) restored, 1 created file(s) removed"));
+        assert_eq!(
+            fs::read_to_string(root.join("src/a.rs")).unwrap(),
+            "pub fn alpha() -> i32 {\n    1\n}\n"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("src/b.rs")).unwrap(),
+            "line 1\nline 2\nline 3\n"
+        );
+        assert!(!root.join("src/c.rs").exists());
+
+        // 5. Protected paths and duplicate paths are rejected upfront.
+        assert!(prepare(&call(
+            "ef-prot",
+            EDIT_FILES,
+            json!({"edits": [{"path": "ahi.modes.yaml", "content": "x", "overwrite": true}]})
+        ))
+        .is_err());
+        assert!(prepare(&call(
+            "ef-dup",
+            EDIT_FILES,
+            json!({"edits": [
+                {"path": "src/a.rs", "old": "1", "new": "2"},
+                {"path": "src/a.rs", "old": "2", "new": "3"}
+            ]})
+        ))
+        .is_err());
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn git_inspect_impact_maps_dirty_files_to_crates_and_reverse_dependents() {
+        let root = crate::fixture_directory::create_unique_fixture_directory("tools-git-impact");
+        let repo_dir = root.join("repo");
+        fs::create_dir_all(repo_dir.join("crates/core/src")).unwrap();
+        fs::create_dir_all(repo_dir.join("src")).unwrap();
+        fs::write(
+            repo_dir.join("Cargo.toml"),
+            "[workspace]\nmembers = [\".\", \"crates/core\"]\n\n[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\ncore = { path = \"crates/core\" }\n",
+        )
+        .unwrap();
+        fs::write(
+            repo_dir.join("crates/core/Cargo.toml"),
+            "[package]\nname = \"core\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        fs::write(
+            repo_dir.join("crates/core/src/lib.rs"),
+            "pub fn v() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        fs::write(
+            repo_dir.join("src/lib.rs"),
+            "pub fn run() -> i32 { core::v() }\n",
+        )
+        .unwrap();
+
+        let repo = git2::Repository::init(&repo_dir).unwrap();
+        let sig = git2::Signature::now("Test", "test@example.com").unwrap();
+        let mut idx = repo.index().unwrap();
+        idx.add_all(["*"].iter(), git2::IndexAddOption::DEFAULT, None)
+            .unwrap();
+        idx.write().unwrap();
+        let tree_id = idx.write_tree().unwrap();
+        let tree = repo.find_tree(tree_id).unwrap();
+        repo.commit(Some("HEAD"), &sig, &sig, "init", &tree, &[])
+            .unwrap();
+
+        // Dirty crates/core/src/lib.rs
+        fs::write(
+            repo_dir.join("crates/core/src/lib.rs"),
+            "pub fn v() -> i32 { 2 }\n",
+        )
+        .unwrap();
+
+        let workspace = Workspace::open(
+            &repo_dir,
+            &crate::directories::Directories::single_root(root.join("state")),
+        )
+        .unwrap();
+        let impact = prepare(&call("imp1", GIT_INSPECT, json!({"operation": "impact"}))).unwrap();
+        let out: Value = serde_json::from_str(&run_text(&impact, &workspace).unwrap()).unwrap();
+        assert_eq!(out["direct_packages"], json!(["core"]));
+        assert_eq!(out["transitive_dependents"], json!(["app"]));
+        assert!(out["suggested_fast_checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c == "cargo test -p core --lib --locked"));
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_command_structured_output_inlines_workspace_context_lines() {
+        let root = crate::fixture_directory::create_unique_fixture_directory("tools-struct-cmd");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(
+            root.join("src/broken.rs"),
+            "fn a() {}\nfn b() {}\nfn c() {\n    let x: u32 = \"bad\";\n}\nfn d() {}\n",
+        )
+        .unwrap();
+        let workspace = Workspace::open(
+            &root,
+            &crate::directories::Directories::single_root(root.join("state")),
+        )
+        .unwrap();
+        let prepared = prepare(&call(
+            "sc1",
+            RUN_COMMAND,
+            json!({
+                "argv": [
+                    "sh",
+                    "-c",
+                    "printf 'error[E0308]: mismatched types\\n --> src/broken.rs:4:20\\n  = help: use an integer\\n' >&2; exit 101"
+                ],
+                "structured_output": true
+            }),
+        ))
+        .unwrap();
+        let out: Value = serde_json::from_str(&run_text(&prepared, &workspace).unwrap()).unwrap();
+        assert_eq!(out["ok"], false);
+        assert_eq!(out["exit_code"], 101);
+        assert_eq!(out["parser"], "rustc");
+        assert_eq!(out["diagnostics"][0]["code"], "E0308");
+        assert_eq!(out["diagnostics"][0]["file"], "src/broken.rs");
+        assert_eq!(out["diagnostics"][0]["line"], 4);
+        let ctx = out["diagnostics"][0]["context"].as_array().unwrap();
+        assert!(
+            ctx.iter().any(|l| l
+                .as_str()
+                .unwrap()
+                .contains(">   4 |     let x: u32 = \"bad\";")),
+            "expected auto-inlined context line 4, got: {ctx:?}"
+        );
 
         fs::remove_dir_all(root).unwrap();
     }

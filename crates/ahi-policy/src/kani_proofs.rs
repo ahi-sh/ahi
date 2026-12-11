@@ -54,7 +54,7 @@ fn prove_authorized_call_requires_explicit_approval_for_ask() {
     assert_eq!(via_operator.is_some(), approved);
 }
 
-/// Proves exhaustively across all 23 compiled-in `BuiltinTool` variants that
+/// Proves exhaustively across all 25 compiled-in `BuiltinTool` variants that
 /// Plan (`ExecutionMode::ReadOnly`) never allows file-write, command, or
 /// delegation tools.
 #[kani::proof]

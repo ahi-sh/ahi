@@ -52,7 +52,7 @@ dependencies = [
 
 [[package]]
 name = "ahi-agent"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "ahi-durable",
  "ahi-policy",
@@ -84,7 +84,7 @@ dependencies = [
 
 [[package]]
 name = "ahi-policy"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde",
  "serde_json",
