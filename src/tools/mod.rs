@@ -47,7 +47,7 @@ pub(crate) use load_skill::SkillReport;
 pub(crate) mod read_file;
 pub(crate) mod read_pdf;
 mod remote_diagnostics;
-mod repo_map;
+mod repo;
 mod run_command;
 mod search_files;
 #[cfg(feature = "tools-signal")]
@@ -151,7 +151,7 @@ fn host_skill_root(path: &str) -> bool {
 pub(super) enum Arguments {
     BuildContext(Box<build_context::Query>),
     SourceNavigation(Box<source_navigation::Query>),
-    RepoMap(Box<repo_map::Query>),
+    Repo(Box<repo::Query>),
     CodeSearch(code_search::Query),
     ApplyReplacement(code_search::Query),
     #[cfg(feature = "tools-signal")]
@@ -479,7 +479,7 @@ pub(super) fn schemas(
         .filter_map(|builtin| match builtin {
             BuiltinTool::InspectBuildContext => Some(build_context::schema()),
             BuiltinTool::InspectSource => Some(source_navigation::schema()),
-            BuiltinTool::InspectRepo => Some(repo_map::schema()),
+            BuiltinTool::InspectRepo => Some(repo::schema()),
             BuiltinTool::GitInspect => Some(git_inspect::schema()),
             BuiltinTool::PlanScratch => Some(plan_scratch::schema()),
             BuiltinTool::SearchCode
@@ -880,7 +880,7 @@ pub(super) fn prepare_with_targets(
             );
         }
         BuiltinTool::InspectSource => return source_navigation::prepare(call),
-        BuiltinTool::InspectRepo => return repo_map::prepare(call),
+        BuiltinTool::InspectRepo => return repo::prepare(call),
         BuiltinTool::ReadPdf => return read_pdf::prepare(call, host_paths),
         BuiltinTool::InspectBuildContext => return build_context::prepare(call),
         BuiltinTool::LookupSymbol => return symbol_lookup::prepare(call),
@@ -1423,8 +1423,8 @@ pub(super) fn execute(
             content: source_navigation::run(workspace, &call.path, query, cancel)?,
             ..Default::default()
         }),
-        Arguments::RepoMap(query) => Ok(Executed {
-            content: repo_map::run(workspace, &call.path, query)?,
+        Arguments::Repo(query) => Ok(Executed {
+            content: repo::run(workspace, &call.path, query)?,
             ..Default::default()
         }),
         Arguments::BuildContext(query) => Ok(Executed {

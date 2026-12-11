@@ -82,7 +82,7 @@ pub(super) fn prepare(call: &ToolCall) -> Result<PreparedCall, &'static str> {
     Ok(PreparedCall {
         tool: INSPECT_REPO,
         path,
-        arguments: Arguments::RepoMap(Box::new(query)),
+        arguments: Arguments::Repo(Box::new(query)),
     })
 }
 
