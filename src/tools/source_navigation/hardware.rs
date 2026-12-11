@@ -11,7 +11,7 @@ pub(super) fn inspect(
     cancel: &AtomicBool,
 ) -> Result<Value, &'static str> {
     match query.operation {
-        Operation::Outline => {
+        Operation::Outline | Operation::ReadSymbol => {
             let file = query
                 .source
                 .as_deref()

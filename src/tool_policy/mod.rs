@@ -250,12 +250,12 @@ mod tests {
         );
         assert_eq!(
             policy.advertised_tools(),
-            ["edit_file", "write_file", "edit_lines"],
-            "all three advertised, in first-seen order"
+            ["edit_file", "write_file", "edit_lines", "apply_replacement"],
+            "all four advertised, in first-seen order"
         );
         assert_eq!(
             policy.rules[2].tools,
-            ["edit_file", "edit_lines", "write_file"],
+            ["edit_file", "edit_lines", "write_file", "apply_replacement"],
             "a rule naming no tool governs every write tool"
         );
         assert_eq!(

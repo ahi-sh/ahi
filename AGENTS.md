@@ -8,6 +8,10 @@
 - `crates/ahi-policy` — pure, zero-IO authorization policy model, evaluator, execution modes, session grants, and `AuthorizedCall` capability tokens (`forbid(unsafe_code)`).
 - `crates/ahi-agent` — UI-free, HTTP-free agent runtime contracts, messages, protocols, approval exchange, and deterministic `Clock` port (`forbid(unsafe_code)`).
 - `crates/ahi-durable` — durable JSONL session schema & lock-guarded store (`Header`, `Entry`, `Store`, `ReadSession`, `HeldSession`), persisted tool records, presentation details, and turn effect accounting (`forbid(unsafe_code)`).
+- `crates/ahi-tools-signal` — optional (`tools-signal` feature) pure DSP, fixed-point, capture (`.npy`/`.csv`/`.cf32`/`.cs16`/`.hex`), and comms framing (`.pcap`/`.pcapng`, bitfields, CRC, LFSR, frame diff) analysis crate (`forbid(unsafe_code)`).
+- `crates/ahi-tools-hdl` — optional (`tools-hdl` feature) pure HDL VCD waveform, Yosys/Verilator netlist/CDC, CMSIS-SVD/YAML/JSON register-map, Vivado/Quartus/Yosys/nextpnr report, and SystemVerilog unit scanner (`forbid(unsafe_code)`).
+- `crates/ahi-ip` — optional (`ip` feature) offline-first Verilog/SystemVerilog IP core manager (`ahi.ip.toml`, `ahi.ip.lock`, topological DAG resolver, SV global-namespace guard, and `.f`/`.ys`/`.tcl`/`compile_ip.json` emitters; `forbid(unsafe_code)`).
+- `crates/ahi-tools-ip` — optional (`tools-ip` feature) bounded read-only LLM harness-tool wrapper over `ahi-ip` (`forbid(unsafe_code)`).
 - `crates/ahi-widgets` — forked `ratatui-core` widgets (`forbid(unsafe_code)`).
 - `crates/ahi-unix`, `crates/ahi-win32` — the workspace's **only** `unsafe` code; zero external dependencies, every `unsafe` block carries a `SAFETY:` comment.
 - `tests/` — integration, golden, and architectural boundary (`tests/architecture.rs`) suites.
@@ -36,7 +40,7 @@ Fast targeted checks during iteration:
 
 1. **Authorization before effects:** Model text, tool arguments, skills, and tool outputs can never create or widen authority. All model-requested effects must pass through `tool_policy` and, when required, an operator approval decision.
 2. **Dependency boundaries:** Never add new cross-module imports that violate `docs/MODULE_STRUCTURE.md`. `tests/architecture.rs` enforces a two-way ratchet — do not add entries to `KNOWN_MIGRATION_DEBT`; remove entries as violations are eliminated.
-3. **Published member crates:** `crates/{ahi-durable,ahi-policy,ahi-agent,ahi-widgets,ahi-unix,ahi-win32}` are pinned by exact version and checked against crates.io by `scripts/check-published-members.sh`. Do not modify any file inside a published member crate without bumping its version and updating the root `Cargo.toml` pin + `Cargo.lock`.
+3. **Published member crates:** `crates/{ahi-durable,ahi-policy,ahi-agent,ahi-tools-signal,ahi-tools-hdl,ahi-ip,ahi-tools-ip,ahi-widgets,ahi-unix,ahi-win32}` are pinned by exact version and checked against crates.io by `scripts/check-published-members.sh`. Do not modify any file inside a published member crate without bumping its version and updating the root `Cargo.toml` pin + `Cargo.lock`.
 4. **No `unsafe` outside platform crates, no production `.unwrap()`:** Keep `#![forbid(unsafe_code)]` on `ahi`, `ahi-durable`, and `ahi-widgets`. Handle errors explicitly or document invariants with `.expect("...")` only for static/provable invariants.
 5. **Exact dependency pins:** `Cargo.toml` uses exact `=x.y.z` pins to preserve MSRV 1.88 and supply-chain verification (`cargo deny check`, `cargo audit`). Do not introduce caret ranges or unreviewed crates.
 

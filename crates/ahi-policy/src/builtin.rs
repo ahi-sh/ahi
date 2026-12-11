@@ -8,6 +8,8 @@ use super::{ActionKind, FILE_NAME, LEGACY_FILE_NAME, RETIRED_FILE_NAME};
 pub enum BuiltinTool {
     InspectBuildContext,
     InspectSource,
+    InspectSignal,
+    InspectHardware,
     GitInspect,
     PlanScratch,
     ReadFile,
@@ -16,6 +18,7 @@ pub enum BuiltinTool {
     SearchFiles,
     SearchCode,
     PreviewReplacement,
+    ApplyReplacement,
     LookupSymbol,
     EditFile,
     EditLines,
@@ -27,9 +30,11 @@ pub enum BuiltinTool {
 
 impl BuiltinTool {
     /// All compiled-in tools in canonical advertisement order.
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 20] = [
         Self::InspectBuildContext,
         Self::InspectSource,
+        Self::InspectSignal,
+        Self::InspectHardware,
         Self::GitInspect,
         Self::PlanScratch,
         Self::ReadFile,
@@ -38,6 +43,7 @@ impl BuiltinTool {
         Self::SearchFiles,
         Self::SearchCode,
         Self::PreviewReplacement,
+        Self::ApplyReplacement,
         Self::LookupSymbol,
         Self::EditFile,
         Self::EditLines,
@@ -48,9 +54,11 @@ impl BuiltinTool {
     ];
 
     /// Wire/policy names for every built-in tool, matching `ALL`.
-    pub const NAMES: [&'static str; 17] = [
+    pub const NAMES: [&'static str; 20] = [
         Self::InspectBuildContext.as_str(),
         Self::InspectSource.as_str(),
+        Self::InspectSignal.as_str(),
+        Self::InspectHardware.as_str(),
         Self::GitInspect.as_str(),
         Self::PlanScratch.as_str(),
         Self::ReadFile.as_str(),
@@ -59,6 +67,7 @@ impl BuiltinTool {
         Self::SearchFiles.as_str(),
         Self::SearchCode.as_str(),
         Self::PreviewReplacement.as_str(),
+        Self::ApplyReplacement.as_str(),
         Self::LookupSymbol.as_str(),
         Self::EditFile.as_str(),
         Self::EditLines.as_str(),
@@ -72,6 +81,8 @@ impl BuiltinTool {
         match self {
             Self::InspectBuildContext => "inspect_build_context",
             Self::InspectSource => "inspect_source",
+            Self::InspectSignal => "inspect_signal",
+            Self::InspectHardware => "inspect_hardware",
             Self::GitInspect => "git_inspect",
             Self::PlanScratch => "plan_scratch",
             Self::ReadFile => "read_file",
@@ -80,6 +91,7 @@ impl BuiltinTool {
             Self::SearchFiles => "search_files",
             Self::SearchCode => "search_code",
             Self::PreviewReplacement => "preview_replacement",
+            Self::ApplyReplacement => "apply_replacement",
             Self::LookupSymbol => "lookup_symbol",
             Self::EditFile => "edit_file",
             Self::EditLines => "edit_lines",
@@ -94,6 +106,8 @@ impl BuiltinTool {
         match name {
             "inspect_build_context" => Some(Self::InspectBuildContext),
             "inspect_source" => Some(Self::InspectSource),
+            "inspect_signal" => Some(Self::InspectSignal),
+            "inspect_hardware" => Some(Self::InspectHardware),
             "git_inspect" => Some(Self::GitInspect),
             "plan_scratch" => Some(Self::PlanScratch),
             "read_file" => Some(Self::ReadFile),
@@ -102,6 +116,7 @@ impl BuiltinTool {
             "search_files" => Some(Self::SearchFiles),
             "search_code" => Some(Self::SearchCode),
             "preview_replacement" => Some(Self::PreviewReplacement),
+            "apply_replacement" => Some(Self::ApplyReplacement),
             "lookup_symbol" => Some(Self::LookupSymbol),
             "edit_file" => Some(Self::EditFile),
             "edit_lines" => Some(Self::EditLines),
@@ -118,6 +133,8 @@ impl BuiltinTool {
         match self {
             Self::InspectBuildContext
             | Self::InspectSource
+            | Self::InspectSignal
+            | Self::InspectHardware
             | Self::GitInspect
             | Self::PlanScratch
             | Self::ReadFile
@@ -128,7 +145,8 @@ impl BuiltinTool {
             | Self::PreviewReplacement
             | Self::LookupSymbol
             | Self::LoadSkill => true,
-            Self::EditFile
+            Self::ApplyReplacement
+            | Self::EditFile
             | Self::EditLines
             | Self::WriteFile
             | Self::RunCommand
@@ -141,10 +159,14 @@ impl BuiltinTool {
         match self {
             Self::RunCommand => ActionKind::Command,
             Self::Delegate => ActionKind::Delegate,
-            Self::EditFile | Self::EditLines | Self::WriteFile => ActionKind::FileWrite,
+            Self::ApplyReplacement | Self::EditFile | Self::EditLines | Self::WriteFile => {
+                ActionKind::FileWrite
+            }
             Self::LoadSkill => ActionKind::Skill,
             Self::InspectBuildContext
             | Self::InspectSource
+            | Self::InspectSignal
+            | Self::InspectHardware
             | Self::GitInspect
             | Self::PlanScratch
             | Self::ReadFile
@@ -158,8 +180,8 @@ impl BuiltinTool {
     }
 }
 
-/// Canonical wire-name array for all 17 built-in tools.
-pub const BUILTIN: [&str; 17] = BuiltinTool::NAMES;
+/// Canonical wire-name array for all 20 built-in tools.
+pub const BUILTIN: [&str; 20] = BuiltinTool::NAMES;
 
 /// Files the model may never change, whatever `ahi.modes.yaml` / `ahi.tools.yaml`
 /// says: agent instructions, policy and hook configs, `.gitignore`, and `.git`.

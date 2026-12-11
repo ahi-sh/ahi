@@ -54,7 +54,7 @@ fn prove_authorized_call_requires_explicit_approval_for_ask() {
     assert_eq!(via_operator.is_some(), approved);
 }
 
-/// Proves exhaustively across all 17 compiled-in `BuiltinTool` variants that
+/// Proves exhaustively across all 20 compiled-in `BuiltinTool` variants that
 /// Plan (`ExecutionMode::ReadOnly`) never allows file-write, command, or
 /// delegation tools.
 #[kani::proof]
@@ -65,7 +65,8 @@ fn prove_plan_mode_never_allows_mutating_builtin_tools() {
 
     let is_mutating_or_exec = matches!(
         tool,
-        BuiltinTool::EditFile
+        BuiltinTool::ApplyReplacement
+            | BuiltinTool::EditFile
             | BuiltinTool::EditLines
             | BuiltinTool::WriteFile
             | BuiltinTool::RunCommand
