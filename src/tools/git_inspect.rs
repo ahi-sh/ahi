@@ -1,28 +1,143 @@
-//! Fixed, read-only Git operations. libgit2 reads the repository directly:
-//! no shell, git executable, pager, hooks, external filters or textconv command.
-use super::*;
-use git2::{DiffFormat, DiffOptions, Repository, StatusOptions};
+//! Fixed, read-only Git operations on single files and sets of files.
+//!
+//! `libgit2` reads the repository directly: no shell, git executable, pager,
+//! hooks, external filters, or textconv commands.
+
+use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::atomic::Ordering;
 
+use git2::{BlameOptions, DiffFormat, DiffOptions, Repository, StatusOptions};
+
+use super::*;
+
+const CAP: usize = 32_768;
+const MAX_PATHS: usize = 64;
+const MAX_FILE_HISTORY_PATHS: usize = 32;
+const MAX_BLAME_LINES: usize = 200;
+
 #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
-#[serde(tag = "operation", rename_all = "lowercase", deny_unknown_fields)]
+#[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Operation {
-    Status {},
+    Status {
+        #[serde(default)]
+        paths: Vec<String>,
+    },
     Diff {
         #[serde(default)]
         staged: bool,
+        #[serde(default)]
+        base: Option<String>,
+        #[serde(default)]
+        target: Option<String>,
+        #[serde(default)]
+        stat_only: bool,
+        #[serde(default)]
+        paths: Vec<String>,
     },
     Log {
         #[serde(default = "default_count")]
         count: usize,
+        #[serde(default)]
+        rev: Option<String>,
+        #[serde(default)]
+        include_files: bool,
+        #[serde(default)]
+        paths: Vec<String>,
+    },
+    Show {
+        #[serde(default)]
+        rev: Option<String>,
+        #[serde(default)]
+        stat_only: bool,
+        #[serde(default)]
+        paths: Vec<String>,
+    },
+    FileHistory {
+        #[serde(default)]
+        paths: Vec<String>,
+    },
+    Blame {
+        #[serde(default = "default_start_line")]
+        start_line: usize,
+        #[serde(default)]
+        end_line: Option<usize>,
     },
 }
+
 fn default_count() -> usize {
     10
 }
-pub(super) fn schema() -> ToolSchema {
-    ToolSchema{name:"git_inspect",description:"Inspect this workspace repository without running commands. status lists branch and paths; diff shows staged or unstaged changes; log lists recent first-parent commits. Optional path is a literal workspace file or directory, not a glob.".into(), parameters:json!({"type":"object","additionalProperties":false,"required":["operation"],"properties":{"operation":{"type":"string","enum":["status","diff","log"]},"path":{"type":"string"},"staged":{"type":"boolean","description":"diff only"},"count":{"type":"integer","minimum":1,"maximum":50,"description":"log only"}}})}
+
+fn default_start_line() -> usize {
+    1
 }
+
+impl Operation {
+    pub(super) fn extra_paths(&self) -> &[String] {
+        match self {
+            Self::Status { paths }
+            | Self::Diff { paths, .. }
+            | Self::Log { paths, .. }
+            | Self::Show { paths, .. }
+            | Self::FileHistory { paths } => paths,
+            Self::Blame { .. } => &[],
+        }
+    }
+
+    fn extra_paths_mut(&mut self) -> Option<&mut Vec<String>> {
+        match self {
+            Self::Status { paths }
+            | Self::Diff { paths, .. }
+            | Self::Log { paths, .. }
+            | Self::Show { paths, .. }
+            | Self::FileHistory { paths } => Some(paths),
+            Self::Blame { .. } => None,
+        }
+    }
+}
+
+pub(super) fn schema() -> ToolSchema {
+    ToolSchema {
+        name: "git_inspect",
+        description: "Inspect this workspace Git repository without running external commands or hooks. Supports single `path` or multi-file `paths[]` (up to 64 literal workspace paths, not globs). Operations: `status` (branch and changed paths), `diff` (staged, unstaged, or `base`/`target` ref diff with optional `stat_only`), `log` (recent commits with optional `rev` range and `include_files`), `show` (commit metadata + diffstat/patch), `file_history` (batch status + last-modified commit summary across up to 32 files in one call), and `blame` (bounded line attribution for a file).".into(),
+        parameters: json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["operation"],
+            "properties": {
+                "operation": {
+                    "type": "string",
+                    "enum": ["status", "diff", "log", "show", "file_history", "blame"]
+                },
+                "path": {"type": "string", "description": "Single literal workspace-relative file or directory path"},
+                "paths": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "maxItems": MAX_PATHS,
+                    "description": "Set of literal workspace-relative file or directory paths (up to 64; up to 32 for file_history)"
+                },
+                "staged": {"type": "boolean", "description": "diff only: inspect staged index changes"},
+                "base": {"type": "string", "description": "diff only: base Git ref/commit (e.g. main, HEAD~3)"},
+                "target": {"type": "string", "description": "diff only: optional target Git ref/commit to compare against base"},
+                "stat_only": {"type": "boolean", "description": "diff/show: return compact file-level +/- diffstat instead of full patch"},
+                "count": {"type": "integer", "minimum": 1, "maximum": 50, "description": "log only: maximum commits (default 10)"},
+                "rev": {"type": "string", "description": "log/show: commit ref or A..B range (default HEAD)"},
+                "include_files": {"type": "boolean", "description": "log only: include changed file paths under each commit"},
+                "start_line": {"type": "integer", "minimum": 1, "description": "blame only: 1-based first line (default 1)"},
+                "end_line": {"type": "integer", "minimum": 1, "description": "blame only: 1-based last line inclusive (max 200 lines per call)"}
+            }
+        }),
+    }
+}
+
+fn valid_rev(rev: &str) -> bool {
+    !rev.is_empty()
+        && rev.len() <= 256
+        && !rev.starts_with('-')
+        && !rev.bytes().any(|b| b.is_ascii_control() || b == b' ')
+}
+
 pub(super) fn prepare(call: &ToolCall) -> Result<PreparedCall, &'static str> {
     let mut raw = call.arguments.clone();
     let path = match raw.remove("path") {
@@ -30,24 +145,181 @@ pub(super) fn prepare(call: &ToolCall) -> Result<PreparedCall, &'static str> {
         Some(Value::String(s)) => normalize_relative_path(&s).ok_or(INVALID)?,
         _ => return Err(INVALID),
     };
-    let op = serde_json::from_value(Value::Object(raw)).map_err(|_| INVALID)?;
-    if matches!(op, Operation::Log{count} if !(1..=50).contains(&count)) {
-        return Err(INVALID);
+    let mut op: Operation = serde_json::from_value(Value::Object(raw)).map_err(|_| INVALID)?;
+
+    if let Some(paths) = op.extra_paths_mut() {
+        if paths.len() > MAX_PATHS {
+            return Err("paths may contain at most 64 entries");
+        }
+        for p in paths.iter_mut() {
+            let norm = normalize_relative_path(p)
+                .filter(|s| !s.is_empty())
+                .ok_or("paths must contain non-empty workspace-relative paths")?;
+            *p = norm;
+        }
     }
+
+    match &op {
+        Operation::Log { count, rev, .. } => {
+            if !(1..=50).contains(count) {
+                return Err(INVALID);
+            }
+            if rev.as_deref().is_some_and(|r| !valid_rev(r)) {
+                return Err("invalid Git revision specification");
+            }
+        }
+        Operation::Diff {
+            base,
+            target,
+            staged,
+            ..
+        } => {
+            if target.is_some() && base.is_none() {
+                return Err("diff target requires a base revision");
+            }
+            if *staged && target.is_some() {
+                return Err("diff staged cannot be combined with target revision");
+            }
+            if base.as_deref().is_some_and(|r| !valid_rev(r))
+                || target.as_deref().is_some_and(|r| !valid_rev(r))
+            {
+                return Err("invalid Git revision specification");
+            }
+        }
+        Operation::Show { rev, .. } => {
+            if rev.as_deref().is_some_and(|r| !valid_rev(r)) {
+                return Err("invalid Git revision specification");
+            }
+        }
+        Operation::FileHistory { paths } => {
+            let total = paths.len() + usize::from(!path.is_empty());
+            if total == 0 || total > MAX_FILE_HISTORY_PATHS {
+                return Err("file_history requires between 1 and 32 workspace-relative paths");
+            }
+        }
+        Operation::Blame {
+            start_line,
+            end_line,
+        } => {
+            if path.is_empty() {
+                return Err("blame requires a single workspace-relative file `path`");
+            }
+            if *start_line == 0 {
+                return Err(INVALID);
+            }
+            if let Some(end) = *end_line {
+                if end < *start_line || end - *start_line + 1 > MAX_BLAME_LINES {
+                    return Err("blame line range must be valid and at most 200 lines");
+                }
+            }
+        }
+        Operation::Status { .. } => {}
+    }
+
     Ok(PreparedCall {
         tool: "git_inspect",
         path,
         arguments: Arguments::Inspect(op),
     })
 }
-const CAP: usize = 32768;
+
+fn collect_filter_paths<'a>(path: &'a str, extra: &'a [String]) -> Vec<&'a str> {
+    let mut all = Vec::with_capacity(extra.len() + 1);
+    if !path.is_empty() {
+        all.push(path);
+    }
+    for p in extra {
+        if !all.contains(&p.as_str()) {
+            all.push(p.as_str());
+        }
+    }
+    all
+}
+
+fn resolve_commit<'a>(repo: &'a Repository, rev: &str) -> Result<git2::Commit<'a>, &'static str> {
+    repo.revparse_single(rev)
+        .and_then(|obj| obj.peel_to_commit())
+        .map_err(|_| "cannot resolve Git revision")
+}
+
+fn resolve_tree<'a>(repo: &'a Repository, rev: &str) -> Result<git2::Tree<'a>, &'static str> {
+    repo.revparse_single(rev)
+        .and_then(|obj| obj.peel_to_tree())
+        .map_err(|_| "cannot resolve Git revision tree")
+}
+
+fn commit_touches_any(
+    commit: &git2::Commit,
+    parent: Option<&git2::Commit>,
+    filters: &[&str],
+) -> bool {
+    if filters.is_empty() {
+        return true;
+    }
+    let Ok(tree) = commit.tree() else {
+        return false;
+    };
+    let parent_tree = parent.and_then(|p| p.tree().ok());
+    for &p in filters {
+        let cur = tree.get_path(Path::new(p)).ok().map(|e| e.id());
+        let prev = parent_tree
+            .as_ref()
+            .and_then(|t| t.get_path(Path::new(p)).ok().map(|e| e.id()));
+        if cur != prev {
+            return true;
+        }
+    }
+    false
+}
+
+fn commit_changed_files(
+    repo: &Repository,
+    commit: &git2::Commit,
+    parent: Option<&git2::Commit>,
+    filters: &[&str],
+) -> Vec<String> {
+    let Ok(tree) = commit.tree() else {
+        return Vec::new();
+    };
+    let parent_tree = parent.and_then(|p| p.tree().ok());
+    let mut opts = DiffOptions::new();
+    opts.ignore_submodules(true).disable_pathspec_match(true);
+    for &p in filters {
+        opts.pathspec(p);
+    }
+    let Ok(diff) = repo.diff_tree_to_tree(parent_tree.as_ref(), Some(&tree), Some(&mut opts))
+    else {
+        return Vec::new();
+    };
+    let mut files = Vec::new();
+    for delta in diff.deltas().take(32) {
+        if let Some(p) = delta.new_file().path().or_else(|| delta.old_file().path()) {
+            files.push(p.to_string_lossy().replace('\\', "/"));
+        }
+    }
+    files
+}
+
+fn append_diff_stat(
+    diff: &git2::Diff,
+    append: &mut dyn FnMut(&[u8]) -> bool,
+) -> Result<(), &'static str> {
+    let stats = diff.stats().map_err(|_| "cannot compute Git diffstat")?;
+    let buf = stats
+        .to_buf(git2::DiffStatsFormat::FULL, 100)
+        .map_err(|_| "cannot format Git diffstat")?;
+    let _ = append(buf.as_str().unwrap_or("").as_bytes());
+    Ok(())
+}
+
 pub(super) fn run(
     ws: &Workspace,
     path: &str,
     op: &Operation,
     cancel: &AtomicBool,
 ) -> Result<String, &'static str> {
-    if ws.overlaps_state(path) {
+    let filters = collect_filter_paths(path, op.extra_paths());
+    if ws.overlaps_state(path) || filters.iter().any(|p| ws.overlaps_state(p)) {
         return Err("Git inspection overlaps ahi's private directories");
     }
     let repo = Repository::open(ws.root()).map_err(|_| "workspace is not a Git working tree")?;
@@ -59,6 +331,11 @@ pub(super) fn run(
     {
         return Err("Git working tree must be the workspace root");
     }
+
+    if matches!(op, Operation::FileHistory { .. }) {
+        return run_file_history(&repo, &filters, cancel);
+    }
+
     let mut out = Vec::new();
     let mut cut = false;
     let mut append = |s: &[u8]| {
@@ -67,16 +344,17 @@ pub(super) fn run(
         cut |= n != s.len();
         !cut && !cancel.load(Ordering::Relaxed)
     };
+
     match op {
-        Operation::Status {} => {
+        Operation::Status { .. } => {
             let mut opts = StatusOptions::new();
             opts.no_refresh(true)
                 .update_index(false)
                 .include_untracked(true)
                 .exclude_submodules(true)
                 .disable_pathspec_match(true);
-            if !path.is_empty() {
-                opts.pathspec(path);
+            for &p in &filters {
+                opts.pathspec(p);
             }
             let head = repo.head().ok();
             append(
@@ -105,68 +383,122 @@ pub(super) fn run(
                 }
             }
         }
-        Operation::Diff { staged } => {
+        Operation::Diff {
+            staged,
+            base,
+            target,
+            stat_only,
+            ..
+        } => {
             let mut opts = DiffOptions::new();
             opts.ignore_submodules(true).disable_pathspec_match(true);
-            if !path.is_empty() {
-                opts.pathspec(path);
+            for &p in &filters {
+                opts.pathspec(p);
             }
-            let diff = if *staged {
-                let tree = match repo.head() {
-                    Ok(h) => Some(h.peel_to_tree().map_err(|_| "cannot read HEAD tree")?),
-                    Err(e) if e.code() == git2::ErrorCode::UnbornBranch => None,
-                    Err(_) => return Err("cannot read HEAD"),
-                };
-                repo.diff_tree_to_index(tree.as_ref(), None, Some(&mut opts))
-            } else {
-                repo.diff_index_to_workdir(None, Some(&mut opts))
+            let diff = match (base.as_deref(), target.as_deref()) {
+                (Some(b), Some(t)) => {
+                    let b_tree = resolve_tree(&repo, b)?;
+                    let t_tree = resolve_tree(&repo, t)?;
+                    repo.diff_tree_to_tree(Some(&b_tree), Some(&t_tree), Some(&mut opts))
+                }
+                (Some(b), None) if *staged => {
+                    let b_tree = resolve_tree(&repo, b)?;
+                    repo.diff_tree_to_index(Some(&b_tree), None, Some(&mut opts))
+                }
+                (Some(b), None) => {
+                    let b_tree = resolve_tree(&repo, b)?;
+                    repo.diff_tree_to_workdir_with_index(Some(&b_tree), Some(&mut opts))
+                }
+                (None, _) if *staged => {
+                    let tree = match repo.head() {
+                        Ok(h) => Some(h.peel_to_tree().map_err(|_| "cannot read HEAD tree")?),
+                        Err(e) if e.code() == git2::ErrorCode::UnbornBranch => None,
+                        Err(_) => return Err("cannot read HEAD"),
+                    };
+                    repo.diff_tree_to_index(tree.as_ref(), None, Some(&mut opts))
+                }
+                (None, _) => repo.diff_index_to_workdir(None, Some(&mut opts)),
             }
             .map_err(|_| "cannot inspect Git diff")?;
-            let printed = diff.print(DiffFormat::Patch, |_, _, line| {
-                let c = line.origin();
-                if matches!(c, '+' | '-' | ' ') && !append(&[c as u8]) {
-                    return false;
+
+            if *stat_only {
+                append_diff_stat(&diff, &mut append)?;
+            } else {
+                let printed = diff.print(DiffFormat::Patch, |_, _, line| {
+                    let c = line.origin();
+                    if matches!(c, '+' | '-' | ' ') && !append(&[c as u8]) {
+                        return false;
+                    }
+                    append(line.content())
+                });
+                if printed.is_err() && !cut {
+                    return Err("Git diff stopped");
                 }
-                append(line.content())
-            });
-            if printed.is_err() && !cut {
-                return Err("Git diff stopped");
             }
         }
-        Operation::Log { count } => {
-            let mut commit = match repo.head() {
-                Ok(h) => Some(h.peel_to_commit().map_err(|_| "cannot read HEAD commit")?),
-                Err(e) if e.code() == git2::ErrorCode::UnbornBranch => None,
-                Err(_) => return Err("cannot read HEAD"),
+        Operation::Log {
+            count,
+            rev,
+            include_files,
+            ..
+        } => {
+            let (start_commit, stop_oid) = match rev.as_deref() {
+                Some(spec) => {
+                    if let Some((base_ref, head_ref)) = spec.split_once("..") {
+                        let base = resolve_commit(&repo, base_ref)?.id();
+                        let tip = if head_ref.is_empty() {
+                            resolve_commit(&repo, "HEAD")?
+                        } else {
+                            resolve_commit(&repo, head_ref)?
+                        };
+                        (Some(tip), Some(base))
+                    } else {
+                        (Some(resolve_commit(&repo, spec)?), None)
+                    }
+                }
+                None => {
+                    let tip = match repo.head() {
+                        Ok(h) => Some(h.peel_to_commit().map_err(|_| "cannot read HEAD commit")?),
+                        Err(e) if e.code() == git2::ErrorCode::UnbornBranch => None,
+                        Err(_) => return Err("cannot read HEAD"),
+                    };
+                    (tip, None)
+                }
             };
+
+            let mut commit = start_commit;
             let mut found = 0;
             for _ in 0..1000 {
                 let Some(c) = commit else { break };
+                if stop_oid == Some(c.id()) {
+                    break;
+                }
                 let parent = if c.parent_count() > 0 {
                     Some(c.parent(0).map_err(|_| "cannot read commit parent")?)
                 } else {
                     None
                 };
-                let oid = |c: &git2::Commit| {
-                    c.tree()
-                        .ok()?
-                        .get_path(std::path::Path::new(path))
-                        .ok()
-                        .map(|e| e.id())
-                };
-                if path.is_empty() || oid(&c) != parent.as_ref().and_then(oid) {
+                if commit_touches_any(&c, parent.as_ref(), &filters) {
                     found += 1;
-                    if !append(
-                        format!(
-                            "{} {}\n",
-                            c.id(),
-                            c.summary()
-                                .unwrap_or(Some("(non-UTF-8 summary)"))
-                                .unwrap_or("")
-                        )
-                        .as_bytes(),
-                    ) || found == *count
-                    {
+                    let line = format!(
+                        "{} {}\n",
+                        c.id(),
+                        c.summary()
+                            .unwrap_or(Some("(non-UTF-8 summary)"))
+                            .unwrap_or("")
+                    );
+                    if !append(line.as_bytes()) {
+                        break;
+                    }
+                    if *include_files {
+                        let changed = commit_changed_files(&repo, &c, parent.as_ref(), &filters);
+                        for f in changed {
+                            if !append(format!("  {f}\n").as_bytes()) {
+                                break;
+                            }
+                        }
+                    }
+                    if found == *count {
                         break;
                     }
                 }
@@ -176,13 +508,189 @@ pub(super) fn run(
                 commit = parent;
             }
         }
+        Operation::Show { rev, stat_only, .. } => {
+            let target_rev = rev.as_deref().unwrap_or("HEAD");
+            let commit = resolve_commit(&repo, target_rev)?;
+            let author = commit.author();
+            let header = format!(
+                "commit {}\nauthor {} <{}>\ntime {}\n\n{}\n",
+                commit.id(),
+                author.name().unwrap_or("?"),
+                author.email().unwrap_or("?"),
+                commit.time().seconds(),
+                commit.message().unwrap_or("").trim_end(),
+            );
+            let _ = append(header.as_bytes());
+            let _ = append(b"\n");
+
+            let tree = commit.tree().map_err(|_| "cannot read commit tree")?;
+            let parent_tree = if commit.parent_count() > 0 {
+                Some(
+                    commit
+                        .parent(0)
+                        .and_then(|p| p.tree())
+                        .map_err(|_| "cannot read parent tree")?,
+                )
+            } else {
+                None
+            };
+            let mut opts = DiffOptions::new();
+            opts.ignore_submodules(true).disable_pathspec_match(true);
+            for &p in &filters {
+                opts.pathspec(p);
+            }
+            let diff = repo
+                .diff_tree_to_tree(parent_tree.as_ref(), Some(&tree), Some(&mut opts))
+                .map_err(|_| "cannot diff commit")?;
+
+            append_diff_stat(&diff, &mut append)?;
+            if !*stat_only {
+                let _ = append(b"\n");
+                let printed = diff.print(DiffFormat::Patch, |_, _, line| {
+                    let c = line.origin();
+                    if matches!(c, '+' | '-' | ' ') && !append(&[c as u8]) {
+                        return false;
+                    }
+                    append(line.content())
+                });
+                if printed.is_err() && !cut {
+                    return Err("Git show stopped");
+                }
+            }
+        }
+        Operation::Blame {
+            start_line,
+            end_line,
+        } => {
+            let max_line = end_line.unwrap_or_else(|| start_line.saturating_add(99));
+            let mut opts = BlameOptions::new();
+            opts.min_line(*start_line).max_line(max_line);
+            let blame = repo
+                .blame_file(Path::new(path), Some(&mut opts))
+                .map_err(|_| "cannot compute Git blame for path")?;
+            let mut commit_summaries: BTreeMap<git2::Oid, String> = BTreeMap::new();
+            for hunk in blame.iter() {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err("Git inspection cancelled");
+                }
+                let oid = hunk.final_commit_id();
+                let short = oid.to_string();
+                let short = &short[..short.len().min(7)];
+                let sig = hunk.final_signature();
+                let author = sig.as_ref().and_then(|s| s.name().ok()).unwrap_or("?");
+                let summary = commit_summaries
+                    .entry(oid)
+                    .or_insert_with(|| {
+                        repo.find_commit(oid)
+                            .ok()
+                            .and_then(|c| c.summary().ok().flatten().map(str::to_owned))
+                            .unwrap_or_default()
+                    })
+                    .clone();
+                let start = hunk.final_start_line();
+                let end = start.saturating_add(hunk.lines_in_hunk()).saturating_sub(1);
+                let row = format!("L{start}-L{end} | {short} | {author} | {summary}\n");
+                if !append(row.as_bytes()) {
+                    break;
+                }
+            }
+        }
+        Operation::FileHistory { .. } => unreachable!("handled above"),
     }
+
     if cancel.load(Ordering::Relaxed) {
         return Err("Git inspection cancelled");
     }
     let mut text = String::from_utf8_lossy(&out).into_owned();
     if cut {
         text.push_str("\n[output truncated]");
+    }
+    Ok(text)
+}
+
+fn run_file_history(
+    repo: &Repository,
+    filters: &[&str],
+    cancel: &AtomicBool,
+) -> Result<String, &'static str> {
+    // 1. Collect current working-tree status per requested path.
+    let mut status_opts = StatusOptions::new();
+    status_opts
+        .no_refresh(true)
+        .update_index(false)
+        .include_untracked(true)
+        .exclude_submodules(true)
+        .disable_pathspec_match(true);
+    for &p in filters {
+        status_opts.pathspec(p);
+    }
+    let mut statuses: BTreeMap<String, String> = BTreeMap::new();
+    if let Ok(list) = repo.statuses(Some(&mut status_opts)) {
+        for entry in list.iter() {
+            let p = String::from_utf8_lossy(entry.path_bytes()).into_owned();
+            statuses.insert(p, format!("{:?}", entry.status()));
+        }
+    }
+
+    // 2. Walk up to 500 first-parent commits once and attribute changes to each path.
+    let mut commit_counts: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut last_commits: BTreeMap<&str, Value> = BTreeMap::new();
+    let mut commit = match repo.head() {
+        Ok(h) => Some(h.peel_to_commit().map_err(|_| "cannot read HEAD commit")?),
+        Err(e) if e.code() == git2::ErrorCode::UnbornBranch => None,
+        Err(_) => return Err("cannot read HEAD"),
+    };
+    for _ in 0..500 {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Git inspection cancelled");
+        }
+        let Some(c) = commit else { break };
+        let parent = if c.parent_count() > 0 {
+            Some(c.parent(0).map_err(|_| "cannot read commit parent")?)
+        } else {
+            None
+        };
+        let Ok(tree) = c.tree() else {
+            commit = parent;
+            continue;
+        };
+        let parent_tree = parent.as_ref().and_then(|p| p.tree().ok());
+        for &p in filters {
+            let cur = tree.get_path(Path::new(p)).ok().map(|e| e.id());
+            let prev = parent_tree
+                .as_ref()
+                .and_then(|t| t.get_path(Path::new(p)).ok().map(|e| e.id()));
+            if cur != prev {
+                *commit_counts.entry(p).or_insert(0) += 1;
+                last_commits.entry(p).or_insert_with(|| {
+                    let full = c.id().to_string();
+                    let short = &full[..full.len().min(7)];
+                    json!({
+                        "hash": short,
+                        "time": c.time().seconds(),
+                        "summary": c.summary().ok().flatten().unwrap_or(""),
+                    })
+                });
+            }
+        }
+        commit = parent;
+    }
+
+    let rows: Vec<Value> = filters
+        .iter()
+        .map(|&p| {
+            json!({
+                "path": p,
+                "status": statuses.get(p).cloned().unwrap_or_else(|| "CLEAN".to_owned()),
+                "recent_commit_count": commit_counts.get(p).copied().unwrap_or(0),
+                "last_commit": last_commits.get(p).cloned().unwrap_or(Value::Null),
+            })
+        })
+        .collect();
+    let payload = json!({ "files": rows });
+    let text = payload.to_string();
+    if text.len() > CAP {
+        return Err("file_history output exceeds 32 KiB; pass fewer paths");
     }
     Ok(text)
 }

@@ -1,4 +1,3 @@
-use super::build_context::Language;
 use super::{
     normalize_relative_path, Arguments, PreparedCall, ToolCall, ToolSchema, Workspace, INVALID,
 };
@@ -7,10 +6,25 @@ use serde_json::{json, Value};
 use std::io::Read;
 use std::sync::atomic::AtomicBool;
 
+pub(super) mod document;
 mod hardware;
 mod native;
 mod python;
 mod rust;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum SourceLanguage {
+    Python,
+    Rust,
+    C,
+    Cpp,
+    Verilog,
+    Systemverilog,
+    Markdown,
+    Toml,
+    Yaml,
+}
 
 /// One declaration in a source-order outline across all supported languages.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,7 +66,7 @@ pub(super) enum Operation {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Query {
     operation: Operation,
-    language: Language,
+    language: SourceLanguage,
     source: Option<String>,
     config: Option<String>,
     select: Option<String>,
@@ -64,12 +78,12 @@ pub(crate) struct Query {
 }
 
 pub(super) fn schema() -> ToolSchema {
-    ToolSchema{name:"inspect_source",description:"Outline declarations in source order, read a named declaration's numbered source lines directly, or trace a selected invocation to its entry point. Reports one-based line ranges, configuration evidence and unresolved dispatch.".into(),
+    ToolSchema{name:"inspect_source",description:"Outline declarations or document sections in source order, read a named declaration/heading directly with numbered lines, or trace a selected invocation to its entry point. Supports code (python, rust, c, cpp, verilog, systemverilog) and structured documents (markdown, toml, yaml).".into(),
         parameters:json!({"type":"object","additionalProperties":false,"required":["operation","language"],"properties":{
-            "operation":{"type":"string","enum":["outline","trace_entry_point","read_symbol"]},"language":{"type":"string","enum":["python","rust","c","cpp","verilog","systemverilog"]},
+            "operation":{"type":"string","enum":["outline","trace_entry_point","read_symbol"]},"language":{"type":"string","enum":["python","rust","c","cpp","verilog","systemverilog","markdown","toml","yaml"]},
             "path":{"type":"string","description":"Workspace-relative scope directory."},"source":{"type":"string","description":"File below scope; required for outline and read_symbol."},
             "config":{"type":"string","description":"Project manifest, compile database or HDL configuration."},
-            "select":{"type":"string","description":"Configured script, executable or target name."},"symbol":{"type":"string","description":"Callable, entry symbol, declaration name (or parent::name / parent.name for read_symbol), or instance."},
+            "select":{"type":"string","description":"Configured script, executable or target name."},"symbol":{"type":"string","description":"Callable, entry symbol, declaration name (or parent::name / parent.name / Markdown heading or slug for read_symbol), or instance."},
             "entry":{"type":"integer","minimum":0,"description":"Compilation database entry index."},
             "offset":{"type":"integer","minimum":1,"description":"First declaration in an outline page. Resume with next_offset."},
             "argv":{"type":"array","items":{"type":"string"},"description":"Selected launch, link or simulation invocation."}
@@ -98,6 +112,13 @@ pub(super) fn prepare(call: &ToolCall) -> Result<PreparedCall, &'static str> {
         && query.symbol.as_deref().is_none_or(|s| s.trim().is_empty())
     {
         return Err("read_symbol requires a non-empty symbol name");
+    }
+    if matches!(
+        query.language,
+        SourceLanguage::Markdown | SourceLanguage::Toml | SourceLanguage::Yaml
+    ) && query.operation == Operation::TraceEntryPoint
+    {
+        return Err("trace_entry_point does not apply to markdown, toml, or yaml documents; use outline or read_symbol");
     }
     if query.operation != Operation::Outline && query.offset.is_some() {
         return Err("offset applies only to source outlines");
@@ -146,12 +167,17 @@ fn collect_outline(
     cancel: &AtomicBool,
 ) -> Result<OutlineReport, &'static str> {
     match query.language {
-        Language::Python => python::outline(workspace, scope, query, cancel),
-        Language::Rust => rust::outline_file(workspace, scope, query),
-        Language::C | Language::Cpp => native::outline_file(workspace, scope, query, cancel),
-        Language::Verilog | Language::Systemverilog => {
+        SourceLanguage::Python => python::outline(workspace, scope, query, cancel),
+        SourceLanguage::Rust => rust::outline_file(workspace, scope, query),
+        SourceLanguage::C | SourceLanguage::Cpp => {
+            native::outline_file(workspace, scope, query, cancel)
+        }
+        SourceLanguage::Verilog | SourceLanguage::Systemverilog => {
             hardware::outline_file(workspace, scope, query)
         }
+        SourceLanguage::Markdown => document::outline_markdown(workspace, scope, query),
+        SourceLanguage::Toml => document::outline_toml(workspace, scope, query),
+        SourceLanguage::Yaml => document::outline_yaml(workspace, scope, query),
     }
 }
 
@@ -176,13 +202,16 @@ pub(super) fn run(
         }
         Operation::TraceEntryPoint => {
             let result = match query.language {
-                Language::Python => python::trace_entry(workspace, scope, query, cancel)?,
-                Language::Rust => rust::trace_entry(workspace, scope, query)?,
-                Language::C | Language::Cpp => {
+                SourceLanguage::Python => python::trace_entry(workspace, scope, query, cancel)?,
+                SourceLanguage::Rust => rust::trace_entry(workspace, scope, query)?,
+                SourceLanguage::C | SourceLanguage::Cpp => {
                     native::trace_entry(workspace, scope, query, cancel)?
                 }
-                Language::Verilog | Language::Systemverilog => {
+                SourceLanguage::Verilog | SourceLanguage::Systemverilog => {
                     hardware::trace_entry(workspace, scope, query, cancel)?
+                }
+                SourceLanguage::Markdown | SourceLanguage::Toml | SourceLanguage::Yaml => {
+                    return Err("trace_entry_point does not apply to documents");
                 }
             };
             let text = result.to_string();
@@ -225,10 +254,19 @@ fn run_read_symbol(
             };
             available.push(label);
         }
-        let exact = decl.name == target
-            || decl.parent.as_deref().is_some_and(|p| {
-                format!("{p}::{}", decl.name) == target || format!("{p}.{}", decl.name) == target
-            });
+        let is_doc = matches!(
+            query.language,
+            SourceLanguage::Markdown | SourceLanguage::Toml | SourceLanguage::Yaml
+        );
+        let exact = if is_doc {
+            document::document_symbol_matches(decl, target)
+        } else {
+            decl.name == target
+                || decl.parent.as_deref().is_some_and(|p| {
+                    format!("{p}::{}", decl.name) == target
+                        || format!("{p}.{}", decl.name) == target
+                })
+        };
         if !exact {
             continue;
         }

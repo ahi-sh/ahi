@@ -9,8 +9,11 @@ multi-step domain engineering workflows:
   2. hdl_debug          — inspect_hardware waveform_find + clock_domains + regmap_decode
   3. ip_namespace_guard — inspect_hardware ip_check -> inspect_source read_symbol
                           -> apply_replacement -> inspect_hardware ip_check (clean)
-  4. readonly_mode_boundary — verifies a read-only policy advertises inspect_signal and
-                              inspect_hardware while never advertising apply_replacement
+  4. readonly_mode_boundary — verifies a read-only policy advertises inspect_signal,
+                              inspect_hardware, inspect_repo, and read_files while never
+                              advertising apply_replacement
+  5. repo_doc_discovery     — inspect_repo -> inspect_source(markdown, read_symbol)
+                              -> read_files -> git_inspect(file_history)
 """
 from __future__ import annotations
 
@@ -239,10 +242,141 @@ def run_case(binary: Path, case_name: str) -> dict:
             advertised = {t["function"]["name"] for t in body.get("tools", [])}
             if "apply_replacement" in advertised:
                 raise ValueError("read-only mode illegally advertised mutating apply_replacement")
-            if "inspect_signal" not in advertised or "inspect_hardware" not in advertised:
-                raise ValueError(f"read-only mode missing domain tools: {sorted(advertised)}")
+            for required in (
+                "inspect_signal",
+                "inspect_hardware",
+                "inspect_repo",
+                "read_files",
+                "read_pdf",
+            ):
+                if required not in advertised:
+                    raise ValueError(
+                        f"read-only mode missing {required}: {sorted(advertised)}"
+                    )
             return sse_reply(
                 {"content": json.dumps({"readonly_boundary_ok": True})},
+                "stop",
+            )
+
+        if case_name == "repo_doc_discovery":
+            if n == 1:
+                return sse_reply(
+                    tool_call_delta(
+                        "disc_repo",
+                        "inspect_repo",
+                        {
+                            "depth": 3,
+                            "include_docs": True,
+                            "include_git": True,
+                            "include_symbols": True,
+                        },
+                    ),
+                    "tool_calls",
+                )
+            if n == 2:
+                snap = json.loads(results["disc_repo"])
+                if not any(m["path"] == "Cargo.toml" for m in snap.get("manifests", [])):
+                    raise ValueError(f"inspect_repo missing Cargo.toml manifest: {snap}")
+                if not any(d["path"] == "docs/SPEC.md" for d in snap.get("docs", [])):
+                    raise ValueError(f"inspect_repo missing docs/SPEC.md index: {snap}")
+                if snap.get("git", {}).get("dirty_entries") != 1:
+                    raise ValueError(f"expected 1 dirty entry in git summary: {snap}")
+                return sse_reply(
+                    tool_call_delta(
+                        "disc_md",
+                        "inspect_source",
+                        {
+                            "operation": "read_symbol",
+                            "language": "markdown",
+                            "source": "docs/SPEC.md",
+                            "symbol": "policy-engine",
+                        },
+                    ),
+                    "tool_calls",
+                )
+            if n == 3:
+                md = json.loads(results["disc_md"])
+                matches = md.get("matches", [])
+                if len(matches) != 1 or "Deny always dominates." not in matches[0]["content"]:
+                    raise ValueError(f"unexpected markdown read_symbol result: {md}")
+                return sse_reply(
+                    tool_call_delta(
+                        "disc_batch",
+                        "read_files",
+                        {
+                            "files": [
+                                {"path": "Cargo.toml"},
+                                {"path": "src/lib.rs", "offset": 1, "limit": 5},
+                            ]
+                        },
+                    ),
+                    "tool_calls",
+                )
+            if n == 4:
+                batch = results["disc_batch"]
+                if "=== Cargo.toml" not in batch or "=== src/lib.rs" not in batch:
+                    raise ValueError(f"unexpected read_files batch output: {batch}")
+                # Verify multi-path policy enforcement: one denied path blocks the whole batch.
+                return sse_reply(
+                    tool_call_delta(
+                        "disc_denied",
+                        "read_files",
+                        {
+                            "files": [
+                                {"path": "Cargo.toml"},
+                                {"path": "secrets/key.txt"},
+                            ]
+                        },
+                    ),
+                    "tool_calls",
+                )
+            if n == 5:
+                denied_msg = results["disc_denied"]
+                if not denied_msg.startswith("denied:") or "SUPER_SECRET_TOKEN" in denied_msg:
+                    raise ValueError(f"expected multi-path deny, got: {denied_msg!r}")
+                return sse_reply(
+                    tool_call_delta(
+                        "disc_pdf",
+                        "read_pdf",
+                        {
+                            "path": "docs/datasheet.pdf",
+                            "operation": "search",
+                            "query": "SPI_CTRL",
+                        },
+                    ),
+                    "tool_calls",
+                )
+            if n == 6:
+                pdf_hits = json.loads(results["disc_pdf"])
+                if pdf_hits.get("match_count") != 1 or pdf_hits["matches"][0]["page"] != 1:
+                    raise ValueError(f"unexpected read_pdf search result: {pdf_hits}")
+                return sse_reply(
+                    tool_call_delta(
+                        "disc_git",
+                        "git_inspect",
+                        {
+                            "operation": "file_history",
+                            "paths": ["README.md", "src/lib.rs"],
+                        },
+                    ),
+                    "tool_calls",
+                )
+            hist = json.loads(results["disc_git"])
+            files = {f["path"]: f for f in hist.get("files", [])}
+            if "WT_MODIFIED" not in files["README.md"]["status"] or files["src/lib.rs"]["recent_commit_count"] != 1:
+                raise ValueError(f"unexpected file_history result: {hist}")
+            return sse_reply(
+                {
+                    "content": json.dumps(
+                        {
+                            "manifest": "Cargo.toml",
+                            "spec_section": "Policy Engine",
+                            "dirty_doc": "README.md",
+                            "multi_path_deny_ok": True,
+                            "pdf_search_page": 1,
+                        }
+                    )
+                },
                 "stop",
             )
 
@@ -298,6 +432,47 @@ def run_case(binary: Path, case_name: str) -> dict:
                 '[sources]\nrtl = ["rtl/top.sv"]\n'
                 '[dependencies]\nsub = { path = "../deps/sub" }\n'
             )
+        elif case_name == "repo_doc_discovery":
+            (work / "docs").mkdir()
+            (work / "src").mkdir()
+            (work / "secrets").mkdir()
+            (work / "Cargo.toml").write_text('[package]\nname = "eval-demo"\nversion = "0.1.0"\n')
+            (work / "README.md").write_text("# Eval Demo\n\n## Quickstart\n\nInitial.\n")
+            (work / "docs/SPEC.md").write_text(
+                "# Spec\n\n```sh\n# not a heading\n```\n\n## Policy Engine\n\nDeny always dominates.\n"
+            )
+            (work / "src/lib.rs").write_text("pub fn answer() -> u32 {\n    42\n}\n")
+            (work / "secrets/key.txt").write_text("SUPER_SECRET_TOKEN\n")
+            # Build a minimal valid PDF datasheet for read_pdf end-to-end verification.
+            stream = b"BT /F1 12 Tf 72 720 Td (Register SPI_CTRL offset 0x10) Tj ET"
+            pdf_parts = [b"%PDF-1.4\n"]
+            offs = []
+            for obj_bytes in [
+                b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+                b"2 0 obj\n<< /Type /Pages /Count 1 /Kids [3 0 R] /Resources << /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >> >>\nendobj\n",
+                b"3 0 obj\n<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>\nendobj\n",
+                f"4 0 obj\n<< /Length {len(stream)} >>\nstream\n".encode() + stream + b"\nendstream\nendobj\n",
+            ]:
+                offs.append(sum(len(p) for p in pdf_parts))
+                pdf_parts.append(obj_bytes)
+            xref_off = sum(len(p) for p in pdf_parts)
+            xref_lines = ["xref", "0 5", "0000000000 65535 f "] + [f"{o:010d} 00000 n " for o in offs]
+            pdf_parts.append(
+                ("\n".join(xref_lines) + f"\ntrailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n{xref_off}\n%%EOF\n").encode()
+            )
+            (work / "docs/datasheet.pdf").write_bytes(b"".join(pdf_parts))
+            git_env = {
+                "GIT_CONFIG_GLOBAL": "/dev/null",
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_AUTHOR_NAME": "Eval",
+                "GIT_AUTHOR_EMAIL": "eval@example.com",
+                "GIT_COMMITTER_NAME": "Eval",
+                "GIT_COMMITTER_EMAIL": "eval@example.com",
+            }
+            subprocess.run(["git", "init", "-q"], cwd=work, env=git_env, check=True)
+            subprocess.run(["git", "add", "."], cwd=work, env=git_env, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "initial fixture"], cwd=work, env=git_env, check=True)
+            (work / "README.md").write_text("# Eval Demo\n\n## Quickstart\n\nDirty.\n")
 
         policy_path = root / "policy.yaml"
         if case_name == "readonly_mode_boundary":
@@ -308,7 +483,17 @@ def run_case(binary: Path, case_name: str) -> dict:
                     "audit": {
                         "allow": {
                             "files": [
-                                {"tools": ["inspect_signal", "inspect_hardware", "read_file"], "paths": ["."]}
+                                {
+                                    "tools": [
+                                        "inspect_signal",
+                                        "inspect_hardware",
+                                        "inspect_repo",
+                                        "read_files",
+                                        "read_pdf",
+                                        "read_file",
+                                    ],
+                                    "paths": ["."],
+                                }
                             ]
                         }
                     }
@@ -322,6 +507,11 @@ def run_case(binary: Path, case_name: str) -> dict:
                     {"id": "r_sig", "action": "tool_call", "match": {"tool": "inspect_signal"}, "effect": "approve"},
                     {"id": "r_hw", "action": "tool_call", "match": {"tool": "inspect_hardware"}, "effect": "approve"},
                     {"id": "r_src", "action": "tool_call", "match": {"tool": "inspect_source"}, "effect": "approve"},
+                    {"id": "r_repo", "action": "tool_call", "match": {"tool": "inspect_repo"}, "effect": "approve"},
+                    {"id": "r_rf", "action": "tool_call", "match": {"tool": "read_files"}, "effect": "approve"},
+                    {"id": "r_pdf", "action": "tool_call", "match": {"tool": "read_pdf"}, "effect": "approve"},
+                    {"id": "r_deny_secrets", "action": "tool_call", "match": {"tool": "read_files", "path": "secrets"}, "effect": "deny"},
+                    {"id": "r_git", "action": "tool_call", "match": {"tool": "git_inspect"}, "effect": "approve"},
                     {"id": "r_write", "action": "file_write", "match": {"path": "top/rtl"}, "effect": "approve"},
                 ],
             }
@@ -387,7 +577,13 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: candidate binary not found at {binary}", file=sys.stderr)
         return 2
 
-    cases = ["signal_debug", "hdl_debug", "ip_namespace_guard", "readonly_mode_boundary"]
+    cases = [
+        "signal_debug",
+        "hdl_debug",
+        "ip_namespace_guard",
+        "readonly_mode_boundary",
+        "repo_doc_discovery",
+    ]
     results = []
     for case in cases:
         res = run_case(binary, case)

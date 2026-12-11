@@ -205,6 +205,40 @@ impl ActionPolicy {
         }
         Verdict::Deny { rule_id: None }
     }
+
+    /// Evaluate a multi-path tool call (such as `read_files` or multi-path
+    /// `git_inspect`). Every path is evaluated independently and combined with
+    /// strict security precedence: any `Deny` dominates `Ask`, which dominates
+    /// `Approve`. A batch is approved only when every path is approved.
+    pub fn evaluate_paths(&self, tool: &str, paths: &[&str], argv: &[String]) -> Verdict {
+        if paths.is_empty() {
+            return self.evaluate(tool, "", argv);
+        }
+        let mut first_ask: Option<Verdict> = None;
+        let mut first_approve: Option<Verdict> = None;
+        for &path in paths {
+            match self.evaluate(tool, path, argv) {
+                deny @ Verdict::Deny { .. } => return deny,
+                ask @ Verdict::Ask { .. } => {
+                    if first_ask.is_none() {
+                        first_ask = Some(ask);
+                    }
+                }
+                approve @ Verdict::Approve { .. } => {
+                    if first_approve.is_none() {
+                        first_approve = Some(approve);
+                    }
+                }
+            }
+        }
+        if let Some(ask) = first_ask {
+            ask
+        } else if let Some(approve) = first_approve {
+            approve
+        } else {
+            Verdict::Deny { rule_id: None }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -506,6 +540,63 @@ mod tests {
         assert_eq!(
             policy.evaluate(COMMAND_TOOL, "work", &[]),
             Verdict::Deny { rule_id: None }
+        );
+    }
+
+    #[test]
+    fn evaluate_paths_enforces_strict_deny_over_ask_over_approve_across_batch() {
+        let mut ok_src = rule(
+            "ok-src",
+            ActionKind::ToolCall,
+            &["read_files"],
+            Effect::Approve,
+            false,
+        );
+        ok_src.path = Some("src".into());
+        let mut ask_docs = rule(
+            "ask-docs",
+            ActionKind::ToolCall,
+            &["read_files"],
+            Effect::Approve,
+            true,
+        );
+        ask_docs.path = Some("docs".into());
+        let mut deny_secret = rule(
+            "deny-secret",
+            ActionKind::ToolCall,
+            &["read_files"],
+            Effect::Deny,
+            false,
+        );
+        deny_secret.path = Some("src/secrets".into());
+
+        let policy = ActionPolicy {
+            rules: vec![ok_src, ask_docs, deny_secret],
+            default_mode: None,
+            named: std::collections::BTreeMap::new(),
+        };
+
+        assert_eq!(
+            policy.evaluate_paths("read_files", &["src/a.rs", "src/b.rs"], &[]),
+            Verdict::Approve {
+                rule_id: "ok-src".into()
+            }
+        );
+        assert_eq!(
+            policy.evaluate_paths("read_files", &["src/a.rs", "docs/spec.md"], &[]),
+            Verdict::Ask {
+                rule_id: "ask-docs".into()
+            }
+        );
+        assert_eq!(
+            policy.evaluate_paths(
+                "read_files",
+                &["src/a.rs", "docs/spec.md", "src/SECRETS/key.pem"],
+                &[]
+            ),
+            Verdict::Deny {
+                rule_id: Some("deny-secret".into())
+            }
         );
     }
 }

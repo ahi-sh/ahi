@@ -45,7 +45,9 @@ mod load_skill;
 
 pub(crate) use load_skill::SkillReport;
 pub(crate) mod read_file;
+pub(crate) mod read_pdf;
 mod remote_diagnostics;
+mod repo_map;
 mod run_command;
 mod search_files;
 #[cfg(feature = "tools-signal")]
@@ -71,6 +73,11 @@ use std::path::Path;
 
 /// Numbered `N | text` pages; the numbers are what `edit_lines` addresses.
 pub(crate) const READ_FILE: &str = "read_file";
+pub(crate) const READ_FILES: &str = "read_files";
+pub(crate) const READ_PDF: &str = "read_pdf";
+pub(crate) const INSPECT_REPO: &str = "inspect_repo";
+pub(crate) const INSPECT_SOURCE: &str = "inspect_source";
+pub(crate) const GIT_INSPECT: &str = "git_inspect";
 pub(crate) const LIST_DIR: &str = "list_dir";
 pub(crate) const FIND_FILES: &str = "find_files";
 pub(crate) const SEARCH_FILES: &str = "search_files";
@@ -97,8 +104,10 @@ pub(crate) use crate::tool_policy::{BUILTIN, PROTECTED};
 /// The file tools that accept an absolute host path under Full Access.
 /// Commands keep a workspace working directory; Git inspection and the
 /// scratch draft take no host path at all.
-const FILE_TOOLS: [&str; 7] = [
+const FILE_TOOLS: [&str; 9] = [
     READ_FILE,
+    READ_FILES,
+    READ_PDF,
     LIST_DIR,
     FIND_FILES,
     SEARCH_FILES,
@@ -142,6 +151,7 @@ fn host_skill_root(path: &str) -> bool {
 pub(super) enum Arguments {
     BuildContext(Box<build_context::Query>),
     SourceNavigation(Box<source_navigation::Query>),
+    RepoMap(Box<repo_map::Query>),
     CodeSearch(code_search::Query),
     ApplyReplacement(code_search::Query),
     #[cfg(feature = "tools-signal")]
@@ -156,7 +166,17 @@ pub(super) enum Arguments {
         limit: Option<usize>,
         slices: Option<Vec<read_file::ReadSlice>>,
     },
-    List,
+    ReadBatch {
+        files: Vec<read_file::BatchReadItem>,
+        max_bytes_per_file: Option<usize>,
+    },
+    ReadPdf {
+        operation: read_pdf::PdfOperation,
+    },
+    List {
+        depth: usize,
+        include_stats: bool,
+    },
     Find {
         pattern: String,
         limit: usize,
@@ -339,12 +359,48 @@ impl PreparedCall {
         }
     }
 
+    /// All normalized paths governed by policy for this call.
+    ///
+    /// Single-path tools return `[&self.path]`; multi-file tools (`read_files`
+    /// and multi-path `git_inspect`) return every target path so `ActionPolicy`
+    /// evaluates each path individually (`Deny > Ask > Approve`).
+    pub(super) fn policy_paths(&self) -> Vec<&str> {
+        match &self.arguments {
+            Arguments::ReadBatch { files, .. } => {
+                files.iter().map(|item| item.path.as_str()).collect()
+            }
+            Arguments::Inspect(op) => {
+                let extra = op.extra_paths();
+                if extra.is_empty() {
+                    vec![self.path.as_str()]
+                } else {
+                    let mut paths = Vec::with_capacity(extra.len() + 1);
+                    if !self.path.is_empty() {
+                        paths.push(self.path.as_str());
+                    }
+                    for p in extra {
+                        if !paths.contains(&p.as_str()) {
+                            paths.push(p.as_str());
+                        }
+                    }
+                    if paths.is_empty() {
+                        paths.push("");
+                    }
+                    paths
+                }
+            }
+            _ => vec![self.path.as_str()],
+        }
+    }
+
     /// The narrowest useful session-grant prefix for this call: the parent
     /// directory of a file, or the directory listed or searched.
     pub(super) fn grant_prefix(&self) -> String {
         match BuiltinTool::parse(self.tool) {
             Some(
                 BuiltinTool::ReadFile
+                | BuiltinTool::ReadFiles
+                | BuiltinTool::ReadPdf
                 | BuiltinTool::EditFile
                 | BuiltinTool::EditLines
                 | BuiltinTool::WriteFile
@@ -364,6 +420,7 @@ impl PreparedCall {
                 | BuiltinTool::ApplyReplacement
                 | BuiltinTool::LookupSymbol
                 | BuiltinTool::InspectSource
+                | BuiltinTool::InspectRepo
                 | BuiltinTool::InspectBuildContext
                 | BuiltinTool::GitInspect
                 | BuiltinTool::PlanScratch
@@ -422,6 +479,7 @@ pub(super) fn schemas(
         .filter_map(|builtin| match builtin {
             BuiltinTool::InspectBuildContext => Some(build_context::schema()),
             BuiltinTool::InspectSource => Some(source_navigation::schema()),
+            BuiltinTool::InspectRepo => Some(repo_map::schema()),
             BuiltinTool::GitInspect => Some(git_inspect::schema()),
             BuiltinTool::PlanScratch => Some(plan_scratch::schema()),
             BuiltinTool::SearchCode
@@ -496,12 +554,59 @@ pub(super) fn schemas(
                     "additionalProperties": false
                 }),
             }),
-            BuiltinTool::ListDir => Some(ToolSchema {
-                name: LIST_DIR,
-                description: format!("List a directory {inside}. Directories end with '/', symbolic links with '@'. At most 500 entries.").into(),
+            BuiltinTool::ReadFiles => Some(ToolSchema {
+                name: READ_FILES,
+                description: format!("Read up to 16 regular UTF-8 files {inside} in a single bounded call with numbered lines ('N | text') and a shared 64 KiB fair-share budget. Prefer this over multiple serial read_file calls when you already know several files or sections to inspect.").into(),
                 parameters: json!({
                     "type": "object",
-                    "properties": {"path": string(dir_path)},
+                    "properties": {
+                        "files": {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": read_file::MAX_BATCH_FILES,
+                            "description": "Up to 16 file requests to read in one bounded turn",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "path": string(file_path),
+                                    "offset": integer("First line to return, 1-based", 1),
+                                    "limit": integer("Maximum lines for this file; default 250, maximum 1000", 1),
+                                    "slices": {
+                                        "type": "array",
+                                        "minItems": 1,
+                                        "maxItems": read_file::MAX_SLICES,
+                                        "items": {
+                                            "type": "object",
+                                            "properties": {
+                                                "offset": integer("First line of slice, 1-based", 1),
+                                                "limit": integer("Maximum lines in this slice", 1)
+                                            },
+                                            "required": ["offset"],
+                                            "additionalProperties": false
+                                        }
+                                    }
+                                },
+                                "required": ["path"],
+                                "additionalProperties": false
+                            }
+                        },
+                        "max_bytes_per_file": integer("Optional per-file byte cap within the shared 64 KiB budget (1024..=65536)", 1024)
+                    },
+                    "required": ["files"],
+                    "additionalProperties": false
+                }),
+            }),
+            BuiltinTool::ReadPdf => Some(read_pdf::schema(host_paths)),
+            BuiltinTool::ListDir => Some(ToolSchema {
+                name: LIST_DIR,
+                description: format!("List a directory {inside}. Directories end with '/', symbolic links with '@'. Optionally pass `depth` (1..=4, honoring .gitignore when depth > 1) and `include_stats: true` for line/byte sizes. At most 500 entries.").into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "path": string(dir_path),
+                        "depth": {"type": "integer", "minimum": 1, "maximum": list_dir::MAX_DEPTH, "description": "Directory traversal depth; default 1, max 4"},
+                        "include_stats": {"type": "boolean", "description": "Include line and byte counts on regular files"}
+                    },
                     "additionalProperties": false
                 }),
             }),
@@ -698,6 +803,10 @@ struct RawArguments {
     offset: Option<u64>,
     limit: Option<u64>,
     slices: Option<Vec<read_file::RawReadSlice>>,
+    files: Option<Vec<read_file::RawBatchReadItem>>,
+    max_bytes_per_file: Option<u64>,
+    depth: Option<u64>,
+    include_stats: Option<bool>,
     pattern: Option<String>,
     glob: Option<String>,
     literal: Option<bool>,
@@ -771,6 +880,8 @@ pub(super) fn prepare_with_targets(
             );
         }
         BuiltinTool::InspectSource => return source_navigation::prepare(call),
+        BuiltinTool::InspectRepo => return repo_map::prepare(call),
+        BuiltinTool::ReadPdf => return read_pdf::prepare(call, host_paths),
         BuiltinTool::InspectBuildContext => return build_context::prepare(call),
         BuiltinTool::LookupSymbol => return symbol_lookup::prepare(call),
         BuiltinTool::Delegate if call.arguments.contains_key("local") => {
@@ -783,6 +894,7 @@ pub(super) fn prepare_with_targets(
             });
         }
         BuiltinTool::ReadFile
+        | BuiltinTool::ReadFiles
         | BuiltinTool::ListDir
         | BuiltinTool::FindFiles
         | BuiltinTool::SearchFiles
@@ -842,7 +954,13 @@ pub(super) fn prepare_with_targets(
         && raw.edits.is_none()
         && raw.content.is_none()
         && raw.overwrite.is_none();
-    let no_paging = raw.offset.is_none() && raw.limit.is_none() && raw.slices.is_none();
+    let no_paging = raw.offset.is_none()
+        && raw.limit.is_none()
+        && raw.slices.is_none()
+        && raw.files.is_none()
+        && raw.max_bytes_per_file.is_none()
+        && raw.depth.is_none()
+        && raw.include_stats.is_none();
     let no_command = raw.target.is_none()
         && raw.argv.is_none()
         && raw.diagnostics.is_none()
@@ -1006,7 +1124,14 @@ pub(super) fn prepare_with_targets(
             if path.is_empty() {
                 return Err("read_file needs a file path");
             }
-            only(no_search && no_write)?;
+            only(
+                no_search
+                    && no_write
+                    && raw.files.is_none()
+                    && raw.max_bytes_per_file.is_none()
+                    && raw.depth.is_none()
+                    && raw.include_stats.is_none(),
+            )?;
             let slices = match raw.slices {
                 None => None,
                 Some(raw_slices) => {
@@ -1031,14 +1156,94 @@ pub(super) fn prepare_with_targets(
                 slices,
             }
         }
+        BuiltinTool::ReadFiles => {
+            only(
+                path.is_empty()
+                    && raw.offset.is_none()
+                    && raw.limit.is_none()
+                    && raw.slices.is_none()
+                    && raw.depth.is_none()
+                    && raw.include_stats.is_none()
+                    && no_search
+                    && no_write,
+            )?;
+            let raw_files = raw.files.ok_or(INVALID)?;
+            if raw_files.is_empty() || raw_files.len() > read_file::MAX_BATCH_FILES {
+                return Err("files must contain between 1 and 16 entries");
+            }
+            let max_bytes_per_file = match raw.max_bytes_per_file {
+                None => None,
+                Some(n) if (1024..=read_file::MAX_BYTES as u64).contains(&n) => Some(n as usize),
+                Some(_) => return Err("max_bytes_per_file must be between 1024 and 65536"),
+            };
+            let mut items = Vec::with_capacity(raw_files.len());
+            for entry in raw_files {
+                let item_path = if host_paths && Path::new(&entry.path).is_absolute() {
+                    normalize_host_path(&entry.path)
+                        .ok_or("an absolute path must be spelled plainly, without `.` or `..`")?
+                } else {
+                    normalize_relative_path(&entry.path)
+                        .filter(|p| !p.is_empty())
+                        .ok_or("path must be relative to the working directory, without `..`")?
+                };
+                let slices = match entry.slices {
+                    None => None,
+                    Some(raw_slices) => {
+                        if entry.offset.is_some() || entry.limit.is_some() {
+                            return Err("use slices or offset/limit per file, not both");
+                        }
+                        if raw_slices.is_empty() || raw_slices.len() > read_file::MAX_SLICES {
+                            return Err("slices must contain between 1 and 16 line ranges");
+                        }
+                        let mut parsed = Vec::with_capacity(raw_slices.len());
+                        for s in raw_slices {
+                            let offset = small(Some(s.offset))?.ok_or(INVALID)?;
+                            let limit = small(s.limit)?;
+                            parsed.push(read_file::ReadSlice { offset, limit });
+                        }
+                        Some(parsed)
+                    }
+                };
+                items.push(read_file::BatchReadItem {
+                    path: item_path,
+                    offset: small(entry.offset)?,
+                    limit: small(entry.limit)?,
+                    slices,
+                });
+            }
+            Arguments::ReadBatch {
+                files: items,
+                max_bytes_per_file,
+            }
+        }
         BuiltinTool::ListDir => {
-            only(no_paging && no_search && no_write)?;
-            Arguments::List
+            only(
+                raw.offset.is_none()
+                    && raw.limit.is_none()
+                    && raw.slices.is_none()
+                    && raw.files.is_none()
+                    && raw.max_bytes_per_file.is_none()
+                    && no_search
+                    && no_write,
+            )?;
+            let depth = match raw.depth {
+                None => 1,
+                Some(n) if (1..=list_dir::MAX_DEPTH as u64).contains(&n) => n as usize,
+                Some(_) => return Err("depth must be between 1 and 4"),
+            };
+            Arguments::List {
+                depth,
+                include_stats: raw.include_stats.unwrap_or(false),
+            }
         }
         BuiltinTool::FindFiles => {
             only(
                 raw.offset.is_none()
                     && raw.slices.is_none()
+                    && raw.files.is_none()
+                    && raw.max_bytes_per_file.is_none()
+                    && raw.depth.is_none()
+                    && raw.include_stats.is_none()
                     && raw.glob.is_none()
                     && raw.literal.is_none()
                     && raw.ignore_case.is_none()
@@ -1108,7 +1313,15 @@ pub(super) fn prepare_with_targets(
             }
         }
         BuiltinTool::SearchFiles => {
-            only(raw.offset.is_none() && raw.slices.is_none() && no_write)?;
+            only(
+                raw.offset.is_none()
+                    && raw.slices.is_none()
+                    && raw.files.is_none()
+                    && raw.max_bytes_per_file.is_none()
+                    && raw.depth.is_none()
+                    && raw.include_stats.is_none()
+                    && no_write,
+            )?;
             let pattern = raw.pattern.ok_or(INVALID)?;
             if pattern.is_empty() || pattern.len() > 512 {
                 return Err("pattern must be 1 to 512 bytes");
@@ -1138,6 +1351,8 @@ pub(super) fn prepare_with_targets(
         | BuiltinTool::InspectSignal
         | BuiltinTool::InspectHardware
         | BuiltinTool::InspectSource
+        | BuiltinTool::InspectRepo
+        | BuiltinTool::ReadPdf
         | BuiltinTool::InspectBuildContext
         | BuiltinTool::LookupSymbol => {
             unreachable!("delegated above before RawArguments parsing")
@@ -1208,6 +1423,10 @@ pub(super) fn execute(
             content: source_navigation::run(workspace, &call.path, query, cancel)?,
             ..Default::default()
         }),
+        Arguments::RepoMap(query) => Ok(Executed {
+            content: repo_map::run(workspace, &call.path, query)?,
+            ..Default::default()
+        }),
         Arguments::BuildContext(query) => Ok(Executed {
             content: build_context::run(workspace, &call.path, query)?,
             ..Default::default()
@@ -1254,6 +1473,14 @@ pub(super) fn execute(
             content: workspace.scratch.run(op)?,
             ..Default::default()
         }),
+        Arguments::ReadPdf { operation } => {
+            let content = read_pdf::run(workspace, &call.path, operation)
+                .map_err(|message| ToolFailure { message, ran: None })?;
+            Ok(Executed {
+                content,
+                ..Default::default()
+            })
+        }
         Arguments::Skill { name, file } => load_skill::run(name, file, skills),
         Arguments::LocalDelegate(_) => Err("no service-bound local delegation profile".into()),
         Arguments::Delegate {
@@ -1440,9 +1667,31 @@ pub(super) fn execute(
                 skill: None,
             })
         }
-        Arguments::List => {
+        Arguments::ReadBatch {
+            files,
+            max_bytes_per_file,
+        } => {
+            let (content, lines) = read_file::run_batch(workspace, files, *max_bytes_per_file)?;
+            Ok(Executed {
+                detail: Some(ToolDetail::Read {
+                    offset: None,
+                    limit: None,
+                    lines,
+                }),
+                content,
+                write: None,
+                command: None,
+                delegation: None,
+                skill: None,
+            })
+        }
+        Arguments::List {
+            depth,
+            include_stats,
+        } => {
             let path = workspace.resolve(&call.path)?;
-            let content = list_dir::run(&path)?;
+            let content =
+                list_dir::run_with_options(workspace, &path, &call.path, *depth, *include_stats)?;
             Ok(Executed {
                 content,
                 write: None,
@@ -1592,7 +1841,10 @@ mod tests {
         );
         assert_eq!(
             ok(LIST_DIR, json!({"glob": "", "file": ""})).arguments,
-            Arguments::List
+            Arguments::List {
+                depth: 1,
+                include_stats: false,
+            }
         );
         assert_eq!(
             ok(LOAD_SKILL, json!({"name": "repo/review", "file": ""})).arguments,
@@ -1823,7 +2075,10 @@ mod tests {
             &PreparedCall {
                 tool: LIST_DIR,
                 path: path.into(),
-                arguments: Arguments::List,
+                arguments: Arguments::List {
+                    depth: 1,
+                    include_stats: false,
+                },
             },
             workspace,
         )
@@ -3195,7 +3450,12 @@ mod tests {
         for n in 0..510 {
             fs::write(root.join(format!("f{n:03}")), "").unwrap();
         }
-        let listing = list_dir::run(&root).unwrap();
+        let workspace = Workspace::open(
+            &root,
+            &crate::directories::Directories::single_root(root.join(".state")),
+        )
+        .unwrap();
+        let listing = list_dir::run_with_options(&workspace, &root, ".", 1, false).unwrap();
         let lines: Vec<_> = listing.lines().collect();
         assert_eq!(lines.len(), 501);
         assert_eq!(lines[0], "f000");
@@ -3660,6 +3920,539 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn read_files_batch_reads_fairly_handles_missing_and_exposes_policy_paths() {
+        let root = crate::fixture_directory::create_unique_fixture_directory("tools-read-files");
+        fs::write(root.join("a.txt"), "alpha1\nalpha2\nalpha3\n").unwrap();
+        // Create a large file (>40 KiB) so it would starve a small sibling without fair-share budgeting.
+        let large: String = (1..=1200)
+            .map(|n| format!("line-{n:04}: 0123456789abcdef0123456789abcdef\n"))
+            .collect();
+        fs::write(root.join("huge.txt"), &large).unwrap();
+        fs::write(root.join("b.txt"), "beta1\nbeta2\n").unwrap();
+        let workspace = Workspace::open(
+            &root,
+            &crate::directories::Directories::single_root(root.join(".state")),
+        )
+        .unwrap();
+
+        let prepared = prepare(&call(
+            "rf1",
+            READ_FILES,
+            json!({
+                "files": [
+                    {"path": "huge.txt", "limit": 1000},
+                    {"path": "a.txt", "offset": 2, "limit": 2},
+                    {"path": "missing.txt"},
+                    {"path": "b.txt"}
+                ]
+            }),
+        ))
+        .unwrap();
+        assert_eq!(
+            prepared.policy_paths(),
+            vec!["huge.txt", "a.txt", "missing.txt", "b.txt"]
+        );
+
+        let out = run_text(&prepared, &workspace).unwrap();
+        assert!(out.contains("=== huge.txt ==="), "expected huge.txt header");
+        assert!(
+            out.contains("[file output truncated to fit batch budget"),
+            "expected huge.txt to be fair-share truncated:\n{out}"
+        );
+        assert!(out.contains("=== a.txt ===\n[lines 2-3 of 3]\n2 | alpha2\n3 | alpha3"));
+        assert!(out.contains("=== missing.txt ===\n[error:"));
+        assert!(
+            out.contains("=== b.txt ===\n[lines 1-2 of 2]\n1 | beta1\n2 | beta2"),
+            "huge.txt must not starve b.txt:\n{out}"
+        );
+
+        // Reject empty and oversized batches (>16).
+        assert!(prepare(&call("rf-empty", READ_FILES, json!({"files": []}))).is_err());
+        let too_many: Vec<Value> = (0..17)
+            .map(|i| json!({"path": format!("f{i}.txt")}))
+            .collect();
+        assert!(prepare(&call("rf-max", READ_FILES, json!({"files": too_many}))).is_err());
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn list_dir_supports_depth_and_stats() {
+        let root = crate::fixture_directory::create_unique_fixture_directory("tools-list-depth");
+        fs::create_dir_all(root.join("src/nested/deep")).unwrap();
+        fs::create_dir_all(root.join("ignored_dir")).unwrap();
+        fs::write(root.join(".gitignore"), "ignored_dir/\n").unwrap();
+        fs::write(root.join("README.md"), "# Title\nline 2\nline 3\n").unwrap();
+        fs::write(root.join("src/lib.rs"), "pub fn a() {}\n").unwrap();
+        fs::write(root.join("src/nested/mod.rs"), "pub fn b() {}\n").unwrap();
+        fs::write(root.join("src/nested/deep/leaf.rs"), "pub fn c() {}\n").unwrap();
+        fs::write(root.join("ignored_dir/skip.txt"), "secret\n").unwrap();
+
+        let workspace = Workspace::open(
+            &root,
+            &crate::directories::Directories::single_root(root.join(".state")),
+        )
+        .unwrap();
+
+        // depth=1 with include_stats
+        let d1 = prepare(&call(
+            "ld1",
+            LIST_DIR,
+            json!({"path": ".", "depth": 1, "include_stats": true}),
+        ))
+        .unwrap();
+        let out1 = run_text(&d1, &workspace).unwrap();
+        assert!(out1.contains("README.md (3 lines, "), "got:\n{out1}");
+        assert!(out1.contains("src/"));
+        assert!(!out1.contains("src/lib.rs"));
+
+        // depth=2 with include_stats honors .gitignore and caps depth
+        let d2 = prepare(&call(
+            "ld2",
+            LIST_DIR,
+            json!({"path": ".", "depth": 2, "include_stats": true}),
+        ))
+        .unwrap();
+        let out2 = run_text(&d2, &workspace).unwrap();
+        assert!(out2.contains("src/lib.rs (1 line, "), "got:\n{out2}");
+        assert!(out2.contains("src/nested/"), "got:\n{out2}");
+        assert!(
+            !out2.contains("leaf.rs"),
+            "depth=2 must not show depth-4 leaf"
+        );
+        assert!(
+            !out2.contains("ignored_dir"),
+            "depth>1 must honor .gitignore"
+        );
+
+        // Invalid depth rejected
+        assert!(prepare(&call("ld-bad", LIST_DIR, json!({"depth": 0}))).is_err());
+        assert!(prepare(&call("ld-bad2", LIST_DIR, json!({"depth": 5}))).is_err());
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn inspect_source_supports_markdown_toml_and_yaml_outlines_and_read_symbol() {
+        let root = crate::fixture_directory::create_unique_fixture_directory("tools-doc-nav");
+        fs::write(
+            root.join("SPEC.md"),
+            "---\ntitle: Spec\n---\n# Architecture\n\n```sh\n# fake heading\n```\n\n## Policy Engine\n\nRules live here.\n\n## Runtime\n\nLoop lives here.\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n\n[dependencies]\nserde = \"=1.0.230\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("config.yaml"),
+            "version: 2\nmodes:\n  read:\n    allow: []\n  write:\n    allow: []\n",
+        )
+        .unwrap();
+        let workspace = Workspace::open(
+            &root,
+            &crate::directories::Directories::single_root(root.join(".state")),
+        )
+        .unwrap();
+
+        // Markdown outline ignores fenced # comment
+        let md_outline = prepare(&call(
+            "md1",
+            "inspect_source",
+            json!({"operation": "outline", "language": "markdown", "source": "SPEC.md"}),
+        ))
+        .unwrap();
+        let out: Value = serde_json::from_str(&run_text(&md_outline, &workspace).unwrap()).unwrap();
+        let names: Vec<&str> = out["declarations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| d["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["frontmatter", "Architecture", "Policy Engine", "Runtime"]
+        );
+
+        // Markdown read_symbol matches by slug
+        let md_sym = prepare(&call(
+            "md2",
+            "inspect_source",
+            json!({
+                "operation": "read_symbol",
+                "language": "markdown",
+                "source": "SPEC.md",
+                "symbol": "policy-engine"
+            }),
+        ))
+        .unwrap();
+        let sym: Value = serde_json::from_str(&run_text(&md_sym, &workspace).unwrap()).unwrap();
+        assert_eq!(sym["matches"].as_array().unwrap().len(), 1);
+        assert!(sym["matches"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Rules live here."));
+
+        // TOML read_symbol
+        let toml_sym = prepare(&call(
+            "tm1",
+            "inspect_source",
+            json!({
+                "operation": "read_symbol",
+                "language": "toml",
+                "source": "Cargo.toml",
+                "symbol": "dependencies"
+            }),
+        ))
+        .unwrap();
+        let tsym: Value = serde_json::from_str(&run_text(&toml_sym, &workspace).unwrap()).unwrap();
+        assert!(tsym["matches"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("serde = \"=1.0.230\""));
+
+        // YAML outline
+        let yaml_outline = prepare(&call(
+            "ym1",
+            "inspect_source",
+            json!({"operation": "outline", "language": "yaml", "source": "config.yaml"}),
+        ))
+        .unwrap();
+        let yout: Value =
+            serde_json::from_str(&run_text(&yaml_outline, &workspace).unwrap()).unwrap();
+        assert!(yout["declarations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["name"] == "modes"));
+
+        // trace_entry_point rejected on document languages
+        assert!(prepare(&call(
+            "md-trace",
+            "inspect_source",
+            json!({"operation": "trace_entry_point", "language": "markdown", "source": "SPEC.md"}),
+        ))
+        .is_err());
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    fn init_git_repo_with_commits(root: &std::path::Path) -> git2::Repository {
+        let repo = git2::Repository::init(root).unwrap();
+        let sig = git2::Signature::now("Test Author", "test@example.com").unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join("docs")).unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"demo-repo\"\nversion = \"0.2.0\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("README.md"),
+            "# Demo Repo\n\n## Overview\n\nHello.\n",
+        )
+        .unwrap();
+        fs::write(root.join("docs/SPEC.md"), "# Spec\n\n## Rules\n\nStrict.\n").unwrap();
+        fs::write(
+            root.join("src/lib.rs"),
+            "pub struct Engine;\n\npub fn run_engine() -> usize {\n    42\n}\n",
+        )
+        .unwrap();
+
+        let commit_all = |repo: &git2::Repository, message: &str| {
+            let mut idx = repo.index().unwrap();
+            idx.add_all(["*"].iter(), git2::IndexAddOption::DEFAULT, None)
+                .unwrap();
+            idx.write().unwrap();
+            let tree_id = idx.write_tree().unwrap();
+            let tree = repo.find_tree(tree_id).unwrap();
+            let parents: Vec<git2::Commit<'_>> = repo
+                .head()
+                .ok()
+                .and_then(|h| h.peel_to_commit().ok())
+                .into_iter()
+                .collect();
+            let parent_refs: Vec<&git2::Commit<'_>> = parents.iter().collect();
+            repo.commit(Some("HEAD"), &sig, &sig, message, &tree, &parent_refs)
+                .unwrap()
+        };
+
+        commit_all(&repo, "initial commit");
+
+        // Second commit touching only src/lib.rs
+        fs::write(
+            root.join("src/lib.rs"),
+            "pub struct Engine;\n\npub fn run_engine() -> usize {\n    99\n}\n",
+        )
+        .unwrap();
+        commit_all(&repo, "bump engine return value");
+        repo
+    }
+
+    #[test]
+    fn inspect_repo_returns_tree_manifests_docs_git_and_symbols() {
+        let root = crate::fixture_directory::create_unique_fixture_directory("tools-inspect-repo");
+        let repo_dir = root.join("repo");
+        fs::create_dir_all(&repo_dir).unwrap();
+        let _repo = init_git_repo_with_commits(&repo_dir);
+        // Make README.md dirty
+        fs::write(
+            repo_dir.join("README.md"),
+            "# Demo Repo\n\n## Overview\n\nUpdated.\n",
+        )
+        .unwrap();
+
+        let workspace = Workspace::open(
+            &repo_dir,
+            &crate::directories::Directories::single_root(root.join("state")),
+        )
+        .unwrap();
+
+        let prepared = prepare(&call(
+            "ir1",
+            INSPECT_REPO,
+            json!({"depth": 3, "include_docs": true, "include_git": true, "include_symbols": true}),
+        ))
+        .unwrap();
+        let out: Value = serde_json::from_str(&run_text(&prepared, &workspace).unwrap()).unwrap();
+        assert_eq!(out["path"], ".");
+        assert!(out["manifests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["path"] == "Cargo.toml" && m["summary"]["name"] == "demo-repo"));
+        assert!(out["docs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["path"] == "docs/SPEC.md"));
+        assert_eq!(out["git"]["dirty_entries"], 1);
+        assert_eq!(out["git"]["recent_commits"].as_array().unwrap().len(), 2);
+        assert!(out["symbols"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["path"] == "src/lib.rs"
+                && s["symbols"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|sym| sym == "fn run_engine")));
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn git_inspect_supports_multi_file_paths_diff_stat_show_file_history_and_blame() {
+        let root = crate::fixture_directory::create_unique_fixture_directory("tools-git-multi");
+        let repo_dir = root.join("repo");
+        fs::create_dir_all(&repo_dir).unwrap();
+        let _repo = init_git_repo_with_commits(&repo_dir);
+        // Modify README.md in working tree
+        fs::write(
+            repo_dir.join("README.md"),
+            "# Demo Repo\n\n## Overview\n\nDirty working tree.\n",
+        )
+        .unwrap();
+
+        let workspace = Workspace::open(
+            &repo_dir,
+            &crate::directories::Directories::single_root(root.join("state")),
+        )
+        .unwrap();
+
+        // 1. file_history across multiple paths exposes every path to policy
+        let fh = prepare(&call(
+            "g-fh",
+            GIT_INSPECT,
+            json!({"operation": "file_history", "paths": ["README.md", "src/lib.rs"]}),
+        ))
+        .unwrap();
+        assert_eq!(fh.policy_paths(), vec!["README.md", "src/lib.rs"]);
+        let fh_out: Value = serde_json::from_str(&run_text(&fh, &workspace).unwrap()).unwrap();
+        let files = fh_out["files"].as_array().unwrap();
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0]["path"], "README.md");
+        assert!(files[0]["status"].as_str().unwrap().contains("WT_MODIFIED"));
+        assert_eq!(files[0]["recent_commit_count"], 1);
+        assert_eq!(files[1]["path"], "src/lib.rs");
+        assert_eq!(files[1]["status"], "CLEAN");
+        assert_eq!(files[1]["recent_commit_count"], 2);
+        assert_eq!(
+            files[1]["last_commit"]["summary"],
+            "bump engine return value"
+        );
+
+        // 2. diff with base=HEAD~1, target=HEAD, stat_only=true
+        let diff_stat = prepare(&call(
+            "g-diff",
+            GIT_INSPECT,
+            json!({
+                "operation": "diff",
+                "base": "HEAD~1",
+                "target": "HEAD",
+                "stat_only": true,
+                "paths": ["src/lib.rs"]
+            }),
+        ))
+        .unwrap();
+        let diff_text = run_text(&diff_stat, &workspace).unwrap();
+        assert!(diff_text.contains("src/lib.rs"), "got:\n{diff_text}");
+        assert!(
+            !diff_text.contains("@@ "),
+            "stat_only must omit patch hunks"
+        );
+
+        // 3. show HEAD with stat_only=true
+        let show = prepare(&call(
+            "g-show",
+            GIT_INSPECT,
+            json!({"operation": "show", "rev": "HEAD", "stat_only": true}),
+        ))
+        .unwrap();
+        let show_text = run_text(&show, &workspace).unwrap();
+        assert!(show_text.contains("bump engine return value"));
+        assert!(show_text.contains("src/lib.rs"));
+
+        // 4. log with include_files=true filtered by paths[]
+        let log = prepare(&call(
+            "g-log",
+            GIT_INSPECT,
+            json!({
+                "operation": "log",
+                "paths": ["src/lib.rs"],
+                "include_files": true,
+                "count": 5
+            }),
+        ))
+        .unwrap();
+        let log_text = run_text(&log, &workspace).unwrap();
+        assert!(log_text.contains("bump engine return value"));
+        assert!(log_text.contains("  src/lib.rs"));
+
+        // 5. blame on a line slice
+        let blame = prepare(&call(
+            "g-blame",
+            GIT_INSPECT,
+            json!({"operation": "blame", "path": "src/lib.rs", "start_line": 1, "end_line": 5}),
+        ))
+        .unwrap();
+        let blame_text = run_text(&blame, &workspace).unwrap();
+        assert!(blame_text.contains("Test Author"), "got:\n{blame_text}");
+        assert!(
+            blame_text.contains("bump engine return value"),
+            "got:\n{blame_text}"
+        );
+
+        // Reject blame with >200 lines or path+paths conflict
+        assert!(prepare(&call(
+            "g-blame-big",
+            GIT_INSPECT,
+            json!({"operation": "blame", "path": "src/lib.rs", "start_line": 1, "end_line": 500}),
+        ))
+        .is_err());
+        // Combining path + paths exposes every path to policy; target without base is rejected
+        let combined = prepare(&call(
+            "g-combined",
+            GIT_INSPECT,
+            json!({"operation": "status", "path": "README.md", "paths": ["src/lib.rs"]}),
+        ))
+        .unwrap();
+        assert_eq!(combined.policy_paths(), vec!["README.md", "src/lib.rs"]);
+        assert!(prepare(&call(
+            "g-bad-diff",
+            GIT_INSPECT,
+            json!({"operation": "diff", "target": "HEAD"}),
+        ))
+        .is_err());
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn read_pdf_tool_inspects_reads_and_searches_workspace_pdf() {
+        let root = crate::fixture_directory::create_unique_fixture_directory("tools-read-pdf");
+        // Minimal valid 2-page PDF.
+        let mut pdf = Vec::new();
+        pdf.extend_from_slice(b"%PDF-1.4\n");
+        let off1 = pdf.len();
+        pdf.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+        let off2 = pdf.len();
+        pdf.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Count 2 /Kids [3 0 R 5 0 R] /Resources << /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >> >>\nendobj\n");
+        let off3 = pdf.len();
+        pdf.extend_from_slice(
+            b"3 0 obj\n<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>\nendobj\n",
+        );
+        let s1 = b"BT /F1 12 Tf 72 720 Td (Page One Summary) Tj ET";
+        let off4 = pdf.len();
+        pdf.extend_from_slice(format!("4 0 obj\n<< /Length {} >>\nstream\n", s1.len()).as_bytes());
+        pdf.extend_from_slice(s1);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n");
+        let off5 = pdf.len();
+        pdf.extend_from_slice(
+            b"5 0 obj\n<< /Type /Page /Parent 2 0 R /Contents 6 0 R >>\nendobj\n",
+        );
+        let s2 = b"BT /F1 12 Tf 72 720 Td (Register UART_CTRL at 0x4000) Tj ET";
+        let off6 = pdf.len();
+        pdf.extend_from_slice(format!("6 0 obj\n<< /Length {} >>\nstream\n", s2.len()).as_bytes());
+        pdf.extend_from_slice(s2);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n");
+        let xref = pdf.len();
+        pdf.extend_from_slice(
+            format!(
+                "xref\n0 7\n0000000000 65535 f \n{off1:010} 00000 n \n{off2:010} 00000 n \n{off3:010} 00000 n \n{off4:010} 00000 n \n{off5:010} 00000 n \n{off6:010} 00000 n \ntrailer\n<< /Size 7 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n"
+            )
+            .as_bytes(),
+        );
+        fs::create_dir_all(root.join("docs")).unwrap();
+        fs::write(root.join("docs/manual.pdf"), &pdf).unwrap();
+
+        let workspace = Workspace::open(
+            &root,
+            &crate::directories::Directories::single_root(root.join(".state")),
+        )
+        .unwrap();
+
+        let inspect = prepare(&call(
+            "pdf1",
+            READ_PDF,
+            json!({"path": "docs/manual.pdf", "operation": "inspect"}),
+        ))
+        .unwrap();
+        let meta: Value = serde_json::from_str(&run_text(&inspect, &workspace).unwrap()).unwrap();
+        assert_eq!(meta["pages"], 2);
+        assert!(meta["preview_page_1"]
+            .as_str()
+            .unwrap()
+            .contains("Page One Summary"));
+
+        let search = prepare(&call(
+            "pdf2",
+            READ_PDF,
+            json!({"path": "docs/manual.pdf", "operation": "search", "query": "UART_CTRL"}),
+        ))
+        .unwrap();
+        let hits: Value = serde_json::from_str(&run_text(&search, &workspace).unwrap()).unwrap();
+        assert_eq!(hits["matches"][0]["page"], 2);
+
+        let read_p2 = prepare(&call(
+            "pdf3",
+            READ_PDF,
+            json!({"path": "docs/manual.pdf", "pages": "2"}),
+        ))
+        .unwrap();
+        let body = run_text(&read_p2, &workspace).unwrap();
+        assert!(body.contains("--- Page 2 of 2 ---"));
+        assert!(body.contains("Register UART_CTRL at 0x4000"));
+
+        // Path traversal rejected
+        assert!(prepare(&call("pdf-esc", READ_PDF, json!({"path": "../etc/a.pdf"}))).is_err());
+
+        fs::remove_dir_all(root).unwrap();
     }
 }
 
