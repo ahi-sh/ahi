@@ -17,6 +17,9 @@ if [[ "${1:-}" == "--dry-run" ]]; then
   dry_run="--dry-run"
 fi
 
+# shellcheck source=scripts/python_runner.sh
+source "$(dirname "${BASH_SOURCE[0]}")/python_runner.sh"
+
 # Skipping a published member is only safe when the published crate is the
 # one in the tree; this fails before any upload when it is not.
 bash "$(dirname "${BASH_SOURCE[0]}")/check-published-members.sh"
@@ -55,16 +58,11 @@ publish_member() {
   fi
 }
 
-publish_member ahi-win32 crates/ahi-win32/Cargo.toml
-publish_member ahi-widgets crates/ahi-widgets/Cargo.toml
-publish_member ahi-unix crates/ahi-unix/Cargo.toml
-publish_member ahi-durable crates/ahi-durable/Cargo.toml
-publish_member ahi-policy crates/ahi-policy/Cargo.toml
-publish_member ahi-agent crates/ahi-agent/Cargo.toml
-publish_member ahi-tools-signal crates/ahi-tools-signal/Cargo.toml
-publish_member ahi-tools-hdl crates/ahi-tools-hdl/Cargo.toml
-publish_member ahi-ip crates/ahi-ip/Cargo.toml
-publish_member ahi-tools-ip crates/ahi-tools-ip/Cargo.toml
+# Derive publishable member crates in topological dependency order from Cargo.toml.
+while IFS=$'\t' read -r name _dir manifest _version; do
+  [[ -n "$name" ]] || continue
+  publish_member "$name" "$manifest"
+done < <(run_python --format tsv < "$(dirname "${BASH_SOURCE[0]}")/workspace_members.py")
 
 # shellcheck disable=SC2086
 cargo publish --verbose $dry_run --package ahi

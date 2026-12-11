@@ -36,6 +36,8 @@ mod structural_search;
 mod symbol_lookup;
 pub(crate) use plan_scratch::Scratch;
 mod diagnostics;
+#[cfg(any(feature = "tools-signal", feature = "tools-hdl"))]
+mod domain_adapter;
 mod find_files;
 mod helpers;
 mod list_dir;
@@ -64,6 +66,7 @@ pub(crate) use ahi_agent::ToolCall;
 
 use crate::tool_policy::{normalize_host_path, normalize_relative_path};
 use ahi_durable::ToolDetail;
+use ahi_policy::BuiltinTool;
 use std::path::Path;
 
 /// Numbered `N | text` pages; the numbers are what `edit_lines` addresses.
@@ -75,7 +78,9 @@ pub(crate) const SEARCH_CODE: &str = "search_code";
 pub(crate) const PREVIEW_REPLACEMENT: &str = "preview_replacement";
 pub(crate) const APPLY_REPLACEMENT: &str = "apply_replacement";
 pub(crate) const LOOKUP_SYMBOL: &str = "lookup_symbol";
+#[cfg(feature = "tools-signal")]
 pub(crate) const INSPECT_SIGNAL: &str = "inspect_signal";
+#[cfg(feature = "tools-hdl")]
 pub(crate) const INSPECT_HARDWARE: &str = "inspect_hardware";
 pub(crate) const EDIT_FILE: &str = "edit_file";
 /// Line-range hunks on one file, applied together or not at all.
@@ -337,13 +342,36 @@ impl PreparedCall {
     /// The narrowest useful session-grant prefix for this call: the parent
     /// directory of a file, or the directory listed or searched.
     pub(super) fn grant_prefix(&self) -> String {
-        match self.tool {
-            READ_FILE | EDIT_FILE | EDIT_LINES | WRITE_FILE => self
+        match BuiltinTool::parse(self.tool) {
+            Some(
+                BuiltinTool::ReadFile
+                | BuiltinTool::EditFile
+                | BuiltinTool::EditLines
+                | BuiltinTool::WriteFile
+                | BuiltinTool::InspectSignal
+                | BuiltinTool::InspectHardware,
+            ) => self
                 .path
                 .rsplit_once('/')
                 .map(|(parent, _)| parent.to_string())
                 .unwrap_or_default(),
-            _ => self.path.clone(),
+            Some(
+                BuiltinTool::ListDir
+                | BuiltinTool::FindFiles
+                | BuiltinTool::SearchFiles
+                | BuiltinTool::SearchCode
+                | BuiltinTool::PreviewReplacement
+                | BuiltinTool::ApplyReplacement
+                | BuiltinTool::LookupSymbol
+                | BuiltinTool::InspectSource
+                | BuiltinTool::InspectBuildContext
+                | BuiltinTool::GitInspect
+                | BuiltinTool::PlanScratch
+                | BuiltinTool::RunCommand
+                | BuiltinTool::Delegate
+                | BuiltinTool::LoadSkill,
+            )
+            | None => self.path.clone(),
         }
     }
 }
@@ -386,26 +414,30 @@ pub(super) fn schemas(
     } else {
         "Directory relative to the working directory; defaults to '.'"
     };
-    BUILTIN
-        .iter()
-        .filter(|name| enabled.iter().any(|tool| tool == *name))
-        .filter_map(|name| match *name {
-            "inspect_build_context" => Some(build_context::schema()),
-            "inspect_source" => Some(source_navigation::schema()),
-            "git_inspect" => Some(git_inspect::schema()),
-            "plan_scratch" => Some(plan_scratch::schema()),
-            SEARCH_CODE | PREVIEW_REPLACEMENT | APPLY_REPLACEMENT => {
-                Some(code_search::schema(name, dir_path))
+    // When optional domain features are disabled, their arms return `None`.
+    #[allow(clippy::unnecessary_filter_map)]
+    BuiltinTool::ALL
+        .into_iter()
+        .filter(|builtin| enabled.iter().any(|tool| tool == builtin.as_str()))
+        .filter_map(|builtin| match builtin {
+            BuiltinTool::InspectBuildContext => Some(build_context::schema()),
+            BuiltinTool::InspectSource => Some(source_navigation::schema()),
+            BuiltinTool::GitInspect => Some(git_inspect::schema()),
+            BuiltinTool::PlanScratch => Some(plan_scratch::schema()),
+            BuiltinTool::SearchCode
+            | BuiltinTool::PreviewReplacement
+            | BuiltinTool::ApplyReplacement => {
+                Some(code_search::schema(builtin.as_str(), dir_path))
             }
             #[cfg(feature = "tools-signal")]
-            INSPECT_SIGNAL => Some(signal::schema()),
+            BuiltinTool::InspectSignal => Some(signal::schema()),
             #[cfg(not(feature = "tools-signal"))]
-            INSPECT_SIGNAL => None,
+            BuiltinTool::InspectSignal => None,
             #[cfg(feature = "tools-hdl")]
-            INSPECT_HARDWARE => Some(hardware::schema()),
+            BuiltinTool::InspectHardware => Some(hardware::schema()),
             #[cfg(not(feature = "tools-hdl"))]
-            INSPECT_HARDWARE => None,
-            LOOKUP_SYMBOL => Some(ToolSchema {
+            BuiltinTool::InspectHardware => None,
+            BuiltinTool::LookupSymbol => Some(ToolSchema {
                 name: LOOKUP_SYMBOL,
                 description: "Resolve a source position to a declaration or its references with a language-specific analyzer. Scope C/C++ to a compilation database entry and HDL to a selected Verilator index.".into(),
                 parameters: json!({"type":"object","properties":{
@@ -422,7 +454,7 @@ pub(super) fn schemas(
                     "limit":{"type":"integer","minimum":1,"maximum":100}
                 },"required":["file","operation","line","column"],"additionalProperties":false}),
             }),
-            LOAD_SKILL => Some(ToolSchema {
+            BuiltinTool::LoadSkill => Some(ToolSchema {
                 name: LOAD_SKILL,
                 description: skill_description(skills).into(),
                 parameters: json!({
@@ -435,7 +467,7 @@ pub(super) fn schemas(
                     "additionalProperties": false
                 }),
             }),
-            READ_FILE => Some(ToolSchema {
+            BuiltinTool::ReadFile => Some(ToolSchema {
                 name: READ_FILE,
                 description: format!("Read a regular UTF-8 file {inside} as numbered lines ('N | text'). Each 64 KiB page includes its header and, when more lines remain, the next offset. The default is 250 lines per page, with a maximum of 1000. Optionally pass `slices` (up to 16 `{{offset, limit}}` ranges, mutually exclusive with top-level `offset`/`limit`) to fetch several disjoint regions in one call. If a single line cannot fit, skip it with a later offset.").into(),
                 parameters: json!({
@@ -464,7 +496,7 @@ pub(super) fn schemas(
                     "additionalProperties": false
                 }),
             }),
-            LIST_DIR => Some(ToolSchema {
+            BuiltinTool::ListDir => Some(ToolSchema {
                 name: LIST_DIR,
                 description: format!("List a directory {inside}. Directories end with '/', symbolic links with '@'. At most 500 entries.").into(),
                 parameters: json!({
@@ -473,7 +505,7 @@ pub(super) fn schemas(
                     "additionalProperties": false
                 }),
             }),
-            FIND_FILES => Some(ToolSchema {
+            BuiltinTool::FindFiles => Some(ToolSchema {
                 name: FIND_FILES,
                 description: "Find files under a directory by glob. A pattern without '/' matches names at any depth ('*.rs'); with '/' it matches paths below the directory ('src/**/*.rs'). Honors .gitignore; never follows symbolic links. Sorted; default 200 results, maximum 1000.".into(),
                 parameters: json!({
@@ -487,7 +519,7 @@ pub(super) fn schemas(
                     "additionalProperties": false
                 }),
             }),
-            SEARCH_FILES => Some(ToolSchema {
+            BuiltinTool::SearchFiles => Some(ToolSchema {
                 name: SEARCH_FILES,
                 description: "Search text files under a directory for a regular expression (Rust syntax) or a literal string. Returns 'path:line:text' with files sorted and lines ascending; with context_lines, surrounding lines follow as 'path:line-text' and '--' separates distant groups. Paths containing colons, quotes or control characters are JSON-quoted; use the decoded path with other tools. Binary files and .gitignore'd paths are skipped. Default 100 matches, maximum 500, output capped at 64 KiB.".into(),
                 parameters: json!({
@@ -505,7 +537,7 @@ pub(super) fn schemas(
                     "additionalProperties": false
                 }),
             }),
-            EDIT_FILE => Some(ToolSchema {
+            BuiltinTool::EditFile => Some(ToolSchema {
                 name: EDIT_FILE,
                 description: format!("Replace text in a UTF-8 file {inside}. old must occur exactly once (include enough surrounding lines to make it unique) unless replace_all is true. Exact match: no whitespace normalization. Reports the occurrence count when old is absent or ambiguous without changing the file.").into(),
                 parameters: json!({
@@ -520,7 +552,7 @@ pub(super) fn schemas(
                     "additionalProperties": false
                 }),
             }),
-            EDIT_LINES => Some(ToolSchema {
+            BuiltinTool::EditLines => Some(ToolSchema {
                 name: EDIT_LINES,
                 description: format!("Replace whole lines of a UTF-8 file {inside} by 1-based line number in one atomic edit of 1 to 64 non-overlapping hunks. Each hunk replaces lines start_line through end_line (inclusive; end_line defaults to start_line) with new, whose lines may be fewer, more, or none (an empty new deletes the range). To insert, replace a neighbouring line with itself plus the new lines. Line numbers address the file as it is now, so take them from a fresh result and do not reuse numbers after another edit. Returns counts and old and new line ranges. A deletion's empty new range is anchored at the preceding line. Existing line endings and the file's final newline state are preserved.").into(),
                 parameters: json!({
@@ -548,7 +580,7 @@ pub(super) fn schemas(
                     "additionalProperties": false
                 }),
             }),
-            WRITE_FILE => Some(ToolSchema {
+            BuiltinTool::WriteFile => Some(ToolSchema {
                 name: WRITE_FILE,
                 description: format!("Create a UTF-8 file {inside} with the given content. Fails if the file exists unless overwrite is true; with overwrite the file must already exist. Parent directories must exist. Prefer edit_file for changes to an existing file.").into(),
                 parameters: json!({
@@ -562,7 +594,7 @@ pub(super) fn schemas(
                     "additionalProperties": false
                 }),
             }),
-            DELEGATE => Some(ToolSchema {
+            BuiltinTool::Delegate => Some(ToolSchema {
                 name: DELEGATE,
                 description: "Hand a task to a worker named by label and wait for its answer. The worker is another ahi on a host the operator configured; policy approves labels. Returns the worker's answer, its status, and whether it changed anything (effects: none, some, or unknown). Pass the returned task id to continue the same worker conversation.".into(),
                 parameters: json!({
@@ -577,7 +609,7 @@ pub(super) fn schemas(
                     "additionalProperties": false
                 }),
             }),
-            RUN_COMMAND => {
+            BuiltinTool::RunCommand => {
                 let mut description = String::from("Run a program in a workspace directory. Returns the exit code, stdout and stderr (32 KiB per stream). Default timeout 120 s, maximum 600.");
                 let mut properties = json!({
                     "path": string("Working directory relative to the workspace; defaults to '.'"),
@@ -619,7 +651,6 @@ pub(super) fn schemas(
                     },
                 })
             }
-            _ => None,
         })
         .collect()
 }
@@ -713,52 +744,54 @@ pub(super) fn prepare_with_targets(
     host_paths: bool,
     targets: &ssh_target::Targets,
 ) -> Result<PreparedCall, &'static str> {
-    let tool = BUILTIN
-        .into_iter()
-        .find(|name| *name == call.name)
-        .ok_or("unknown tool")?;
-    if tool == "git_inspect" {
-        return git_inspect::prepare(call);
-    }
-    if tool == "plan_scratch" {
-        return plan_scratch::prepare(call);
-    }
-    if matches!(tool, SEARCH_CODE | PREVIEW_REPLACEMENT | APPLY_REPLACEMENT) {
-        return code_search::prepare(call, tool, host_paths);
-    }
-    if tool == INSPECT_SIGNAL {
-        #[cfg(feature = "tools-signal")]
-        return signal::prepare(call);
-        #[cfg(not(feature = "tools-signal"))]
-        return Err(
-            "tool `inspect_signal` is not enabled in this build (enable Cargo feature `tools-signal`)",
-        );
-    }
-    if tool == INSPECT_HARDWARE {
-        #[cfg(feature = "tools-hdl")]
-        return hardware::prepare(call);
-        #[cfg(not(feature = "tools-hdl"))]
-        return Err(
-            "tool `inspect_hardware` is not enabled in this build (enable Cargo feature `tools-hdl`)",
-        );
-    }
-    if tool == "inspect_source" {
-        return source_navigation::prepare(call);
-    }
-    if tool == "inspect_build_context" {
-        return build_context::prepare(call);
-    }
-    if tool == LOOKUP_SYMBOL {
-        return symbol_lookup::prepare(call);
-    }
-    if tool == DELEGATE && call.arguments.contains_key("local") {
-        return Ok(PreparedCall {
-            tool,
-            path: String::new(),
-            arguments: Arguments::LocalDelegate(crate::delegation::local::Task::parse(
-                Value::Object(call.arguments.clone()),
-            )?),
-        });
+    let builtin = BuiltinTool::parse(&call.name).ok_or("unknown tool")?;
+    let tool = builtin.as_str();
+    match builtin {
+        BuiltinTool::GitInspect => return git_inspect::prepare(call),
+        BuiltinTool::PlanScratch => return plan_scratch::prepare(call),
+        BuiltinTool::SearchCode
+        | BuiltinTool::PreviewReplacement
+        | BuiltinTool::ApplyReplacement => {
+            return code_search::prepare(call, tool, host_paths);
+        }
+        BuiltinTool::InspectSignal => {
+            #[cfg(feature = "tools-signal")]
+            return signal::prepare(call);
+            #[cfg(not(feature = "tools-signal"))]
+            return Err(
+                "tool `inspect_signal` is not enabled in this build (enable Cargo feature `tools-signal`)",
+            );
+        }
+        BuiltinTool::InspectHardware => {
+            #[cfg(feature = "tools-hdl")]
+            return hardware::prepare(call);
+            #[cfg(not(feature = "tools-hdl"))]
+            return Err(
+                "tool `inspect_hardware` is not enabled in this build (enable Cargo feature `tools-hdl`)",
+            );
+        }
+        BuiltinTool::InspectSource => return source_navigation::prepare(call),
+        BuiltinTool::InspectBuildContext => return build_context::prepare(call),
+        BuiltinTool::LookupSymbol => return symbol_lookup::prepare(call),
+        BuiltinTool::Delegate if call.arguments.contains_key("local") => {
+            return Ok(PreparedCall {
+                tool,
+                path: String::new(),
+                arguments: Arguments::LocalDelegate(crate::delegation::local::Task::parse(
+                    Value::Object(call.arguments.clone()),
+                )?),
+            });
+        }
+        BuiltinTool::ReadFile
+        | BuiltinTool::ListDir
+        | BuiltinTool::FindFiles
+        | BuiltinTool::SearchFiles
+        | BuiltinTool::EditFile
+        | BuiltinTool::EditLines
+        | BuiltinTool::WriteFile
+        | BuiltinTool::RunCommand
+        | BuiltinTool::Delegate
+        | BuiltinTool::LoadSkill => {}
     }
     let raw: RawArguments =
         serde_json::from_value(Value::Object(call.arguments.clone())).map_err(|_| INVALID)?;
@@ -824,8 +857,8 @@ pub(super) fn prepare_with_targets(
     if tool != DELEGATE {
         only(no_delegate)?;
     }
-    let arguments = match tool {
-        LOAD_SKILL => {
+    let arguments = match builtin {
+        BuiltinTool::LoadSkill => {
             only(
                 path.is_empty()
                     && no_paging
@@ -858,7 +891,7 @@ pub(super) fn prepare_with_targets(
                 file,
             }
         }
-        DELEGATE => {
+        BuiltinTool::Delegate => {
             only(path.is_empty() && no_paging && no_search && no_write)?;
             let worker = raw.worker.ok_or(INVALID)?;
             if !crate::util::rule_id::valid_rule_id(&worker) {
@@ -888,7 +921,7 @@ pub(super) fn prepare_with_targets(
                 timeout_secs,
             }
         }
-        RUN_COMMAND => {
+        BuiltinTool::RunCommand => {
             only(no_paging && no_search && no_write)?;
             // Models sometimes fill every optional schema field with empty
             // placeholders. Only meaningful values select a command form;
@@ -969,7 +1002,7 @@ pub(super) fn prepare_with_targets(
                 }
             }
         }
-        READ_FILE => {
+        BuiltinTool::ReadFile => {
             if path.is_empty() {
                 return Err("read_file needs a file path");
             }
@@ -998,11 +1031,11 @@ pub(super) fn prepare_with_targets(
                 slices,
             }
         }
-        LIST_DIR => {
+        BuiltinTool::ListDir => {
             only(no_paging && no_search && no_write)?;
             Arguments::List
         }
-        FIND_FILES => {
+        BuiltinTool::FindFiles => {
             only(
                 raw.offset.is_none()
                     && raw.slices.is_none()
@@ -1019,7 +1052,7 @@ pub(super) fn prepare_with_targets(
                 limit: small(raw.limit)?.unwrap_or(find_files::DEFAULT_LIMIT),
             }
         }
-        EDIT_FILE | EDIT_LINES | WRITE_FILE => {
+        BuiltinTool::EditFile | BuiltinTool::EditLines | BuiltinTool::WriteFile => {
             if path.is_empty() {
                 return Err("a file path is required");
             }
@@ -1074,7 +1107,7 @@ pub(super) fn prepare_with_targets(
                 }
             }
         }
-        _ => {
+        BuiltinTool::SearchFiles => {
             only(raw.offset.is_none() && raw.slices.is_none() && no_write)?;
             let pattern = raw.pattern.ok_or(INVALID)?;
             if pattern.is_empty() || pattern.len() > 512 {
@@ -1096,6 +1129,18 @@ pub(super) fn prepare_with_targets(
                 limit: small(raw.limit)?.unwrap_or(search_files::DEFAULT_LIMIT),
                 context,
             }
+        }
+        BuiltinTool::GitInspect
+        | BuiltinTool::PlanScratch
+        | BuiltinTool::SearchCode
+        | BuiltinTool::PreviewReplacement
+        | BuiltinTool::ApplyReplacement
+        | BuiltinTool::InspectSignal
+        | BuiltinTool::InspectHardware
+        | BuiltinTool::InspectSource
+        | BuiltinTool::InspectBuildContext
+        | BuiltinTool::LookupSymbol => {
+            unreachable!("delegated above before RawArguments parsing")
         }
     };
     Ok(PreparedCall {
@@ -3571,6 +3616,50 @@ mod tests {
         assert!(emit["content"].as_str().unwrap().contains("rtl/dsp_pkg.sv"));
 
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn every_builtin_tool_has_explicit_schema_or_feature_fail_closed() {
+        let all_names: Vec<String> = BuiltinTool::ALL
+            .into_iter()
+            .map(|t| t.as_str().to_owned())
+            .collect();
+        let advertised = schemas(
+            &all_names,
+            &[],
+            &crate::tool_policy::CommandCatalog {
+                argv: true,
+                ssh_targets: vec![],
+                scripts: std::collections::BTreeMap::new(),
+            },
+            false,
+        );
+        for builtin in BuiltinTool::ALL {
+            let name = builtin.as_str();
+            let compiled_in = match builtin {
+                BuiltinTool::InspectSignal => cfg!(feature = "tools-signal"),
+                BuiltinTool::InspectHardware => cfg!(feature = "tools-hdl"),
+                _ => true,
+            };
+            let found = advertised.iter().find(|s| s.name == name);
+            if compiled_in {
+                let schema = found.unwrap_or_else(|| {
+                    panic!("compiled-in BuiltinTool `{name}` missing from schemas()")
+                });
+                assert!(!schema.description.trim().is_empty(), "{name} description");
+                assert_eq!(schema.parameters["type"], "object", "{name} schema object");
+            } else {
+                assert!(
+                    found.is_none(),
+                    "feature-disabled BuiltinTool `{name}` must not advertise a schema"
+                );
+                let err = prepare(&call("fc", name, json!({}))).unwrap_err();
+                assert!(
+                    err.contains("not enabled in this build"),
+                    "feature-disabled `{name}` returned unexpected error: {err}"
+                );
+            }
+        }
     }
 }
 

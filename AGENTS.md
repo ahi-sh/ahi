@@ -16,6 +16,8 @@
 - `crates/ahi-unix`, `crates/ahi-win32` — the workspace's **only** `unsafe` code; zero external dependencies, every `unsafe` block carries a `SAFETY:` comment.
 - `tests/` — integration, golden, and architectural boundary (`tests/architecture.rs`) suites.
 - `docs/MODULE_STRUCTURE.md` — target module architecture and the 10 Dependency Rules (issue #98).
+- `docs/TOOLS_AND_IP_ARCHITECTURE.md` — architecture spec for domain tools (`ahi-tools-*`) and the `ahi-ip` core manager.
+- `docs/PACKAGE_AUTHORING_GUIDE.md` — decision rule, compiler/CI invariants, and step-by-step recipe for adding new tool or workflow packages.
 
 ## Canonical Verification Commands
 

@@ -1,0 +1,43 @@
+{
+  "creator": "Yosys 0.48 (golden fixture)",
+  "modules": {
+    "modem_cdc": {
+      "attributes": { "top": "00000000000000000000000000000001" },
+      "parameter_default_values": { "DATA_W": "16", "SYNC_STAGES": "2" },
+      "ports": {
+        "clk_adc": { "direction": "input", "bits": [2] },
+        "clk_sys": { "direction": "input", "bits": [3] },
+        "rst_n":   { "direction": "input", "bits": [4] },
+        "adc_in":  { "direction": "input", "bits": [5] },
+        "sys_out": { "direction": "output", "bits": [9] }
+      },
+      "netnames": {
+        "raw_bus":   { "bits": [6] },
+        "flag_sync": { "bits": [7] },
+        "meta_q":    { "bits": [8] }
+      },
+      "cells": {
+        "adc_reg": {
+          "type": "$adff",
+          "port_directions": { "CLK": "input", "ARST": "input", "D": "input", "Q": "output" },
+          "connections": { "CLK": [2], "ARST": [4], "D": [5], "Q": [6] }
+        },
+        "adc_flag": {
+          "type": "$dff",
+          "port_directions": { "CLK": "input", "D": "input", "Q": "output" },
+          "connections": { "CLK": [2], "D": [5], "Q": [7] }
+        },
+        "cdc_sync_stage1": {
+          "type": "$dff",
+          "port_directions": { "CLK": "input", "D": "input", "Q": "output" },
+          "connections": { "CLK": [3], "D": [7], "Q": [8] }
+        },
+        "sys_unsafe_capture": {
+          "type": "$dff",
+          "port_directions": { "CLK": "input", "D": "input", "Q": "output" },
+          "connections": { "CLK": [3], "D": [6], "Q": [9] }
+        }
+      }
+    }
+  }
+}

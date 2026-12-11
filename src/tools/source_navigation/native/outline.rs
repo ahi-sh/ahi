@@ -1,3 +1,4 @@
+use super::super::OutlineDeclaration;
 use crate::tools::native_symbols::Node;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -10,7 +11,7 @@ pub(super) fn declarations(
     source: &str,
     reported: &str,
     symbol: Option<&str>,
-) -> (Vec<Value>, Vec<Value>) {
+) -> (Vec<OutlineDeclaration>, Vec<Value>) {
     let mut starts = vec![0];
     starts.extend(
         text.iter()
@@ -40,7 +41,7 @@ struct Outline<'a> {
     current: Option<&'a str>,
     contexts: HashMap<String, String>,
     starts: Vec<usize>,
-    declarations: Vec<Value>,
+    declarations: Vec<OutlineDeclaration>,
     definitions: Vec<Value>,
     symbol: &'a str,
 }
@@ -98,7 +99,15 @@ impl Outline<'_> {
         {
             if !node.is_implicit {
                 if self.symbol.is_empty() {
-                    self.declarations.push(json!({"kind":kind,"name":name,"parent":parent,"path":self.reported_source,"start_line":start,"end_line":end}));
+                    self.declarations.push(OutlineDeclaration {
+                        kind: kind.to_owned(),
+                        name: name.clone(),
+                        parent: parent.map(str::to_owned),
+                        module: None,
+                        path: self.reported_source.to_owned(),
+                        start_line: start,
+                        end_line: end,
+                    });
                 }
                 if kind == "function"
                     && node.storage_class.as_deref() != Some("static")

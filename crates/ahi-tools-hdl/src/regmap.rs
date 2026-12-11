@@ -248,6 +248,8 @@ fn parse_svd_xml(xml: &str) -> Result<Vec<RegisterDef>, HdlError> {
     // Active builders
     let mut periph_name = String::new();
     let mut periph_base = 0u64;
+    let mut periph_derived_from: Option<String> = None;
+    let mut derived_periphs: Vec<(String, u64, String)> = Vec::new();
     let mut in_register = false;
     let mut reg_name = String::new();
     let mut reg_offset = 0u64;
@@ -271,6 +273,12 @@ fn parse_svd_xml(xml: &str) -> Result<Vec<RegisterDef>, HdlError> {
                 if tag == "peripheral" {
                     periph_name.clear();
                     periph_base = 0;
+                    periph_derived_from = None;
+                    for attr in e.attributes().flatten() {
+                        if attr.key.as_ref() == "derivedFrom" && !attr.value.is_empty() {
+                            periph_derived_from = Some(attr.value.into_owned());
+                        }
+                    }
                 } else if tag == "register" {
                     in_register = true;
                     reg_name.clear();
@@ -399,6 +407,12 @@ fn parse_svd_xml(xml: &str) -> Result<Vec<RegisterDef>, HdlError> {
                         });
                     }
                     in_register = false;
+                } else if tag == "peripheral" {
+                    if let Some(base_periph) = periph_derived_from.take() {
+                        if !periph_name.is_empty() {
+                            derived_periphs.push((periph_name.clone(), periph_base, base_periph));
+                        }
+                    }
                 }
                 stack.pop();
             }
@@ -407,6 +421,28 @@ fn parse_svd_xml(xml: &str) -> Result<Vec<RegisterDef>, HdlError> {
             _ => {}
         }
         buf.clear();
+    }
+
+    // Resolve `<peripheral derivedFrom="BASE">` inheritance (single pass in order).
+    for (child_name, child_base, parent_name) in derived_periphs {
+        let existing_names: std::collections::BTreeSet<String> = regs
+            .iter()
+            .filter(|r| r.peripheral == child_name)
+            .map(|r| r.name.clone())
+            .collect();
+        let inherited: Vec<RegisterDef> = regs
+            .iter()
+            .filter(|r| r.peripheral == parent_name && !existing_names.contains(&r.name))
+            .map(|r| {
+                let mut cloned = r.clone();
+                let addr = child_base.wrapping_add(cloned.offset);
+                cloned.peripheral = child_name.clone();
+                cloned.base_address = child_base;
+                cloned.address_hex = format!("0x{addr:08x}");
+                cloned
+            })
+            .collect();
+        regs.extend(inherited);
     }
 
     Ok(regs)

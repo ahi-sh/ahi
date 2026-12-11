@@ -175,9 +175,12 @@ pub fn compare_golden(
     }
     let max_lag = max_lag.min(4096);
 
-    // Choose the lag maximizing |cross-correlation| (with 0 preferred on ties).
+    // Choose the lag maximizing in-phase real cross-correlation Re(sum g * conj(c))
+    // across the overlapping region (preferring smaller |lag| on ties). Using the
+    // unnormalized in-phase inner product prevents short-overlap coincidences and
+    // 90/180-degree phase rotations from outscoring the true alignment.
     let mut best_lag: isize = 0;
-    let mut best_score = -1.0_f64;
+    let mut best_score = f64::NEG_INFINITY;
     let max_lag_i = max_lag as isize;
     for lag in -max_lag_i..=max_lag_i {
         let (g_start, c_start, len) = overlap(golden.len(), candidate.len(), lag);
@@ -187,31 +190,18 @@ pub fn compare_golden(
         // Bound the correlation scan for huge arrays while still being exact on typical buffers.
         let step_len = len.min(65_536);
         let mut acc_re = 0.0_f64;
-        let mut acc_im = 0.0_f64;
-        let mut g_pow = 0.0_f64;
-        let mut c_pow = 0.0_f64;
         for i in 0..step_len {
             let g = golden[g_start + i];
             let c = candidate[c_start + i];
             if !g.is_finite() || !c.is_finite() {
                 continue;
             }
-            let prod = g * c.conj();
-            acc_re += prod.re;
-            acc_im += prod.im;
-            g_pow += g.norm_sq();
-            c_pow += c.norm_sq();
+            acc_re += g.re * c.re + g.im * c.im;
         }
-        let denom = (g_pow * c_pow).sqrt();
-        let score = if denom > 0.0 {
-            (acc_re * acc_re + acc_im * acc_im).sqrt() / denom
-        } else {
-            0.0
-        };
-        if score > best_score + 1e-12
-            || ((score - best_score).abs() <= 1e-12 && lag.abs() < best_lag.abs())
+        if acc_re > best_score + 1e-12
+            || ((acc_re - best_score).abs() <= 1e-12 && lag.abs() < best_lag.abs())
         {
-            best_score = score;
+            best_score = acc_re;
             best_lag = lag;
         }
     }

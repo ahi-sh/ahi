@@ -1,7 +1,6 @@
 //! Thin workspace-confined adapter exposing `ahi-tools-signal` as the
 //! `inspect_signal` builtin tool (behind Cargo feature `tools-signal`).
 
-use std::io::Read;
 use std::path::Path;
 
 use ahi_tools_signal::{
@@ -12,12 +11,11 @@ use ahi_tools_signal::{
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use super::domain_adapter::{read_bounded_bytes, serialize_bounded_json};
 use super::helpers::Workspace;
 use super::{
     normalize_relative_path, Arguments, PreparedCall, ToolCall, ToolSchema, INSPECT_SIGNAL, INVALID,
 };
-
-const MAX_SIGNAL_FILE_BYTES: u64 = 32 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -172,20 +170,8 @@ pub(super) fn prepare(call: &ToolCall) -> Result<PreparedCall, &'static str> {
     })
 }
 
-fn read_bounded(workspace: &Workspace, rel_path: &str) -> Result<Vec<u8>, String> {
-    let open = workspace.open_read(rel_path).map_err(str::to_owned)?;
-    if open.size > MAX_SIGNAL_FILE_BYTES {
-        return Err("signal file exceeds the 32 MiB size limit".to_owned());
-    }
-    let mut bytes = Vec::with_capacity(open.size as usize);
-    open.file
-        .take(MAX_SIGNAL_FILE_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| "cannot read signal file".to_owned())?;
-    if bytes.len() as u64 > MAX_SIGNAL_FILE_BYTES {
-        return Err("signal file exceeds the 32 MiB size limit".to_owned());
-    }
-    Ok(bytes)
+fn read_signal(workspace: &Workspace, rel_path: &str) -> Result<Vec<u8>, String> {
+    read_bounded_bytes(workspace, rel_path, "signal file")
 }
 
 fn resolve_format(
@@ -209,7 +195,7 @@ fn resolve_format(
 pub(super) fn run(workspace: &Workspace, path: &str, query: &Query) -> Result<String, String> {
     let value: Value = match query.operation {
         Operation::Stats => {
-            let bytes = read_bounded(workspace, path)?;
+            let bytes = read_signal(workspace, path)?;
             let fmt = resolve_format(path, query.format)?;
             let series =
                 parse_capture(&bytes, fmt, query.hex_options).map_err(|e| e.to_string())?;
@@ -221,8 +207,8 @@ pub(super) fn run(workspace: &Workspace, path: &str, query: &Query) -> Result<St
                 .candidate_path
                 .as_deref()
                 .ok_or_else(|| "missing candidate_path".to_owned())?;
-            let g_bytes = read_bounded(workspace, path)?;
-            let c_bytes = read_bounded(workspace, cand_path)?;
+            let g_bytes = read_signal(workspace, path)?;
+            let c_bytes = read_signal(workspace, cand_path)?;
             let g_fmt = resolve_format(path, query.format)?;
             let c_fmt = resolve_format(cand_path, query.candidate_format.or(query.format))?;
             let golden =
@@ -242,7 +228,7 @@ pub(super) fn run(workspace: &Workspace, path: &str, query: &Query) -> Result<St
             let fs = query
                 .sample_rate_hz
                 .ok_or_else(|| "missing sample_rate_hz".to_owned())?;
-            let bytes = read_bounded(workspace, path)?;
+            let bytes = read_signal(workspace, path)?;
             let fmt = resolve_format(path, query.format)?;
             let series =
                 parse_capture(&bytes, fmt, query.hex_options).map_err(|e| e.to_string())?;
@@ -259,7 +245,7 @@ pub(super) fn run(workspace: &Workspace, path: &str, query: &Query) -> Result<St
             serde_json::to_value(report).map_err(|e| e.to_string())?
         }
         Operation::PcapSummary => {
-            let bytes = read_bounded(workspace, path)?;
+            let bytes = read_signal(workspace, path)?;
             let summary =
                 pcap_summary(&bytes, query.limit.unwrap_or(20)).map_err(|e| e.to_string())?;
             serde_json::to_value(summary).map_err(|e| e.to_string())?
@@ -287,9 +273,5 @@ pub(super) fn run(workspace: &Workspace, path: &str, query: &Query) -> Result<St
         }
     };
 
-    let text = value.to_string();
-    if text.len() > super::search_files::MAX_OUTPUT_BYTES {
-        return Err("inspect_signal output exceeds 64 KiB; reduce limit or tap count".to_owned());
-    }
-    Ok(text)
+    serialize_bounded_json(&value, INSPECT_SIGNAL, "reduce limit or tap count")
 }

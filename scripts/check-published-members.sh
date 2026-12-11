@@ -24,7 +24,15 @@ source "$(dirname "${BASH_SOURCE[0]}")/python_runner.sh"
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
 
-members=(crates/ahi-win32 crates/ahi-widgets crates/ahi-unix crates/ahi-durable crates/ahi-policy crates/ahi-agent crates/ahi-tools-signal crates/ahi-tools-hdl crates/ahi-ip crates/ahi-tools-ip)
+# Derive publishable member crates in topological order directly from cargo metadata.
+members=()
+while IFS=$'\t' read -r _name dir _manifest _version; do
+  [[ -n "$dir" ]] && members+=("$dir")
+done < <(run_python --format tsv < scripts/workspace_members.py)
+if [[ "${#members[@]}" -eq 0 ]]; then
+  echo "check-published-members: no publishable member crates discovered" >&2
+  exit 2
+fi
 status=0
 
 manifest_version() {

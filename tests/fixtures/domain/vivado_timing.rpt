@@ -1,0 +1,12 @@
+Vivado v2024.2 (64-bit)
+Design Timing Summary
+WNS(ns)      TNS(ns)  TNS Failing Endpoints  TNS Total Endpoints      WHS(ns)      THS(ns)
+-------      -------  ---------------------  -------------------      -------      -------
+ -0.250       -1.500                      2                 2048        0.110        0.000
+Slack (VIOLATED) : -0.250ns (required time - arrival time)
+| CLB LUTs | 2480 | 0 | 100000 | 2.48 |
+| CLB Registers | 1720 | 0 | 200000 | 0.86 |
+| Block RAM Tile | 8 | 0 | 240 | 3.33 |
+| DSPs | 24 | 0 | 480 | 5.00 |
+WARNING: [Synth 8-327] inferring latch for variable 'rx_state_reg'
+CRITICAL WARNING: [Synth 8-6859] multi-driven net on pin 'u_dsp/valid_o'

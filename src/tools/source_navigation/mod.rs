@@ -2,7 +2,7 @@ use super::build_context::Language;
 use super::{
     normalize_relative_path, Arguments, PreparedCall, ToolCall, ToolSchema, Workspace, INVALID,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::io::Read;
 use std::sync::atomic::AtomicBool;
@@ -11,6 +11,34 @@ mod hardware;
 mod native;
 mod python;
 mod rust;
+
+/// One declaration in a source-order outline across all supported languages.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct OutlineDeclaration {
+    pub(super) kind: String,
+    pub(super) name: String,
+    pub(super) parent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) module: Option<String>,
+    pub(super) path: String,
+    pub(super) start_line: usize,
+    pub(super) end_line: usize,
+}
+
+/// Typed contract returned by every language's outline analyzer.
+///
+/// Using a shared struct instead of untyped `serde_json::Value` guarantees that
+/// every language emits `path`, `declarations`, and consistent 1-based line
+/// spans for both `outline` and `read_symbol`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct OutlineReport {
+    pub(super) path: String,
+    pub(super) declarations: Vec<OutlineDeclaration>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) offset: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) next_offset: Option<usize>,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -111,31 +139,59 @@ fn read_source(workspace: &Workspace, scope: &str, path: &str) -> Result<String,
     Ok(text)
 }
 
+fn collect_outline(
+    workspace: &Workspace,
+    scope: &str,
+    query: &Query,
+    cancel: &AtomicBool,
+) -> Result<OutlineReport, &'static str> {
+    match query.language {
+        Language::Python => python::outline(workspace, scope, query, cancel),
+        Language::Rust => rust::outline_file(workspace, scope, query),
+        Language::C | Language::Cpp => native::outline_file(workspace, scope, query, cancel),
+        Language::Verilog | Language::Systemverilog => {
+            hardware::outline_file(workspace, scope, query)
+        }
+    }
+}
+
 pub(super) fn run(
     workspace: &Workspace,
     scope: &str,
     query: &Query,
     cancel: &AtomicBool,
 ) -> Result<String, &'static str> {
-    if query.operation == Operation::ReadSymbol {
-        return run_read_symbol(workspace, scope, query, cancel);
-    }
-    let mut result = match query.language {
-        Language::Python => python::inspect(workspace, scope, query, cancel)?,
-        Language::Rust => rust::inspect(workspace, scope, query)?,
-        Language::C | Language::Cpp => native::inspect(workspace, scope, query, cancel)?,
-        Language::Verilog | Language::Systemverilog => {
-            hardware::inspect(workspace, scope, query, cancel)?
+    match query.operation {
+        Operation::ReadSymbol => run_read_symbol(workspace, scope, query, cancel),
+        Operation::Outline => {
+            let mut report = collect_outline(workspace, scope, query, cancel)?;
+            if report.offset.is_none() {
+                page_outline(&mut report, query.offset.map_or(1, |n| n.get()))?;
+            }
+            let text = serde_json::to_string(&report).map_err(|_| "cannot serialize outline")?;
+            if text.len() > super::search_files::MAX_OUTPUT_BYTES {
+                return Err("source outline exceeds 64 KiB; select a narrower target or symbol");
+            }
+            Ok(text)
         }
-    };
-    if query.operation == Operation::Outline && result.get("offset").is_none() {
-        page_outline(&mut result, query.offset.map_or(1, |n| n.get()))?;
+        Operation::TraceEntryPoint => {
+            let result = match query.language {
+                Language::Python => python::trace_entry(workspace, scope, query, cancel)?,
+                Language::Rust => rust::trace_entry(workspace, scope, query)?,
+                Language::C | Language::Cpp => {
+                    native::trace_entry(workspace, scope, query, cancel)?
+                }
+                Language::Verilog | Language::Systemverilog => {
+                    hardware::trace_entry(workspace, scope, query, cancel)?
+                }
+            };
+            let text = result.to_string();
+            if text.len() > super::search_files::MAX_OUTPUT_BYTES {
+                return Err("source trace exceeds 64 KiB; select a narrower target or symbol");
+            }
+            Ok(text)
+        }
     }
-    let text = result.to_string();
-    if text.len() > super::search_files::MAX_OUTPUT_BYTES {
-        return Err("source trace exceeds 64 KiB; select a narrower target or symbol");
-    }
-    Ok(text)
 }
 
 fn run_read_symbol(
@@ -153,27 +209,7 @@ fn run_read_symbol(
     let mut outline_query = query.clone();
     outline_query.operation = Operation::Outline;
     outline_query.offset = None;
-    let outline = match query.language {
-        Language::Python => python::inspect(workspace, scope, &outline_query, cancel)?,
-        Language::Rust => rust::inspect(workspace, scope, &outline_query)?,
-        Language::C | Language::Cpp => native::inspect(workspace, scope, &outline_query, cancel)?,
-        Language::Verilog | Language::Systemverilog => {
-            hardware::inspect(workspace, scope, &outline_query, cancel)?
-        }
-    };
-    let source_arg = query
-        .source
-        .as_deref()
-        .ok_or("read_symbol requires a source file below the selected directory")?;
-    let resolved_path = outline
-        .get("path")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .unwrap_or_else(|| evidence_path(scope, source_arg));
-    let declarations = outline
-        .get("declarations")
-        .and_then(Value::as_array)
-        .ok_or("missing outline declarations")?;
+    let outline = collect_outline(workspace, scope, &outline_query, cancel)?;
 
     let mut matches = Vec::new();
     let mut available = Vec::new();
@@ -181,43 +217,34 @@ fn run_read_symbol(
     let mut approx_bytes = 256usize;
     const CAP: usize = super::search_files::MAX_OUTPUT_BYTES;
 
-    for decl in declarations {
-        let name = decl.get("name").and_then(Value::as_str).unwrap_or("");
-        let parent = decl.get("parent").and_then(Value::as_str);
-        if available.len() < 50 && !name.is_empty() {
-            let label = match parent {
-                Some(p) => format!("{p}::{name}"),
-                None => name.to_owned(),
+    for decl in &outline.declarations {
+        if available.len() < 50 && !decl.name.is_empty() {
+            let label = match decl.parent.as_deref() {
+                Some(p) => format!("{p}::{}", decl.name),
+                None => decl.name.clone(),
             };
             available.push(label);
         }
-        let exact = name == target
-            || parent.is_some_and(|p| {
-                format!("{p}::{name}") == target || format!("{p}.{name}") == target
+        let exact = decl.name == target
+            || decl.parent.as_deref().is_some_and(|p| {
+                format!("{p}::{}", decl.name) == target || format!("{p}.{}", decl.name) == target
             });
         if !exact {
             continue;
         }
-        let start = decl
-            .get("start_line")
-            .and_then(Value::as_u64)
-            .and_then(|n| usize::try_from(n).ok())
-            .filter(|&n| n >= 1)
-            .ok_or("declaration missing valid start_line")?;
-        let end = decl
-            .get("end_line")
-            .and_then(Value::as_u64)
-            .and_then(|n| usize::try_from(n).ok())
-            .unwrap_or(start)
-            .max(start);
+        if decl.start_line == 0 {
+            return Err("declaration missing valid start_line");
+        }
+        let start = decl.start_line;
+        let end = decl.end_line.max(start);
         let span_lines = end.saturating_sub(start).saturating_add(1);
         let limit = span_lines.min(super::read_file::MAX_LIMIT);
         let (content, _) =
-            super::read_file::run(workspace, &resolved_path, Some(start), Some(limit))?;
+            super::read_file::run(workspace, &outline.path, Some(start), Some(limit))?;
         let entry = json!({
-            "kind": decl.get("kind").cloned().unwrap_or(Value::Null),
-            "name": name,
-            "parent": parent,
+            "kind": decl.kind,
+            "name": decl.name,
+            "parent": decl.parent,
             "start_line": start,
             "end_line": end,
             "content": content,
@@ -235,7 +262,7 @@ fn run_read_symbol(
     }
 
     let mut payload = json!({
-        "path": resolved_path,
+        "path": outline.path,
         "symbol": target,
         "matches": matches,
     });
@@ -255,25 +282,29 @@ fn run_read_symbol(
     Ok(text)
 }
 
-fn page_outline(result: &mut Value, offset: usize) -> Result<(), &'static str> {
-    let rows = result["declarations"]
-        .as_array_mut()
-        .ok_or("missing outline declarations")?;
-    let declarations = std::mem::take(rows);
-    result["offset"] = json!(offset);
-    let mut used = result.to_string().len() + 32;
+fn page_outline(report: &mut OutlineReport, offset: usize) -> Result<(), &'static str> {
+    let declarations = std::mem::take(&mut report.declarations);
+    report.offset = Some(offset);
+    report.next_offset = None;
+    let mut used = serde_json::to_string(report)
+        .map_err(|_| "cannot serialize outline header")?
+        .len()
+        + 32;
     let mut selected = Vec::new();
     for (index, row) in declarations.into_iter().enumerate().skip(offset - 1) {
-        used += row.to_string().len() + 1;
+        let row_len = serde_json::to_string(&row)
+            .map_err(|_| "cannot serialize declaration")?
+            .len();
+        used += row_len + 1;
         if used > super::search_files::MAX_OUTPUT_BYTES {
             if selected.is_empty() {
                 return Err("one source declaration exceeds the 64 KiB outline page");
             }
-            result["next_offset"] = json!(index + 1);
+            report.next_offset = Some(index + 1);
             break;
         }
         selected.push(row);
     }
-    result["declarations"] = Value::Array(selected);
+    report.declarations = selected;
     Ok(())
 }

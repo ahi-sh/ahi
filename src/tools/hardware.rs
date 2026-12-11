@@ -1,8 +1,6 @@
 //! Thin workspace-confined adapter exposing `ahi-tools-hdl` (and optionally
 //! `ahi-tools-ip`) as the `inspect_hardware` builtin tool.
 
-use std::io::Read;
-
 use ahi_tools_hdl::{
     clock_domains, netlist_trace, param_matrix, parse_report, regmap_decode, regmap_lookup,
     scan_sv_source, waveform_diff, waveform_find, waveform_sample, waveform_signals, FindCondition,
@@ -11,13 +9,12 @@ use ahi_tools_hdl::{
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use super::domain_adapter::{read_bounded_text, serialize_bounded_json};
 use super::helpers::Workspace;
 use super::{
     normalize_relative_path, Arguments, PreparedCall, ToolCall, ToolSchema, INSPECT_HARDWARE,
     INVALID,
 };
-
-const MAX_HDL_FILE_BYTES: u64 = 32 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -214,19 +211,7 @@ pub(super) fn prepare(call: &ToolCall) -> Result<PreparedCall, &'static str> {
 }
 
 fn read_text_bounded(workspace: &Workspace, rel_path: &str) -> Result<String, String> {
-    let open = workspace.open_read(rel_path).map_err(str::to_owned)?;
-    if open.size > MAX_HDL_FILE_BYTES {
-        return Err("hardware artifact exceeds the 32 MiB size limit".to_owned());
-    }
-    let mut text = String::with_capacity(open.size.min(1024 * 1024) as usize);
-    open.file
-        .take(MAX_HDL_FILE_BYTES + 1)
-        .read_to_string(&mut text)
-        .map_err(|_| "cannot read UTF-8 hardware artifact".to_owned())?;
-    if text.len() as u64 > MAX_HDL_FILE_BYTES {
-        return Err("hardware artifact exceeds the 32 MiB size limit".to_owned());
-    }
-    Ok(text)
+    read_bounded_text(workspace, rel_path, "hardware artifact")
 }
 
 pub(super) fn run(workspace: &Workspace, path: &str, query: &Query) -> Result<String, String> {
@@ -396,9 +381,5 @@ pub(super) fn run(workspace: &Workspace, path: &str, query: &Query) -> Result<St
         }
     };
 
-    let text = value.to_string();
-    if text.len() > super::search_files::MAX_OUTPUT_BYTES {
-        return Err("inspect_hardware output exceeds 64 KiB; narrow signals or limit".to_owned());
-    }
-    Ok(text)
+    serialize_bounded_json(&value, INSPECT_HARDWARE, "narrow signals or limit")
 }

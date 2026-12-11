@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<device schemaVersion="1.3">
+  <name>AHI_SOC_GOLDEN</name>
+  <peripherals>
+    <peripheral>
+      <name>UART0</name>
+      <baseAddress>0x40001000</baseAddress>
+      <registers>
+        <register>
+          <name>CTRL</name>
+          <addressOffset>0x04</addressOffset>
+          <size>32</size>
+          <resetValue>0x00000001</resetValue>
+          <access>read-write</access>
+          <fields>
+            <field>
+              <name>EN</name>
+              <bitOffset>0</bitOffset>
+              <bitWidth>1</bitWidth>
+              <description>Enable UART peripheral</description>
+            </field>
+            <field>
+              <name>BAUD_DIV</name>
+              <bitRange>[15:8]</bitRange>
+              <description>Integer baud divisor</description>
+            </field>
+          </fields>
+        </register>
+      </registers>
+    </peripheral>
+    <peripheral derivedFrom="UART0">
+      <name>UART1</name>
+      <baseAddress>0x40002000</baseAddress>
+    </peripheral>
+  </peripherals>
+</device>
