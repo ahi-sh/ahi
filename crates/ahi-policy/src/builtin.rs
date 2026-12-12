@@ -24,8 +24,10 @@ pub enum BuiltinTool {
     ApplyReplacement,
     LookupSymbol,
     EditFile,
+    EditFiles,
     EditLines,
     WriteFile,
+    WorkspaceCheckpoint,
     RunCommand,
     Delegate,
     LoadSkill,
@@ -33,7 +35,7 @@ pub enum BuiltinTool {
 
 impl BuiltinTool {
     /// All compiled-in tools in canonical advertisement order.
-    pub const ALL: [Self; 23] = [
+    pub const ALL: [Self; 25] = [
         Self::InspectBuildContext,
         Self::InspectSource,
         Self::InspectRepo,
@@ -52,15 +54,17 @@ impl BuiltinTool {
         Self::ApplyReplacement,
         Self::LookupSymbol,
         Self::EditFile,
+        Self::EditFiles,
         Self::EditLines,
         Self::WriteFile,
+        Self::WorkspaceCheckpoint,
         Self::RunCommand,
         Self::Delegate,
         Self::LoadSkill,
     ];
 
     /// Wire/policy names for every built-in tool, matching `ALL`.
-    pub const NAMES: [&'static str; 23] = [
+    pub const NAMES: [&'static str; 25] = [
         Self::InspectBuildContext.as_str(),
         Self::InspectSource.as_str(),
         Self::InspectRepo.as_str(),
@@ -79,8 +83,10 @@ impl BuiltinTool {
         Self::ApplyReplacement.as_str(),
         Self::LookupSymbol.as_str(),
         Self::EditFile.as_str(),
+        Self::EditFiles.as_str(),
         Self::EditLines.as_str(),
         Self::WriteFile.as_str(),
+        Self::WorkspaceCheckpoint.as_str(),
         Self::RunCommand.as_str(),
         Self::Delegate.as_str(),
         Self::LoadSkill.as_str(),
@@ -106,8 +112,10 @@ impl BuiltinTool {
             Self::ApplyReplacement => "apply_replacement",
             Self::LookupSymbol => "lookup_symbol",
             Self::EditFile => "edit_file",
+            Self::EditFiles => "edit_files",
             Self::EditLines => "edit_lines",
             Self::WriteFile => "write_file",
+            Self::WorkspaceCheckpoint => "workspace_checkpoint",
             Self::RunCommand => "run_command",
             Self::Delegate => "delegate",
             Self::LoadSkill => "load_skill",
@@ -134,8 +142,10 @@ impl BuiltinTool {
             "apply_replacement" => Some(Self::ApplyReplacement),
             "lookup_symbol" => Some(Self::LookupSymbol),
             "edit_file" => Some(Self::EditFile),
+            "edit_files" => Some(Self::EditFiles),
             "edit_lines" => Some(Self::EditLines),
             "write_file" => Some(Self::WriteFile),
+            "workspace_checkpoint" => Some(Self::WorkspaceCheckpoint),
             "run_command" => Some(Self::RunCommand),
             "delegate" => Some(Self::Delegate),
             "load_skill" => Some(Self::LoadSkill),
@@ -165,8 +175,10 @@ impl BuiltinTool {
             | Self::LoadSkill => true,
             Self::ApplyReplacement
             | Self::EditFile
+            | Self::EditFiles
             | Self::EditLines
             | Self::WriteFile
+            | Self::WorkspaceCheckpoint
             | Self::RunCommand
             | Self::Delegate => false,
         }
@@ -177,9 +189,12 @@ impl BuiltinTool {
         match self {
             Self::RunCommand => ActionKind::Command,
             Self::Delegate => ActionKind::Delegate,
-            Self::ApplyReplacement | Self::EditFile | Self::EditLines | Self::WriteFile => {
-                ActionKind::FileWrite
-            }
+            Self::ApplyReplacement
+            | Self::EditFile
+            | Self::EditFiles
+            | Self::EditLines
+            | Self::WriteFile
+            | Self::WorkspaceCheckpoint => ActionKind::FileWrite,
             Self::LoadSkill => ActionKind::Skill,
             Self::InspectBuildContext
             | Self::InspectSource
@@ -201,8 +216,8 @@ impl BuiltinTool {
     }
 }
 
-/// Canonical wire-name array for all 23 built-in tools.
-pub const BUILTIN: [&str; 23] = BuiltinTool::NAMES;
+/// Canonical wire-name array for all 25 built-in tools.
+pub const BUILTIN: [&str; 25] = BuiltinTool::NAMES;
 
 /// Files the model may never change, whatever `ahi.modes.yaml` / `ahi.tools.yaml`
 /// says: agent instructions, policy and hook configs, `.gitignore`, and `.git`.
@@ -237,6 +252,12 @@ mod tests {
     #[test]
     fn plan_mode_never_allows_write_command_or_delegate_tools() {
         for tool in BuiltinTool::ALL {
+            assert_eq!(
+                crate::WRITE_TOOLS.contains(&tool.as_str()),
+                tool.default_action() == ActionKind::FileWrite,
+                "WRITE_TOOLS must stay in sync with BuiltinTool::default_action() for `{}`",
+                tool.as_str()
+            );
             let mutating = matches!(
                 tool.default_action(),
                 ActionKind::FileWrite | ActionKind::Command | ActionKind::Delegate

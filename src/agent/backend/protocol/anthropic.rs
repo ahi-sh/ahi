@@ -128,6 +128,7 @@ fn messages(messages: &[ChatMessage]) -> Vec<Value> {
                     call_id, content, ..
                 }) = &message.tool
                 {
+                    let content = exchanges.replay_content(index, content);
                     let block = json!({
                         "type": "tool_result",
                         "tool_use_id": call_id,

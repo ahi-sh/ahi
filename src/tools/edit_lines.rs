@@ -86,11 +86,11 @@ pub(super) fn validate(raw: Vec<RawHunk>) -> Result<Vec<Hunk>, &'static str> {
     Ok(hunks)
 }
 
-pub(super) fn run(
-    path: &Path,
+/// Pure in-memory hunk application (returns `(after, hunk_headers, added, removed)`).
+pub(super) fn apply_in_memory(
+    text: &str,
     hunks: &[Hunk],
-) -> Result<(String, WriteReport, WriteTexts), ToolFailure> {
-    let (text, before) = read_text(path)?;
+) -> Result<(String, String, usize, usize), ToolFailure> {
     let total = text.lines().count();
     if let Some(hunk) = hunks.iter().find(|hunk| hunk.end > total) {
         return Err(ToolFailure {
@@ -104,17 +104,9 @@ pub(super) fn run(
         });
     }
     let (added, removed) = counts(hunks);
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let mut content = format!(
-        "edited {name}: {} hunk{}, +{added} -{removed} lines\n",
-        hunks.len(),
-        if hunks.len() == 1 { "" } else { "s" }
-    );
+    let mut headers = String::new();
     let mut after = String::with_capacity(text.len());
-    let mut remaining = text.as_str();
+    let mut remaining = text;
     let mut old_line = 1;
     let mut new_line = 1;
     let mut ending = "\n";
@@ -127,8 +119,8 @@ pub(super) fn run(
             ending = line_ending(unchanged).unwrap_or(ending);
             last_ending_bytes = ending.len();
         }
-        let removed = take_lines(&mut remaining, hunk.removed());
-        let mut original_lines = removed.split_inclusive('\n');
+        let removed_slice = take_lines(&mut remaining, hunk.removed());
+        let mut original_lines = removed_slice.split_inclusive('\n');
         for line in hunk.replacement.lines() {
             if let Some(separator) = original_lines.next().and_then(line_ending) {
                 ending = separator;
@@ -140,7 +132,7 @@ pub(super) fn run(
         new_line += unchanged_count;
         let anchor = new_line - usize::from(hunk.added == 0);
         writeln!(
-            content,
+            headers,
             "@@ -{},{} +{},{} @@",
             hunk.start,
             hunk.removed(),
@@ -155,6 +147,25 @@ pub(super) fn run(
     if remaining.is_empty() && !text.ends_with('\n') {
         after.truncate(after.len() - last_ending_bytes);
     }
+    Ok((after, headers, added, removed))
+}
+
+pub(super) fn run(
+    path: &Path,
+    hunks: &[Hunk],
+) -> Result<(String, WriteReport, WriteTexts), ToolFailure> {
+    let (text, before) = read_text(path)?;
+    let (after, headers, added, removed) = apply_in_memory(&text, hunks)?;
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut content = format!(
+        "edited {name}: {} hunk{}, +{added} -{removed} lines\n",
+        hunks.len(),
+        if hunks.len() == 1 { "" } else { "s" }
+    );
+    content.push_str(&headers);
     let report = WriteReport::replace(path, &before, after.as_bytes(), added, removed)?;
     Ok((
         content,

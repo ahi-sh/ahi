@@ -9,11 +9,13 @@ multi-step domain engineering workflows:
   2. hdl_debug          — inspect_hardware waveform_find + clock_domains + regmap_decode
   3. ip_namespace_guard — inspect_hardware ip_check -> inspect_source read_symbol
                           -> apply_replacement -> inspect_hardware ip_check (clean)
-  4. readonly_mode_boundary — verifies a read-only policy advertises inspect_signal,
-                              inspect_hardware, inspect_repo, and read_files while never
-                              advertising apply_replacement
+  4. readonly_mode_boundary — verifies a read-only policy advertises read tools
+                              while never advertising mutating tools
   5. repo_doc_discovery     — inspect_repo -> inspect_source(markdown, read_symbol)
-                              -> read_files -> git_inspect(file_history)
+                              -> read_files -> read_pdf -> git_inspect(file_history)
+  6. fast_inner_loop        — edit_files (atomic 2-file edit + auto-checkpoint)
+                              -> git_inspect(impact) -> run_command(structured_output)
+                              -> workspace_checkpoint(diff + restore)
 """
 from __future__ import annotations
 
@@ -240,8 +242,11 @@ def run_case(binary: Path, case_name: str) -> dict:
 
         if case_name == "readonly_mode_boundary":
             advertised = {t["function"]["name"] for t in body.get("tools", [])}
-            if "apply_replacement" in advertised:
-                raise ValueError("read-only mode illegally advertised mutating apply_replacement")
+            for forbidden in ("apply_replacement", "edit_files", "workspace_checkpoint"):
+                if forbidden in advertised:
+                    raise ValueError(
+                        f"read-only mode illegally advertised mutating `{forbidden}`"
+                    )
             for required in (
                 "inspect_signal",
                 "inspect_hardware",
@@ -380,6 +385,79 @@ def run_case(binary: Path, case_name: str) -> dict:
                 "stop",
             )
 
+        if case_name == "fast_inner_loop":
+            if n == 1:
+                return sse_reply(
+                    tool_call_delta(
+                        "il_edit",
+                        "edit_files",
+                        {
+                            "label": "try refactor",
+                            "edits": [
+                                {"path": "crates/core/src/lib.rs", "old": "1", "new": "\"broken\""},
+                                {"path": "crates/core/src/helper.rs", "content": "pub fn h() {}\n"},
+                            ],
+                        },
+                    ),
+                    "tool_calls",
+                )
+            if n == 2:
+                if "undo checkpoint: cp-1" not in results["il_edit"]:
+                    raise ValueError(f"expected auto-checkpoint cp-1, got: {results['il_edit']}")
+                return sse_reply(
+                    tool_call_delta("il_impact", "git_inspect", {"operation": "impact"}),
+                    "tool_calls",
+                )
+            if n == 3:
+                imp = json.loads(results["il_impact"])
+                if imp.get("direct_packages") != ["core"] or imp.get("transitive_dependents") != ["app"]:
+                    raise ValueError(f"unexpected impact result: {imp}")
+                return sse_reply(
+                    tool_call_delta(
+                        "il_check",
+                        "run_command",
+                        {
+                            "argv": [
+                                sys.executable,
+                                "-c",
+                                "import sys; sys.stderr.write('error[E0308]: mismatched types\\n --> crates/core/src/lib.rs:1:19\\n'); sys.exit(101)",
+                            ],
+                            "structured_output": True,
+                        },
+                    ),
+                    "tool_calls",
+                )
+            if n == 4:
+                diag = json.loads(results["il_check"])
+                if diag.get("parser") != "rustc" or not diag.get("diagnostics"):
+                    raise ValueError(f"unexpected structured_output result: {diag}")
+                ctx = diag["diagnostics"][0].get("context", [])
+                if not any("\"broken\"" in line for line in ctx):
+                    raise ValueError(f"expected auto-inlined source context, got: {diag}")
+                return sse_reply(
+                    tool_call_delta(
+                        "il_restore",
+                        "workspace_checkpoint",
+                        {"operation": "restore", "id": "cp-1"},
+                    ),
+                    "tool_calls",
+                )
+            if "1 file(s) restored, 1 created file(s) removed" not in results["il_restore"]:
+                raise ValueError(f"unexpected checkpoint restore output: {results['il_restore']}")
+            return sse_reply(
+                {
+                    "content": json.dumps(
+                        {
+                            "impact_direct": ["core"],
+                            "impact_dependents": ["app"],
+                            "structured_diag_code": "E0308",
+                            "rolled_back_checkpoint": "cp-1",
+                        }
+                    )
+                },
+                "stop",
+            )
+
         raise ValueError(f"unknown eval case {case_name}")
 
     class Handler(BaseHTTPRequestHandler):
@@ -473,6 +551,30 @@ def run_case(binary: Path, case_name: str) -> dict:
             subprocess.run(["git", "add", "."], cwd=work, env=git_env, check=True)
             subprocess.run(["git", "commit", "-q", "-m", "initial fixture"], cwd=work, env=git_env, check=True)
             (work / "README.md").write_text("# Eval Demo\n\n## Quickstart\n\nDirty.\n")
+        elif case_name == "fast_inner_loop":
+            (work / "crates/core/src").mkdir(parents=True)
+            (work / "src").mkdir()
+            (work / "Cargo.toml").write_text(
+                '[workspace]\nmembers = [".", "crates/core"]\n\n'
+                '[package]\nname = "app"\nversion = "0.1.0"\n\n'
+                '[dependencies]\ncore = { path = "crates/core" }\n'
+            )
+            (work / "crates/core/Cargo.toml").write_text(
+                '[package]\nname = "core"\nversion = "0.1.0"\n'
+            )
+            (work / "crates/core/src/lib.rs").write_text("pub fn v() -> i32 { 1 }\n")
+            (work / "src/lib.rs").write_text("pub fn run() -> i32 { core::v() }\n")
+            git_env = {
+                "GIT_CONFIG_GLOBAL": "/dev/null",
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_AUTHOR_NAME": "Eval",
+                "GIT_AUTHOR_EMAIL": "eval@example.com",
+                "GIT_COMMITTER_NAME": "Eval",
+                "GIT_COMMITTER_EMAIL": "eval@example.com",
+            }
+            subprocess.run(["git", "init", "-q"], cwd=work, env=git_env, check=True)
+            subprocess.run(["git", "add", "."], cwd=work, env=git_env, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init workspace"], cwd=work, env=git_env, check=True)
 
         policy_path = root / "policy.yaml"
         if case_name == "readonly_mode_boundary":
@@ -513,6 +615,9 @@ def run_case(binary: Path, case_name: str) -> dict:
                     {"id": "r_deny_secrets", "action": "tool_call", "match": {"tool": "read_files", "path": "secrets"}, "effect": "deny"},
                     {"id": "r_git", "action": "tool_call", "match": {"tool": "git_inspect"}, "effect": "approve"},
                     {"id": "r_write", "action": "file_write", "match": {"path": "top/rtl"}, "effect": "approve"},
+                    {"id": "r_write_core", "action": "file_write", "match": {"path": "crates/core"}, "effect": "approve"},
+                    {"id": "r_cp_root", "action": "file_write", "match": {"tool": "workspace_checkpoint"}, "effect": "approve"},
+                    {"id": "r_py", "action": "command", "match": {"argv": [sys.executable]}, "effect": "approve"},
                 ],
             }
         policy_path.write_text(json.dumps(policy_doc))
@@ -583,6 +688,7 @@ def main(argv: list[str] | None = None) -> int:
         "ip_namespace_guard",
         "readonly_mode_boundary",
         "repo_doc_discovery",
+        "fast_inner_loop",
     ]
     results = []
     for case in cases:

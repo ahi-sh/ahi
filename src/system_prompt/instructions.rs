@@ -240,6 +240,9 @@ mod tests {
             "git_inspect",
             "inspect_signal",
             "inspect_hardware",
+            "edit_files",
+            "workspace_checkpoint",
+            "structured_output",
             "preview_replacement",
             "apply_replacement",
         ] {
