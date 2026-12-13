@@ -637,6 +637,127 @@ impl ChatScreen {
         Self::resumed_from(screen, &settings, messages, stored.id())
     }
 
+    /// `ahi tui --session <id>` attaching to an active turn on `ahi serve`.
+    /// Slices `stored` strictly at `(active_parent, snapshot_tip)` so entries
+    /// written after `subscribe_attach` arrive exclusively over the live event
+    /// stream with zero duplication.
+    fn load_resumed_attaching(
+        state_dir: &Directories,
+        stored: &session::ReadSession,
+        run_id: &str,
+        snapshot_tip: u64,
+        active_parent: Option<u64>,
+    ) -> (Self, Vec<session::Entry>) {
+        let settings = stored.settings();
+        let mut screen = Self::load_recording(
+            state_dir,
+            &format!("{}/{}", settings.gateway, settings.model),
+            session::recorder::Recorder::new(false, crate::agent::Origin::Tui),
+        );
+        let path = stored.path_to_root(active_parent);
+        let mut active = path.iter().map(|entry| entry.seq).peekable();
+        let completed_messages: Vec<ChatMessage> = stored
+            .entries()
+            .iter()
+            .filter(|entry| entry.seq <= snapshot_tip)
+            .filter_map(|entry| {
+                if active.next_if_eq(&entry.seq).is_some() {
+                    match &entry.kind {
+                        session::Kind::Message(m) => Some(session::stored_to_chat(m, None)),
+                        session::Kind::ModelChange { gateway, model } => {
+                            Some(ChatMessage::model_change(gateway, model))
+                        }
+                        _ => None,
+                    }
+                } else if let session::Kind::ModelChange { gateway, model } = &entry.kind {
+                    Some(ChatMessage::model_change(gateway, model))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let in_flight: Vec<session::Entry> = if snapshot_tip > active_parent.unwrap_or(0) {
+            stored
+                .path_to_root(Some(snapshot_tip))
+                .into_iter()
+                .filter(|entry| entry.seq > active_parent.unwrap_or(0))
+                .filter(|entry| {
+                    !matches!(
+                        entry.kind,
+                        session::Kind::TextCheckpoint { .. } | session::Kind::Turn(_)
+                    )
+                })
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if let Some(level) = thinking::ThinkingLevel::parse(&settings.thinking) {
+            screen.thinking = level;
+        }
+        let count = completed_messages
+            .iter()
+            .filter(|m| !m.role.is_notice())
+            .count();
+        screen.messages.extend(completed_messages);
+        screen.dirty = transcript::render::Dirty::From(0);
+        screen.push_notice(format!(
+            "resumed session {}: {count} message{} on its active path; attached to running turn {run_id}",
+            stored.id(),
+            if count == 1 { "" } else { "s" }
+        ));
+        (screen, in_flight)
+    }
+
+    /// Populate an attached turn's already-persisted entries (`<= snapshot_tip`)
+    /// after the startup header and begin following `receiver`.
+    fn apply_attached_turn(
+        &mut self,
+        entries: Vec<session::Entry>,
+        receiver: Receiver<ResponseEvent>,
+    ) {
+        let mut phase = TurnPhase::Waiting;
+        for entry in entries {
+            match entry.kind {
+                session::Kind::CommandStarted { call_id } => {
+                    let row = self.messages.len();
+                    self.push_notice("Running command …".into());
+                    phase = TurnPhase::RunningCommand {
+                        call_id,
+                        row,
+                        prefix: Vec::new(),
+                    };
+                }
+                session::Kind::Message(stored) => {
+                    let replace = match (&phase, &stored.tool) {
+                        (
+                            TurnPhase::RunningCommand { call_id, row, .. },
+                            Some(session::StoredToolPayload::Result {
+                                call_id: result_id, ..
+                            }),
+                        ) if call_id == result_id => Some(*row),
+                        _ => None,
+                    };
+                    let message = session::stored_to_chat(&stored, None);
+                    if let Some(row) = replace.filter(|row| self.is_live_command_row(*row)) {
+                        self.messages[row] = message;
+                        self.mark_dirty(row);
+                        phase = TurnPhase::Waiting;
+                    } else {
+                        self.push_message(message);
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.turn = TurnState::Active(Box::new(ActiveTurn {
+            receiver: Some(receiver),
+            started: Some(Instant::now()),
+            phase,
+        }));
+        self.report_status(crate::osc7501::State::Working, "attached");
+    }
+
     fn resumed_from(
         mut screen: Self,
         settings: &session::Settings,
@@ -2633,14 +2754,22 @@ pub(crate) fn interact(
         state_dir,
         screen,
         backend,
+        None,
         appearance,
         resume,
         reopen_picker,
     )
 }
 
+struct PendingAttach {
+    entries: Vec<session::Entry>,
+    receiver: Receiver<ResponseEvent>,
+}
+
 /// `ahi tui --resume <id>`: the chat over a stored session, continuing it
-/// with its own model and thinking level.
+/// with its own model and thinking level. When `ahi serve` already has an
+/// active turn on `session_id`, attaches live so the screen streams it and
+/// transitions seamlessly to interactive mode when it finishes.
 pub(crate) fn interact_resumed(
     state_dir: &Directories,
     session_id: &str,
@@ -2654,35 +2783,94 @@ pub(crate) fn interact_resumed(
     ) -> Result<PickerOutcome>,
 ) -> Result<ChatExit> {
     let store = session::open_store(state_dir);
-    let mut screen = match engine {
-        // The server records; the screen only reads the session to start.
-        Engine::Service(_) => {
-            let stored = store
-                .open(session_id)
-                .map_err(|err| Error::new(err.to_string()))?;
-            ChatScreen::load_resumed_reading(state_dir, &stored)
+    let resume = program_resume::Reporter::new(state_dir, &engine, actions);
+    let (mut screen, backend, attached): (
+        ChatScreen,
+        Box<dyn CompletionBackend>,
+        Option<PendingAttach>,
+    ) = match engine {
+        // The server records; the screen reads the session and attaches live
+        // when a turn is already running on the service.
+        Engine::Service(mut client) => {
+            let open_run = backend::service::open_run(&mut client, session_id);
+            let socket = client.socket().map(Path::to_path_buf);
+            let workdir = std::env::current_dir().unwrap_or_default();
+            let mut service_backend = backend::service::ServiceBackend::new(
+                client,
+                Some(session_id.to_string()),
+                workdir,
+                actions.map(Path::to_path_buf),
+            );
+            if let Some(socket) = socket {
+                service_backend = service_backend.with_local_reconnect(state_dir.clone(), socket);
+            }
+            if let Some(open) = open_run {
+                service_backend.seed_settings(open.settings);
+                match service_backend.attach_open_turn(&open.run_id) {
+                    Ok(Some(attached)) => {
+                        let stored = store
+                            .open(session_id)
+                            .map_err(|err| Error::new(err.to_string()))?;
+                        let (screen, in_flight) = ChatScreen::load_resumed_attaching(
+                            state_dir,
+                            &stored,
+                            &open.run_id,
+                            attached.snapshot_tip,
+                            attached.active_parent,
+                        );
+                        (
+                            screen,
+                            Box::new(service_backend),
+                            Some(PendingAttach {
+                                entries: in_flight,
+                                receiver: attached.receiver,
+                            }),
+                        )
+                    }
+                    Ok(None) | Err(_) => {
+                        let stored = store
+                            .open(session_id)
+                            .map_err(|err| Error::new(err.to_string()))?;
+                        (
+                            ChatScreen::load_resumed_reading(state_dir, &stored),
+                            Box::new(service_backend),
+                            None,
+                        )
+                    }
+                }
+            } else {
+                let stored = store
+                    .open(session_id)
+                    .map_err(|err| Error::new(err.to_string()))?;
+                (
+                    ChatScreen::load_resumed_reading(state_dir, &stored),
+                    Box::new(service_backend),
+                    None,
+                )
+            }
         }
         // This chat writes the session, so it holds the file.
         Engine::Standalone { .. } => {
             let stored = store
                 .hold(session_id)
                 .map_err(|err| Error::new(err.to_string()))?;
-            ChatScreen::load_resumed(state_dir, stored)
+            let screen = ChatScreen::load_resumed(state_dir, stored);
+            let backend = backend_for(
+                state_dir,
+                engine,
+                &screen,
+                Some(session_id.to_string()),
+                actions,
+            );
+            (screen, backend, None)
         }
     };
     screen.actions_file = actions.map(Path::to_path_buf);
-    let resume = program_resume::Reporter::new(state_dir, &engine, actions);
-    let backend = backend_for(
-        state_dir,
-        engine,
-        &screen,
-        Some(session_id.to_string()),
-        actions,
-    );
     interact_screen(
         state_dir,
         screen,
         backend,
+        attached,
         appearance,
         resume,
         reopen_picker,
@@ -2722,6 +2910,7 @@ fn interact_screen(
     state_dir: &Directories,
     mut screen: ChatScreen,
     mut backend: Box<dyn CompletionBackend>,
+    attached: Option<PendingAttach>,
     appearance: appearance::Appearance,
     mut resume: Option<program_resume::Reporter>,
     mut reopen_picker: impl FnMut(
@@ -2741,7 +2930,11 @@ fn interact_screen(
     )?;
     screen.appearance = appearance;
     screen.push_header();
-    screen.report_status(crate::osc7501::State::Idle, "");
+    if let Some(attached) = attached {
+        screen.apply_attached_turn(attached.entries, attached.receiver);
+    } else {
+        screen.report_status(crate::osc7501::State::Idle, "");
+    }
     let backend = backend.as_mut();
     loop {
         let mut terminal =
@@ -6501,5 +6694,103 @@ mod tests {
                 Ok(())
             })
             .unwrap();
+    }
+
+    #[test]
+    fn load_resumed_attaching_slices_at_snapshot_tip_and_streams_without_duplication() {
+        let dir = crate::fixture_directory::create_unique_fixture_directory("chat-live-attach");
+        let state = Directories::single_root(dir.clone());
+        let store = session::open_store(&state);
+        let mut recorder = session::recorder::Recorder::new(true, crate::agent::Origin::Serve);
+        let selection = parse_selection("lab/m1");
+
+        // Turn 1 completes cleanly (active_parent = 3).
+        recorder.begin_turn(&store, &dir, &selection, "off", "turn 1");
+        recorder.text("answer 1");
+        recorder.end_turn();
+        let session_id = recorder.session_id().unwrap().to_string();
+        let active_parent = recorder.session().unwrap().active_parent();
+        assert_eq!(active_parent, Some(3));
+
+        // Turn 2 is in flight up to snapshot_tip (prompt + command_started).
+        recorder.begin_turn_as("run-2".into(), "turn 2");
+        recorder.command_started("call-1".into());
+        let snapshot_tip = recorder.session().unwrap().tip().unwrap();
+
+        // Simulate Turn 2 finishing on disk *after* subscribe_attach returned
+        // snapshot_tip, before the attaching client opens the file.
+        recorder.tool_result(
+            "call-1",
+            "run_command",
+            "ok",
+            "ok",
+            0,
+            ahi_durable::ToolPresentation::new(None, Duration::ZERO),
+        );
+        recorder.text("answer 2");
+        recorder.end_turn();
+
+        let stored = store.open(&session_id).unwrap();
+        let (mut screen, in_flight) = ChatScreen::load_resumed_attaching(
+            &state,
+            &stored,
+            "run-2",
+            snapshot_tip,
+            active_parent,
+        );
+        // Completed Turn 1 is present, no partial_notice, and Turn 2's
+        // post-snapshot entries are excluded from disk slicing.
+        assert!(screen
+            .messages
+            .iter()
+            .any(|m| m.role == TranscriptRole::Operator && m.text == "turn 1"));
+        assert!(screen
+            .messages
+            .iter()
+            .any(|m| m.role == TranscriptRole::Assistant && m.text == "answer 1"));
+        assert!(!screen
+            .messages
+            .iter()
+            .any(|m| m.text.contains("partial reply")));
+        assert!(!screen.messages.iter().any(|m| m.text == "answer 2"));
+        assert_eq!(in_flight.len(), 2);
+
+        let (tx, rx) = mpsc::channel();
+        screen.push_header();
+        screen.apply_attached_turn(in_flight, rx);
+        assert!(screen.response_in_progress());
+        assert!(screen
+            .messages
+            .iter()
+            .any(|m| m.role == TranscriptRole::Operator && m.text == "turn 2"));
+
+        // Live stream delivers post-snapshot events and transitions cleanly to Idle.
+        tx.send(ResponseEvent::ToolResult {
+            call_id: "call-1".into(),
+            tool: "run_command".into(),
+            output: "ok".into(),
+            content: "ok".into(),
+            exit_code: 0,
+            detail: None,
+            elapsed: Duration::from_millis(5),
+            record: None,
+        })
+        .unwrap();
+        tx.send(ResponseEvent::TextDelta("answer 2".into()))
+            .unwrap();
+        tx.send(ResponseEvent::Completed).unwrap();
+        assert!(screen.poll_backend());
+        assert!(!screen.response_in_progress());
+        let answer2_count = screen
+            .messages
+            .iter()
+            .filter(|m| m.role == TranscriptRole::Assistant && m.text == "answer 2")
+            .count();
+        assert_eq!(
+            answer2_count, 1,
+            "post-snapshot reply must appear exactly once"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

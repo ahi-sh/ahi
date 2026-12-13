@@ -347,6 +347,7 @@ struct OpenTurn {
 struct PendingAsk {
     reply: ApprovalReply,
     calls: usize,
+    calls_json: Vec<Value>,
     since: Instant,
 }
 
@@ -564,6 +565,51 @@ impl Service {
         Ok(receiver)
     }
 
+    /// Atomically attach to an active turn on `id` without gaps or duplicate entries.
+    ///
+    /// While holding the session lock, captures `snapshot_tip` and `active_parent`,
+    /// replays any in-progress assistant text segment and pending approval requests
+    /// directly onto the new subscriber's channel, and registers the subscriber so all
+    /// subsequent events (`seq > snapshot_tip`, live deltas, tool calls, asks, turn
+    /// completion) arrive strictly after the returned snapshot boundary.
+    pub(crate) fn subscribe_attach(
+        &self,
+        id: &str,
+        run_id: &str,
+    ) -> ServiceResult<(Receiver<Event>, Value)> {
+        let live = self.live(id)?;
+        let mut live = lock(&live);
+        let (sender, receiver) = mpsc::sync_channel(SUBSCRIBER_CAPACITY);
+        let snapshot_tip = live.session().tip().unwrap_or(0);
+        let active_parent = live.session().active_parent();
+        let open = live.turn.is_run_open(run_id);
+        if open {
+            send_text_chunks(&sender, id, run_id, live.recorder.current_segment());
+            if let Some(asks) = live.turn.asks() {
+                let mut ordered: Vec<(&String, &PendingAsk)> = asks.iter().collect();
+                ordered.sort_by_key(|(a, _)| *a);
+                for (ask_id, ask) in ordered {
+                    let _ = sender.try_send(Event::Ask {
+                        session: id.to_string(),
+                        run_id: run_id.to_string(),
+                        ask_id: ask_id.clone(),
+                        calls: ask.calls_json.clone(),
+                    });
+                }
+            }
+        }
+        live.subscribers.push(sender);
+        Ok((
+            receiver,
+            json!({
+                "attached": true,
+                "open": open,
+                "snapshot_tip": snapshot_tip,
+                "active_parent": active_parent,
+            }),
+        ))
+    }
+
     /// Change the session's model or thinking level between turns.
     pub(crate) fn settings(
         &self,
@@ -748,6 +794,10 @@ impl Service {
             None => backend,
         };
         let backend = Arc::new(Mutex::new(backend));
+        // Persist the operator prompt before returning `Running` so any client
+        // attaching immediately sees the prompt on disk at `<= snapshot_tip`.
+        live.recorder.begin_turn_as(run_id.clone(), &request.prompt);
+        live.fan_out_fresh(id);
         live.turn.start(OpenTurn {
             run_id: run_id.clone(),
             backend: Arc::clone(&backend),
@@ -981,15 +1031,12 @@ impl Turn {
     fn drive(self) {
         let _ = &self.service;
         let receiver = {
-            let mut live = lock(&self.live);
+            let live = lock(&self.live);
             let mut messages = crate::session::active_messages(live.session(), None);
             messages.push(ChatMessage::new(
                 TranscriptRole::Operator,
                 self.request.prompt.clone(),
             ));
-            live.recorder
-                .begin_turn_as(self.run_id.clone(), &self.request.prompt);
-            live.fan_out_fresh(&self.session);
             lock(&self.backend).submit(ChatRequest {
                 mode: self.request.mode.clone(),
                 skills: self.request.skills.clone(),
@@ -1173,7 +1220,7 @@ impl Turn {
                 } else {
                     let ask_id = format!("{}-{}", self.run_id, request.batch);
                     let count = request.calls.len();
-                    let calls = request
+                    let calls: Vec<Value> = request
                         .calls
                         .iter()
                         .map(|call| {
@@ -1190,6 +1237,7 @@ impl Turn {
                         PendingAsk {
                             reply: request.reply,
                             calls: count,
+                            calls_json: calls.clone(),
                             since: self.service.clock.now(),
                         },
                     ) {
@@ -1377,6 +1425,29 @@ fn cap(text: &mut String) -> bool {
     true
 }
 
+/// Replay `text` to an attaching subscriber in UTF-8 chunks bounded by `TEXT_CAP`
+/// so every wire frame stays well below `wire::MAX_LINE`.
+fn send_text_chunks(sender: &SyncSender<Event>, session: &str, run_id: &str, mut text: &str) {
+    while !text.is_empty() {
+        let mut end = text.len().min(TEXT_CAP);
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        let (chunk, rest) = text.split_at(end);
+        if sender
+            .try_send(Event::Text {
+                session: session.to_string(),
+                run_id: run_id.to_string(),
+                delta: chunk.to_string(),
+            })
+            .is_err()
+        {
+            break;
+        }
+        text = rest;
+    }
+}
+
 /// A poisoned lock means a turn thread panicked while holding it; the data
 /// is still the data, and a panic is a bug to see, not a reason to hang.
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -1414,6 +1485,7 @@ mod tests {
                 PendingAsk {
                     reply: ApprovalReply::new(0, reply),
                     calls: 2,
+                    calls_json: Vec::new(),
                     since: Instant::now(),
                 },
             ));
@@ -1649,6 +1721,7 @@ mod tests {
                                 PendingAsk {
                                     reply: ApprovalReply::new(0, tx),
                                     calls,
+                                    calls_json: Vec::new(),
                                     since: Instant::now(),
                                 },
                             );
@@ -1833,5 +1906,83 @@ mod tests {
                 Ok(())
             })
             .unwrap();
+    }
+
+    #[test]
+    fn subscribe_attach_replays_live_segment_and_pending_asks_and_reports_closed_turn() {
+        let dir = crate::fixture_directory::create_unique_fixture_directory("svc-attach");
+        let state = Directories::single_root(dir.clone());
+        let service = Service::open(&state);
+        let header = service
+            .create_session(Some(&dir), Some("g"), Some("m"), "off")
+            .unwrap();
+        let live = service.live(&header.id).unwrap();
+        let (reply_tx, _reply_rx) = mpsc::channel();
+        {
+            let mut live = lock(&live);
+            live.recorder.begin_turn_as("r1".into(), "check status");
+            live.recorder.text("halfway through");
+            live.turn.start(OpenTurn {
+                run_id: "r1".into(),
+                backend: Arc::new(Mutex::new(HttpBackend::new(state.clone()))),
+            });
+            assert!(live.turn.insert_ask(
+                "r1-0".into(),
+                PendingAsk {
+                    reply: ApprovalReply::new(0, reply_tx),
+                    calls: 1,
+                    calls_json: vec![json!({
+                        "call_id": "c1",
+                        "tool": "run_command",
+                        "target": ".",
+                        "detail": "cargo test"
+                    })],
+                    since: Instant::now(),
+                },
+            ));
+        }
+
+        let (rx, reply) = service.subscribe_attach(&header.id, "r1").unwrap();
+        assert_eq!(reply["attached"], json!(true));
+        assert_eq!(reply["open"], json!(true));
+        assert_eq!(reply["snapshot_tip"], json!(1));
+        assert!(reply["active_parent"].is_null());
+
+        match rx.recv_timeout(Duration::from_secs(1)).unwrap() {
+            Event::Text {
+                session,
+                run_id,
+                delta,
+            } => {
+                assert_eq!(session, header.id);
+                assert_eq!(run_id, "r1");
+                assert_eq!(delta, "halfway through");
+            }
+            other => panic!("expected replayed Event::Text, got {other:?}"),
+        }
+        match rx.recv_timeout(Duration::from_secs(1)).unwrap() {
+            Event::Ask {
+                session,
+                run_id,
+                ask_id,
+                calls,
+            } => {
+                assert_eq!(session, header.id);
+                assert_eq!(run_id, "r1");
+                assert_eq!(ask_id, "r1-0");
+                assert_eq!(calls.len(), 1);
+                assert_eq!(calls[0]["tool"], json!("run_command"));
+            }
+            other => panic!("expected replayed Event::Ask, got {other:?}"),
+        }
+
+        // Once the turn closes, subscribe_attach reports open=false without stale replays.
+        close_panicked(&live, &header.id, "r1", &[]);
+        let (rx2, reply2) = service.subscribe_attach(&header.id, "r1").unwrap();
+        assert_eq!(reply2["attached"], json!(true));
+        assert_eq!(reply2["open"], json!(false));
+        assert!(rx2.try_recv().is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

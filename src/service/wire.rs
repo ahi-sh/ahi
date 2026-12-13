@@ -271,9 +271,15 @@ pub(crate) fn dispatch(
         )?)),
         "session.subscribe" => {
             let session = session_param(params)?;
-            let receiver = service.subscribe(session, params["after"].as_u64().unwrap_or(0))?;
-            subscribe(session, receiver);
-            Ok(json!({}))
+            if let Some(run_id) = params["attach_run_id"].as_str() {
+                let (receiver, reply) = service.subscribe_attach(session, run_id)?;
+                subscribe(session, receiver);
+                Ok(reply)
+            } else {
+                let receiver = service.subscribe(session, params["after"].as_u64().unwrap_or(0))?;
+                subscribe(session, receiver);
+                Ok(json!({}))
+            }
         }
         "session.settings" => {
             let gateway_model = match (params["gateway"].as_str(), params["model"].as_str()) {

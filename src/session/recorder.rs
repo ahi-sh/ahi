@@ -185,6 +185,13 @@ impl Recorder {
         self.attached().map(|a| &*a.session)
     }
 
+    /// Un-flushed assistant text accumulated in the active turn's current segment.
+    pub(crate) fn current_segment(&self) -> &str {
+        self.attached()
+            .and_then(|a| a.turn.as_ref())
+            .map_or("", |turn| turn.segment.as_str())
+    }
+
     /// Entries written since the last call, in write order.
     pub(crate) fn take_fresh(&mut self) -> Vec<super::Entry> {
         let Some(attached) = self.attached_mut() else {

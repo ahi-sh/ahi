@@ -49,6 +49,9 @@ pub(crate) struct ServiceBackend {
     settings: Option<(String, String, String)>,
     /// The running turn, for `cancel`.
     running: Option<String>,
+    /// True when `running` was attached via `attach_open_turn` rather than
+    /// submitted by this client: exiting the screen detaches instead of cancelling.
+    attached_run: bool,
     /// Bumps per approval batch, like the engine's own counter.
     batches: u64,
     /// Session currently subscribed on this connection so subsequent turns
@@ -66,6 +69,36 @@ pub(crate) struct ServiceBackend {
 /// the same session from disk and the chat continues where it was.
 pub(crate) type Reconnect = Box<dyn FnMut() -> Result<Client, String> + Send>;
 
+/// How a resumed screen attaches to an already-running turn on `ahi serve`.
+pub(crate) struct AttachedTurn {
+    pub(crate) snapshot_tip: u64,
+    pub(crate) active_parent: Option<u64>,
+    pub(crate) receiver: Receiver<ResponseEvent>,
+}
+
+/// Active run metadata returned by `open_run`.
+pub(crate) struct OpenRun {
+    pub(crate) run_id: String,
+    pub(crate) settings: Option<(String, String, String)>,
+}
+
+/// Query `session.get` for an active turn on `session_id`, returning its
+/// `open_run_id` and current settings when a turn is in flight.
+pub(crate) fn open_run(client: &mut Client, session_id: &str) -> Option<OpenRun> {
+    let info = client
+        .call_within("session.get", json!({"session": session_id}), START_CALL)
+        .ok()?;
+    let run_id = info["open_run_id"].as_str()?.to_string();
+    let settings = info.get("settings").and_then(|s| {
+        Some((
+            s["gateway"].as_str()?.to_string(),
+            s["model"].as_str()?.to_string(),
+            s["thinking"].as_str().unwrap_or("off").to_string(),
+        ))
+    });
+    Some(OpenRun { run_id, settings })
+}
+
 impl ServiceBackend {
     pub(crate) fn new(
         client: Client,
@@ -80,11 +113,74 @@ impl ServiceBackend {
             actions,
             settings: None,
             running: None,
+            attached_run: false,
             batches: 0,
             subscribed_session: None,
             subscription_alive: Arc::new(AtomicBool::new(false)),
             reconnect: None,
         }
+    }
+
+    pub(crate) fn seed_settings(&mut self, settings: Option<(String, String, String)>) {
+        if let Some(settings) = settings {
+            self.settings = Some(settings);
+        }
+    }
+
+    /// Subscribe atomically to an in-flight turn on `self.session` and start
+    /// forwarding its live events. Returns `Ok(None)` if the turn already
+    /// closed before subscribing or if an older service ignored `attach_run_id`.
+    pub(crate) fn attach_open_turn(
+        &mut self,
+        run_id: &str,
+    ) -> Result<Option<AttachedTurn>, String> {
+        let Some(session) = self.session.clone() else {
+            return Ok(None);
+        };
+        let reply = self.call(
+            "session.subscribe",
+            json!({"session": session, "attach_run_id": run_id}),
+        )?;
+        if reply["attached"].as_bool() != Some(true) {
+            return Ok(None);
+        }
+        self.subscribed_session = Some(session.clone());
+        self.subscription_alive.store(true, Ordering::Release);
+        if reply["open"].as_bool() != Some(true) {
+            return Ok(None);
+        }
+        let snapshot_tip = reply["snapshot_tip"].as_u64().unwrap_or(0);
+        let active_parent = reply["active_parent"].as_u64();
+        let (sender, receiver) = mpsc::channel();
+        self.running = Some(run_id.to_string());
+        self.attached_run = true;
+        let client = Arc::clone(&self.client);
+        let events = self
+            .client
+            .lock()
+            .map(|client| client.events())
+            .unwrap_or_default();
+        let batch_base = self.batches;
+        self.batches += 64;
+        let subscription_alive = Arc::clone(&self.subscription_alive);
+        let run_id = run_id.to_string();
+        thread::spawn(move || {
+            follow(
+                client,
+                events,
+                session,
+                run_id,
+                snapshot_tip,
+                batch_base,
+                subscription_alive,
+                sender,
+            )
+        });
+        Ok(Some(AttachedTurn {
+            snapshot_tip,
+            active_parent,
+            receiver,
+        }))
     }
 
     /// Reconnect through the local socket: `ensure_running`, then a new
@@ -359,6 +455,7 @@ impl CompletionBackend for ServiceBackend {
             return receiver;
         }
         self.running = Some(run_id.clone());
+        self.attached_run = false;
         let client = Arc::clone(&self.client);
         let events = self
             .client
@@ -374,6 +471,7 @@ impl CompletionBackend for ServiceBackend {
                 events,
                 session,
                 run_id,
+                0,
                 batch_base,
                 subscription_alive,
                 sender,
@@ -387,6 +485,7 @@ impl CompletionBackend for ServiceBackend {
     /// closes the turn by its own grace and deadline. Nothing it says after
     /// this reaches the transcript.
     fn cancel(&mut self) {
+        self.attached_run = false;
         self.subscription_alive.store(false, Ordering::Release);
         if let (Some(session), Some(run_id)) = (self.session.clone(), self.running.take()) {
             let client = Arc::clone(&self.client);
@@ -403,6 +502,14 @@ impl CompletionBackend for ServiceBackend {
     }
 
     fn cancel_on_exit(&mut self) -> Result<(), String> {
+        if self.attached_run {
+            // Detach cleanly without cancelling a turn started by another client
+            // (e.g. a sub-agent or `ahi exec`). Explicit Esc still cancels.
+            self.running = None;
+            self.attached_run = false;
+            self.subscription_alive.store(false, Ordering::Release);
+            return Ok(());
+        }
         let (Some(session), Some(run_id)) = (self.session.clone(), self.running.take()) else {
             return Ok(());
         };
@@ -454,22 +561,25 @@ impl CompletionBackend for ServiceBackend {
         self.session = None;
         self.settings = None;
         self.running = None;
+        self.attached_run = false;
         self.subscribed_session = None;
         self.subscription_alive.store(false, Ordering::Release);
     }
 }
 
 /// Turn the session's events into the screen's events until the turn closes.
+#[allow(clippy::too_many_arguments)]
 fn follow(
     client: Arc<Mutex<Client>>,
     events: crate::service::client::Events,
     session: String,
     run_id: String,
+    initial_last_seq: u64,
     mut batch: u64,
     subscription_alive: Arc<AtomicBool>,
     sender: Sender<ResponseEvent>,
 ) {
-    let mut last_seq = 0u64;
+    let mut last_seq = initial_last_seq;
     loop {
         // Wait on the events alone, never holding the client: the approval
         // thread needs it to answer, and so does `cancel`.
@@ -502,11 +612,22 @@ fn follow(
             } if *id == run_id => sender.send(ResponseEvent::TextDelta(delta)).is_err(),
             Event::Entry { entry, .. } => {
                 if let Some(seq) = entry["seq"].as_u64() {
-                    last_seq = last_seq.max(seq);
-                }
-                match entry_event(&entry) {
-                    Some(events) => events.into_iter().any(|event| sender.send(event).is_err()),
-                    None => false,
+                    if seq <= last_seq {
+                        false
+                    } else {
+                        last_seq = seq;
+                        match entry_event(&entry) {
+                            Some(events) => {
+                                events.into_iter().any(|event| sender.send(event).is_err())
+                            }
+                            None => false,
+                        }
+                    }
+                } else {
+                    match entry_event(&entry) {
+                        Some(events) => events.into_iter().any(|event| sender.send(event).is_err()),
+                        None => false,
+                    }
                 }
             }
             // Fell behind: pick the stream up again from the last entry seen,
@@ -1060,6 +1181,175 @@ mod tests {
             thread::sleep(Duration::from_millis(20));
         }
         drop(backend);
+        let _ = fs::remove_file(&socket);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn live_attach_streams_in_flight_turn_detaches_on_exit_and_cancels_on_esc() {
+        let dir = crate::fixture_directory::create_unique_fixture_directory("service-live-attach");
+        let state_dir = dir.join("state");
+        let work_dir = dir.join("work");
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::create_dir_all(&work_dir).unwrap();
+        let state = Directories::single_root(state_dir);
+
+        // Controllable SSE server: writes chunk 1 immediately, waits on a gate
+        // channel, then writes chunk 2 and closes.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let (chunk1_sent_tx, chunk1_sent_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let gw = thread::spawn(move || {
+            for turn in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut length = 0usize;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if let Some((name, value)) = line.split_once(':') {
+                        if name.eq_ignore_ascii_case("content-length") {
+                            length = value.trim().parse().unwrap();
+                        }
+                    }
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                let mut discard = vec![0; length];
+                reader.read_exact(&mut discard).unwrap();
+                let first = format!(
+                    "data: {}\n\n",
+                    json!({"choices":[{"index":0,"delta":{"content":format!("hello-{turn} ")}}]})
+                );
+                let second = format!(
+                    "data: {}\n\ndata: [DONE]\n\n",
+                    json!({"choices":[{"index":0,"delta":{"content":"world"},"finish_reason":"stop"}]})
+                );
+                let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+                let _ = stream.write_all(header.as_bytes());
+                let _ = write!(stream, "{:x}\r\n{}\r\n", first.len(), first);
+                let _ = stream.flush();
+                let _ = chunk1_sent_tx.send(());
+                let _ = release_rx.recv();
+                let _ = write!(stream, "{:x}\r\n{}\r\n0\r\n\r\n", second.len(), second);
+                let _ = stream.flush();
+            }
+        });
+
+        let config = serde_json::json!({
+            "providers": {
+                "local": {
+                    "api": "openai-completions",
+                    "baseUrl": url,
+                    "apiKey": "gateway",
+                    "models": [{"id": "vendor/model"}]
+                }
+            }
+        });
+        fs::write(
+            state.config.join("models.json"),
+            serde_json::to_string(&config).unwrap(),
+        )
+        .unwrap();
+
+        let socket = std::env::temp_dir().join(format!(
+            "ahi-attach-{}-{}.sock",
+            std::process::id(),
+            crate::session::run_id()
+        ));
+        let _ = fs::remove_file(&socket);
+        let serve_state = state.clone();
+        let serve_socket = socket.clone();
+        let server = thread::spawn(move || {
+            let _ = crate::serve::run(&serve_state, Some(&serve_socket), false);
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while crate::serve::try_connect(&socket).is_none() {
+            assert!(std::time::Instant::now() < deadline, "server never bound");
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        // 1) Client 1 starts a turn; Client 2 attaches mid-stream and observes
+        //    both the replayed first chunk and the live second chunk.
+        let client1 = Client::listening(&state, &socket).unwrap();
+        let mut backend1 = ServiceBackend::new(client1, None, work_dir.clone(), None);
+        let rx1 = backend1.submit(request("first"));
+        chunk1_sent_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        // Wait until the service has processed chunk 1 into the live turn.
+        assert_eq!(
+            match rx1.recv_timeout(Duration::from_secs(5)).unwrap() {
+                ResponseEvent::TextDelta(t) => t,
+                other => panic!("expected first delta on client1, got {other:?}"),
+            },
+            "hello-0 "
+        );
+        let session_id = backend1.session_id().unwrap().to_string();
+
+        let mut client2 = Client::listening(&state, &socket).unwrap();
+        let open = open_run(&mut client2, &session_id).expect("open run");
+        let mut backend2 =
+            ServiceBackend::new(client2, Some(session_id.clone()), work_dir.clone(), None);
+        backend2.seed_settings(open.settings);
+        let attached = backend2
+            .attach_open_turn(&open.run_id)
+            .unwrap()
+            .expect("attached to live turn");
+        assert!(attached.snapshot_tip >= 1);
+        assert!(attached.active_parent.is_none());
+
+        release_tx.send(()).unwrap();
+        let seen2 = collect(&attached.receiver, |_| {});
+        assert_eq!(seen2, ["text hello-0 ", "text world", "Completed"]);
+        let rest1 = collect(&rx1, |_| {});
+        assert_eq!(rest1, ["text world", "Completed"]);
+
+        // 2) Quitting an attached TUI (`cancel_on_exit`) detaches without cancelling.
+        let rx1 = backend1.submit(request("second"));
+        chunk1_sent_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let _ = rx1.recv_timeout(Duration::from_secs(5)).unwrap();
+        let mut client3 = Client::listening(&state, &socket).unwrap();
+        let open2 = open_run(&mut client3, &session_id).expect("second open run");
+        let mut backend3 =
+            ServiceBackend::new(client3, Some(session_id.clone()), work_dir.clone(), None);
+        let attached3 = backend3
+            .attach_open_turn(&open2.run_id)
+            .unwrap()
+            .expect("attached to second turn");
+        backend3.cancel_on_exit().unwrap();
+        drop(attached3);
+        release_tx.send(()).unwrap();
+        assert_eq!(collect(&rx1, |_| {}), ["text world", "Completed"]);
+
+        // 3) Explicit Esc (`cancel`) from an attached TUI cancels the turn.
+        let rx1 = backend1.submit(request("third"));
+        chunk1_sent_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let _ = rx1.recv_timeout(Duration::from_secs(5)).unwrap();
+        let mut client4 = Client::listening(&state, &socket).unwrap();
+        let open3 = open_run(&mut client4, &session_id).expect("third open run");
+        let mut backend4 =
+            ServiceBackend::new(client4, Some(session_id.clone()), work_dir.clone(), None);
+        let _attached4 = backend4
+            .attach_open_turn(&open3.run_id)
+            .unwrap()
+            .expect("attached to third turn");
+        backend4.cancel();
+        let seen_cancelled = collect(&rx1, |_| {});
+        let _ = release_tx.send(());
+        assert!(
+            seen_cancelled.iter().any(|item| item.contains("cancelled")),
+            "expected cancellation on client1, got {seen_cancelled:?}"
+        );
+
+        drop(backend1);
+        drop(backend2);
+        drop(backend3);
+        drop(backend4);
+        let _ = crate::serve::stop(&state, Some(&socket));
+        server.join().unwrap();
+        gw.join().unwrap();
         let _ = fs::remove_file(&socket);
         let _ = fs::remove_dir_all(dir);
     }
