@@ -2238,16 +2238,10 @@ impl ChatScreen {
             }
             ResponseEvent::Usage {
                 input_tokens,
-                output_tokens,
-                cached_input_tokens,
                 cost_usd,
+                ..
             } => {
-                self.meters.record_usage(
-                    input_tokens,
-                    output_tokens,
-                    cached_input_tokens,
-                    cost_usd,
-                );
+                self.meters.record_usage(input_tokens, cost_usd);
                 false
             }
             ResponseEvent::ContextWindow(window) => {
@@ -3935,13 +3929,13 @@ mod tests {
             detail: None,
             elapsed: None,
         });
-        screen.meters.input_tokens = Some(12);
+        screen.meters.context_tokens = Some(12);
         screen.set_input_text("/clear");
         screen
             .apply_action(KeyAction::Submit, &mut backend)
             .unwrap();
         assert!(screen.messages().is_empty());
-        assert_eq!(screen.meters().input_tokens, None);
+        assert_eq!(screen.meters().context_tokens, None);
 
         screen.set_input_text("/no-such");
         screen
@@ -3983,14 +3977,9 @@ mod tests {
         screen.location_directory = "~/Work/gh/ahi".to_string();
         screen.location_git = Some(clean_main());
         screen.set_meters(SessionMeters {
-            input_tokens: Some(139_000),
-            output_tokens: Some(11_000),
-            cached_input_tokens: Some(1_200_000),
             cost_usd: Some(0.502),
-            subscription_sign_in: true,
             context_tokens: Some(77_248),
             context_window: Some(272_000),
-            automatic_compaction: true,
         });
         screen.messages.push(ChatMessage {
             role: TranscriptRole::Operator,
@@ -4088,11 +4077,9 @@ mod tests {
             }),
         });
         screen.set_meters(SessionMeters {
-            input_tokens: Some(5),
-            output_tokens: Some(5),
+            cost_usd: None,
             context_tokens: Some(10),
             context_window: Some(128_000),
-            ..SessionMeters::default()
         });
         for width in [80, 120] {
             let mut terminal = Terminal::new(TestBackend::new(width, 16)).unwrap();
@@ -5003,11 +4990,9 @@ mod tests {
         screen.location_directory = "~/Work/gh/ahi".to_string();
         screen.location_git = Some(clean_main());
         screen.set_meters(SessionMeters {
-            input_tokens: Some(5),
-            output_tokens: Some(5),
+            cost_usd: None,
             context_tokens: Some(10),
             context_window: Some(128_000),
-            ..SessionMeters::default()
         });
         let rows = draw_lines(&mut screen, 40, 16);
         assert_eq!(rows[15], "…   main (openai) gpt-6.1-sol • medium");

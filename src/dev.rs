@@ -326,12 +326,30 @@ pub fn resolve_runtime(
 pub fn find_executable(name: &str) -> Option<PathBuf> {
     let candidate = Path::new(name);
     if candidate.components().count() > 1 {
-        return candidate.is_file().then(|| candidate.to_path_buf());
+        return is_executable_file(candidate).then(|| candidate.to_path_buf());
     }
     let paths = env::var_os("PATH")?;
     env::split_paths(&paths)
         .flat_map(|dir| executable_names(name).map(move |n| dir.join(n)))
-        .find(|path| path.is_file())
+        .find(|path| is_executable_file(path))
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
 }
 
 #[cfg(windows)]
@@ -569,6 +587,11 @@ impl Session {
                 self.image
             )));
         }
+        self.exec_present(command)
+    }
+
+    /// Run `command` in an image already known to be present (e.g. after `ensure`).
+    fn exec_present(&self, command: &[OsString]) -> Result<ExitStatus> {
         let tty = std::io::stdin().is_terminal();
         let args = run_arguments(&self.image, command, &self.workdir, tty);
         self.command()
@@ -653,10 +676,12 @@ pub fn run(action: Action, options: &Options, dirs: &Directories) -> Result<i32>
         Action::Build => session.build(options.from.as_deref(), options.rebuild)?,
         Action::Status => session.status()?,
         Action::Clean => session.clean()?,
-        Action::Enter | Action::Shell => {
-            if action == Action::Enter {
-                session.ensure(options)?;
-            }
+        Action::Enter => {
+            session.ensure(options)?;
+            let status = session.exec_present(&[OsString::from(&session.shell)])?;
+            return Ok(status.code().unwrap_or(1));
+        }
+        Action::Shell => {
             let status = session.shell()?;
             return Ok(status.code().unwrap_or(1));
         }
@@ -667,7 +692,7 @@ pub fn run(action: Action, options: &Options, dirs: &Directories) -> Result<i32>
                 ));
             }
             session.ensure(options)?;
-            let status = session.exec(&options.command)?;
+            let status = session.exec_present(&options.command)?;
             return Ok(status.code().unwrap_or(1));
         }
     }
@@ -857,6 +882,13 @@ mod tests {
         let dir = crate::fixture_directory::create_unique_fixture_directory("dev-runtime");
         let fake = dir.join("fake-runtime");
         fs::write(&fake, b"").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&fake, fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(resolve_runtime(None, Some(fake.to_str().unwrap()), None).is_err());
+            fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+        }
         assert_eq!(
             resolve_runtime(None, Some(fake.to_str().unwrap()), None).unwrap(),
             fake

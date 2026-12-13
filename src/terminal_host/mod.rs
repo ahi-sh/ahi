@@ -223,7 +223,8 @@ impl Client {
         })
     }
 
-    /// Explicit executable selection, also used by disposable contract fixtures.
+    /// Explicit executable selection, used by disposable contract fixtures.
+    #[cfg(test)]
     pub fn with_executable(mut self, executable: PathBuf) -> Self {
         self.executable = executable;
         self
@@ -413,31 +414,6 @@ impl Operation {
         }
         Ok(())
     }
-}
-/// Close a positively identified, dedicated Rex session. No focus or label resolution.
-pub(crate) fn close_rex_session(handle: &Handle) -> Result<()> {
-    handle.validate()?;
-    let Target::Rex { server, session } = &handle.target else {
-        return Err(Error::input("not a Rex session"));
-    };
-    transport::call(
-        std::path::Path::new("rex"),
-        &Call {
-            argv: vec![
-                "--autostart=false".into(),
-                "--server".into(),
-                server.clone(),
-                "--timeout".into(),
-                "10s".into(),
-                "kill".into(),
-                session.clone(),
-            ],
-            stdin: None,
-            response: Response::Text,
-        },
-        Duration::from_secs(12),
-    )
-    .map(|_| ())
 }
 fn name(value: &str) -> Result<()> {
     if value.is_empty()

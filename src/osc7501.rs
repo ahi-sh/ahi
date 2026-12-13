@@ -17,6 +17,7 @@
 //! ```
 
 use std::io::{self, IsTerminal, Write};
+#[cfg(test)]
 use std::sync::{Arc, Mutex};
 
 /// What the program says it is doing. The words are the protocol's.
@@ -91,11 +92,17 @@ pub fn encode(report: &Report<'_>) -> String {
         }
         fields.push("app=ahi".to_string());
         if !report.title.is_empty() {
-            fields.push(format!("title={}", base64(report.title.as_bytes())));
+            fields.push(format!(
+                "title={}",
+                crate::util::base64::encode_standard(report.title.as_bytes())
+            ));
         }
         let msg = first_line(report.msg);
         if !msg.is_empty() {
-            fields.push(format!("msg={}", base64(msg.as_bytes())));
+            fields.push(format!(
+                "msg={}",
+                crate::util::base64::encode_standard(msg.as_bytes())
+            ));
         }
     }
     format!("\x1b]7501;{}\x1b\\", fields.join(":"))
@@ -118,34 +125,6 @@ fn first_line(text: &str) -> &str {
     &line[..end]
 }
 
-/// Standard base64 with padding, as herdr-core decodes it. Written out here
-/// because ahi has no direct `base64` dependency and this is the one use.
-fn base64(bytes: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let b = [
-            chunk[0],
-            *chunk.get(1).unwrap_or(&0),
-            *chunk.get(2).unwrap_or(&0),
-        ];
-        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
-        out.push(TABLE[((n >> 18) & 63) as usize] as char);
-        out.push(TABLE[((n >> 12) & 63) as usize] as char);
-        out.push(if chunk.len() > 1 {
-            TABLE[((n >> 6) & 63) as usize] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            TABLE[(n & 63) as usize] as char
-        } else {
-            '='
-        });
-    }
-    out
-}
-
 /// Where reports go: stdout when it is a terminal, a buffer in tests, or
 /// nowhere. Cheap to clone; one per screen.
 #[derive(Clone)]
@@ -157,6 +136,7 @@ pub struct Reporter {
 enum Sink {
     Silent,
     Stdout,
+    #[cfg(test)]
     Buffer(Arc<Mutex<Vec<u8>>>),
 }
 
@@ -172,11 +152,13 @@ impl Reporter {
     }
 
     /// Never writes. For a program whose stdout carries data.
+    #[cfg(test)]
     pub fn silent() -> Self {
         Self { sink: Sink::Silent }
     }
 
     /// Collects every sequence in `buffer`, for tests.
+    #[cfg(test)]
     pub fn buffered(buffer: Arc<Mutex<Vec<u8>>>) -> Self {
         Self {
             sink: Sink::Buffer(buffer),
@@ -197,6 +179,7 @@ impl Reporter {
                 let _ = stdout.write_all(encoded.as_bytes());
                 let _ = stdout.flush();
             }
+            #[cfg(test)]
             Sink::Buffer(buffer) => {
                 if let Ok(mut buffer) = buffer.lock() {
                     buffer.extend_from_slice(encoded.as_bytes());
@@ -237,12 +220,13 @@ mod tests {
 
     #[test]
     fn base64_matches_the_standard_alphabet_and_padding() {
-        assert_eq!(base64(b""), "");
-        assert_eq!(base64(b"f"), "Zg==");
-        assert_eq!(base64(b"fo"), "Zm8=");
-        assert_eq!(base64(b"foo"), "Zm9v");
-        assert_eq!(base64(b"foobar"), "Zm9vYmFy");
-        assert_eq!(base64("ahi · é".as_bytes()), "YWhpIMK3IMOp");
+        let encode = crate::util::base64::encode_standard;
+        assert_eq!(encode(b""), "");
+        assert_eq!(encode(b"f"), "Zg==");
+        assert_eq!(encode(b"fo"), "Zm8=");
+        assert_eq!(encode(b"foo"), "Zm9v");
+        assert_eq!(encode(b"foobar"), "Zm9vYmFy");
+        assert_eq!(encode("ahi · é".as_bytes()), "YWhpIMK3IMOp");
     }
 
     #[test]

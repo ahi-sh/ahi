@@ -231,7 +231,6 @@ pub(super) enum Arguments {
         name: Vec<String>,
         file: Option<String>,
     },
-    LocalDelegate(crate::delegation::local::Task),
     /// A task for a worker. `worker` holds the one label, as a list so
     /// policy matches it the way it matches an argv prefix.
     Delegate {
@@ -268,7 +267,6 @@ impl PreparedCall {
             return &destination.name;
         }
         match &self.arguments {
-            Arguments::LocalDelegate(_) => return crate::delegation::local::SELECTOR,
             Arguments::Delegate { worker, .. } => return &worker[0],
             Arguments::Skill { name, .. } => return &name[0],
             _ => {}
@@ -286,7 +284,6 @@ impl PreparedCall {
     pub(super) fn argv(&self) -> &[String] {
         match &self.arguments {
             Arguments::Command { argv, .. } | Arguments::SkillCommand { argv, .. } => argv,
-            Arguments::LocalDelegate(_) => crate::delegation::local::selector(),
             Arguments::Delegate { worker, .. } => worker,
             Arguments::Skill { name, .. } => name,
             _ => &[],
@@ -328,9 +325,6 @@ impl PreparedCall {
                 Some(file) => format!("reference {file}"),
                 None => "the skill's text".to_string(),
             },
-            Arguments::LocalDelegate(task) => {
-                format!("{} prompt(s) in Rex scratch", 1 + task.follow_ups.len())
-            }
             Arguments::Delegate { prompt, task, .. } => format!(
                 "{} lines{}",
                 write_file::line_count(prompt),
@@ -941,15 +935,6 @@ pub(super) fn prepare_with_targets(
         BuiltinTool::WorkspaceCheckpoint => return checkpoint::prepare(call),
         BuiltinTool::InspectBuildContext => return build_context::prepare(call),
         BuiltinTool::LookupSymbol => return symbol_lookup::prepare(call),
-        BuiltinTool::Delegate if call.arguments.contains_key("local") => {
-            return Ok(PreparedCall {
-                tool,
-                path: String::new(),
-                arguments: Arguments::LocalDelegate(crate::delegation::local::Task::parse(
-                    Value::Object(call.arguments.clone()),
-                )?),
-            });
-        }
         BuiltinTool::ReadFile
         | BuiltinTool::ReadFiles
         | BuiltinTool::ListDir
@@ -1546,7 +1531,6 @@ pub(super) fn execute(
             })
         }
         Arguments::Skill { name, file } => load_skill::run(name, file, skills),
-        Arguments::LocalDelegate(_) => Err("no service-bound local delegation profile".into()),
         Arguments::Delegate {
             worker,
             prompt,

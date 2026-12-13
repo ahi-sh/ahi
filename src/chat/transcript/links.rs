@@ -144,7 +144,7 @@ pub(crate) fn file_refs(text: &str) -> Vec<FileRef> {
         while start < end && is_opening(bytes[start]) {
             start += 1;
         }
-        let end = trim_ref_end(text, start, end);
+        let end = trim_url_end(text, start, end);
         if end > start && end - start <= MAX_REF_BYTES {
             if let Some(file_ref) = parse_ref(text, start, end) {
                 found.push(file_ref);
@@ -229,28 +229,6 @@ fn is_token_char(c: char) -> bool {
 
 fn is_opening(b: u8) -> bool {
     matches!(b, b'(' | b'[' | b'{' | b'"' | b'\'' | b'`')
-}
-
-/// Trailing punctuation, quotes, and closers that are not balanced inside the
-/// token are not part of the path.
-fn trim_ref_end(text: &str, start: usize, mut end: usize) -> usize {
-    loop {
-        let run = &text[start..end];
-        let Some(last) = run.chars().next_back() else {
-            return end;
-        };
-        let drop = match last {
-            '.' | ',' | ';' | ':' | '!' | '?' | '\'' | '"' | '`' | '*' => true,
-            ')' => count(run, '(') < count(run, ')'),
-            ']' => count(run, '[') < count(run, ']'),
-            '}' => count(run, '{') < count(run, '}'),
-            _ => false,
-        };
-        if !drop {
-            return end;
-        }
-        end -= last.len_utf8();
-    }
 }
 
 /// Split `path[:line[:col]]`, then apply the path rules.

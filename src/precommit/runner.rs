@@ -304,9 +304,10 @@ fn run_local_hook(
         hook.language_source
             .as_deref()
             .unwrap_or(if script { "script" } else { "system" });
-    if policy.authorize_system(&hook.id, &hook.entry) != SystemAuth::Allowed {
+    let auth = policy.authorize_system(&hook.id, &hook.entry);
+    if auth != SystemAuth::Allowed {
         let mut message = policy::policy_snippet(&hook.id, &hook.entry, written);
-        if policy.authorize_system(&hook.id, &hook.entry) == SystemAuth::EntryMismatch {
+        if auth == SystemAuth::EntryMismatch {
             message.push_str(
                 "\nThe id is listed, but the entry string does not match. ahi compares the entry exactly and does not invoke a shell.\n",
             );

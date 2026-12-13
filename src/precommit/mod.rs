@@ -12,4 +12,3 @@ pub mod output;
 pub(crate) mod paths;
 pub mod policy;
 pub mod runner;
-pub mod store;

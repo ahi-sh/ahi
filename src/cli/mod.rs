@@ -1,4 +1,3 @@
-mod delegate;
 #[cfg(feature = "ip")]
 mod ip;
 mod precommit;
@@ -14,7 +13,6 @@ use crate::harness;
 use crate::precommit::config::discover_config;
 use crate::precommit::git::repo_root;
 use crate::precommit::policy;
-use crate::precommit::store::{self, Store};
 use crate::VERSION;
 use clap::{Parser, Subcommand};
 
@@ -87,18 +85,6 @@ enum Command {
     Version(VersionArgs),
     /// Control an external Rex or hc terminal host (not ahi's TUI or session protocol).
     TerminalHost(terminal_host::Options),
-    /// Operator-only: run one bounded, tool-less child turn as a worker process in a Rex session (experimental).
-    ///
-    /// `launch` reserves a private receipt and an empty scratch directory,
-    /// then asks the configured Rex server to start `ahi` as the worker in
-    /// the given session; no Rex client needs to be attached. The worker
-    /// claims the assignment once, runs the turn on the exact model, and
-    /// publishes a structured result that `status` reads back. Nothing here
-    /// is offered to a model.
-    Delegate(delegate::Options),
-    /// The worker side of `ahi delegate`; started by the terminal host, not by hand.
-    #[command(hide = true, name = "internal-worker")]
-    InternalWorker(delegate::WorkerArgs),
     /// Run precommit checks, inspect configuration, and manage Git hook integration.
     Precommit {
         #[command(subcommand)]
@@ -131,12 +117,12 @@ enum Command {
         #[command(subcommand)]
         command: HooksCommand,
     },
-    /// Replace this binary with the latest release, verified by its build attestation (Linux only).
+    /// Replace this binary with the latest release, verified by its build attestation (Linux and macOS arm64).
     ///
-    /// Downloads `ahi-<version>-sha256sums.txt` and the archive for this target,
+    /// Downloads the release checksums and archive for this target,
     /// verifies both against their GitHub build-provenance attestations with the
     /// `gh` CLI, then atomically renames the new binary over the running one.
-    /// Refuses a target it cannot verify. macOS and Windows use `cargo install
+    /// Refuses a target it cannot verify. Other platforms use `cargo install
     /// ahi --locked` instead.
     Update,
     /// Deprecated: use `ahi precommit migrate` with the same arguments.
@@ -523,14 +509,6 @@ pub fn run() -> ExitCode {
             ExitCode::SUCCESS
         }
         Command::TerminalHost(options) => ExitCode::from(terminal_host::run(options)),
-        Command::Delegate(options) => match directories(&cli) {
-            Ok(dirs) => ExitCode::from(delegate::run(&dirs, options)),
-            Err(err) => {
-                eprintln!("error: {err}");
-                ExitCode::from(3)
-            }
-        },
-        Command::InternalWorker(args) => ExitCode::from(delegate::worker(args)),
         Command::Precommit { command } => precommit::dispatch(&cli, command),
         #[cfg(feature = "ip")]
         Command::Ip { command } => ip::dispatch(command),
@@ -728,17 +706,7 @@ fn doctor(cli: &Cli) -> ExitCode {
             println!("models.json: {}", dirs.config.display());
             println!("data: {}", dirs.data.display());
             println!("state: {}", dirs.state.display());
-            match Store::open(&dirs.cache) {
-                Ok(store) => {
-                    let mode = if store.is_writable() {
-                        "writable"
-                    } else {
-                        "read-only"
-                    };
-                    println!("cache: {} ({mode})", store.root().display());
-                }
-                Err(err) => println!("cache: {} ({err})", dirs.cache.display()),
-            }
+            println!("cache: {}", dirs.cache.display());
             for path in crate::directories::exposed_paths(&dirs) {
                 println!(
                     "warning: {} is readable by other users; ahi expects 0700 directories and 0600 files",
@@ -748,7 +716,7 @@ fn doctor(cli: &Cli) -> ExitCode {
         }
         Err(err) => println!("directories: {err}"),
     }
-    println!("scratch: {}", store::scratch_dir().display());
+    println!("scratch: {}", env::temp_dir().display());
     match crate::dev::resolve_runtime(
         None,
         env::var(crate::dev::RUNTIME_ENV).ok().as_deref(),

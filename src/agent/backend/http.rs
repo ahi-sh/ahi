@@ -55,11 +55,6 @@ pub(crate) struct HttpBackend {
     caller: Caller,
     /// Bounds every tool call of a turn; `None` is the chat's unbounded turn.
     deadline: Option<Instant>,
-    /// `false` is a hard ceiling: no tool root is resolved, no policy file is
-    /// read, and the model is offered no tool schema. Used by the delegation
-    /// worker, whose scratch directory must not be able to raise its powers.
-    tools_enabled: bool,
-    local: Option<crate::delegation::local::Profile>,
     frozen: Option<crate::tool_policy::ActionPolicy>,
     grants: SessionGrants,
     scratch: crate::tools::Scratch,
@@ -82,8 +77,6 @@ impl HttpBackend {
             actions: None,
             caller: Caller::default(),
             deadline: None,
-            tools_enabled: true,
-            local: None,
             frozen: None,
             grants: SessionGrants::default(),
             scratch: Default::default(),
@@ -122,24 +115,8 @@ impl HttpBackend {
         self
     }
 
-    pub(crate) fn with_local_profile(
-        mut self,
-        local: Option<crate::delegation::local::Profile>,
-    ) -> Self {
-        self.local = local;
-        self
-    }
-
     pub(crate) fn with_frozen_policy(mut self, policy: crate::tool_policy::ActionPolicy) -> Self {
         self.frozen = Some(policy);
-        self
-    }
-
-    /// Run every turn without tools, whatever the working directory holds.
-    /// Unlike an empty workspace this never consults a policy file, so a
-    /// planted `ahi.tools.yaml` cannot enable anything.
-    pub(crate) fn without_tools(mut self) -> Self {
-        self.tools_enabled = false;
         self
     }
 
@@ -211,18 +188,14 @@ impl CompletionBackend for HttpBackend {
         self.cancel = Arc::clone(&cancel);
         let caller = self.caller.clone();
         let deadline = self.deadline;
-        let tools_enabled = self.tools_enabled;
         let frozen = self.frozen.clone();
-        let local = self.local.clone();
         let handle = std::thread::spawn(move || {
             let workspace = workspace.or_else(|| std::env::current_dir().ok());
             let result = complete(
                 &state,
                 ToolSource {
-                    local,
                     frozen,
                     workspace: workspace.as_deref(),
-                    tools_enabled,
                     actions: actions.as_deref(),
                     caller,
                     scratch,
@@ -304,12 +277,10 @@ fn cancelled(cancel: &AtomicBool) -> Result<()> {
 /// Where a turn's tool policy comes from: the workspace's `ahi.tools.yaml`
 /// unless an explicit `actions` file replaces it.
 struct ToolSource<'a> {
-    local: Option<crate::delegation::local::Profile>,
     frozen: Option<crate::tool_policy::ActionPolicy>,
     scratch: crate::tools::Scratch,
     /// Tool root; `None` disables tools for the turn.
     workspace: Option<&'a Path>,
-    tools_enabled: bool,
     actions: Option<&'a Path>,
     caller: Caller,
     deadline: Option<Instant>,
@@ -334,11 +305,9 @@ fn complete(
         protocol::emit(sender, ResponseEvent::ContextWindow(window.get()))?;
     }
     let ToolSource {
-        local,
         frozen,
         scratch,
         workspace,
-        tools_enabled,
         actions,
         caller,
         deadline,
@@ -357,27 +326,22 @@ fn complete(
     let child = caller.origin == crate::agent::Origin::Delegate;
     let mut tool_rounds = 0usize;
     let mode = request.mode.clone();
-    let mut tools = if tools_enabled {
-        ToolRuntime::load(
-            &paths,
-            state,
-            &request.selection.gateway,
-            connection.destination(),
-            grants,
-            actions,
-            TurnContext {
-                local,
-                frozen,
-                scratch,
-                mode: request.mode,
-                caller,
-                deadline,
-                cancel: Arc::clone(cancel),
-            },
-        )?
-    } else {
-        None
-    };
+    let mut tools = ToolRuntime::load(
+        &paths,
+        state,
+        &request.selection.gateway,
+        connection.destination(),
+        grants,
+        actions,
+        TurnContext {
+            frozen,
+            scratch,
+            mode: request.mode,
+            caller,
+            deadline,
+            cancel: Arc::clone(cancel),
+        },
+    )?;
     // The request's history is the turn's working transcript; tool exchanges
     // are appended to it, never copied.
     let ChatRequest {

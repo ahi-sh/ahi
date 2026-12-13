@@ -454,17 +454,7 @@ fn device_id(state: &Path) -> Result<String> {
             let mut bytes = [0_u8; 16];
             getrandom::fill(&mut bytes)
                 .map_err(|_| Error::new("cannot generate OpenAI device id"))?;
-            bytes[6] = (bytes[6] & 15) | 64;
-            bytes[8] = (bytes[8] & 63) | 128;
-            let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
-            let uuid = format!(
-                "{}-{}-{}-{}-{}",
-                &hex[..8],
-                &hex[8..12],
-                &hex[12..16],
-                &hex[16..20],
-                &hex[20..]
-            );
+            let uuid = crate::util::format_uuid_v4(bytes);
             file.write_all(uuid.as_bytes())
                 .and_then(|()| file.sync_all())
                 .map_err(|_| Error::new("cannot write OpenAI device id"))?;
@@ -498,7 +488,8 @@ fn device_id(state: &Path) -> Result<String> {
 }
 
 fn authorization_url(verifier: &str, state: &str, nonce: &str, device: &str) -> String {
-    let challenge = base64url(&Sha256::digest(verifier.as_bytes()));
+    let challenge =
+        crate::util::base64::encode_url_safe_no_pad(&Sha256::digest(verifier.as_bytes()));
     let host = format!("urn:uuid:{device}");
     let fields = [
         ("client_id", OPENAI_CLIENT_ID),
