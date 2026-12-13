@@ -171,6 +171,15 @@ impl ServiceHooks {
             )
             .map_err(|err| err.message)
     }
+
+    /// Local daemon socket path when connected over a Unix socket (`None` for
+    /// in-process or `--via` bridges).
+    pub(crate) fn socket(&self) -> Option<PathBuf> {
+        self.client
+            .lock()
+            .ok()
+            .and_then(|client| client.socket().map(PathBuf::from))
+    }
 }
 
 struct ActiveTurnGuard(Arc<AtomicBool>);

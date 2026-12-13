@@ -26,6 +26,7 @@ mod status;
 pub(crate) mod thinking;
 pub(crate) mod transcript;
 mod usage;
+mod worker_view;
 
 use std::collections::VecDeque;
 use std::path::Path;
@@ -148,6 +149,14 @@ struct ChatScreen {
     service_hooks: Option<backend::service::ServiceHooks>,
     /// Row index of each durable `ChildTask` card currently shown in `messages`, by `task_id`.
     task_rows: std::collections::HashMap<String, usize>,
+    /// Optional Rex server/session target for `/worker open` and opt-in auto-open.
+    rex_target: Option<crate::terminal_host::Target>,
+    /// Whether newly running workers auto-open an unfocused Rex TUI block.
+    rex_auto_open: bool,
+    /// Task IDs already auto-opened (or loaded on resume) so each auto-opens at most once.
+    auto_opened_tasks: std::collections::HashSet<String>,
+    /// In-flight background Rex open operations drained non-blockingly in `poll_backend`.
+    worker_open_notices: Vec<Receiver<std::result::Result<String, String>>>,
 }
 
 /// Clipboard write statechart: replaces 4 flat fields (`copy_receiver`,
@@ -821,6 +830,7 @@ impl ChatScreen {
                         .rposition(|m| m.role == TranscriptRole::Notice && m.text == expected)
                     {
                         self.task_rows.insert(task.task_id.clone(), idx);
+                        self.auto_opened_tasks.insert(task.task_id.clone());
                     }
                 }
             }
@@ -831,25 +841,85 @@ impl ChatScreen {
     fn upsert_child_task(&mut self, task: &session::ChildTask) {
         let mut text = session::format_child_task(task);
         if !task.status.is_terminal() {
-            text.push_str(&format!(
-                " · open: ahi tui --session {} · cancel: /worker cancel {}",
-                task.child_session, task.task_id
-            ));
+            if self.rex_target.is_some() {
+                text.push_str(&format!(
+                    " · open: /worker open {} · cancel: /worker cancel {}",
+                    task.task_id, task.task_id
+                ));
+            } else {
+                text.push_str(&format!(
+                    " · open: ahi tui --session {} · cancel: /worker cancel {}",
+                    task.child_session, task.task_id
+                ));
+            }
         }
-        if let Some(&row) = self.task_rows.get(&task.task_id) {
+        let updated_existing = if let Some(&row) = self.task_rows.get(&task.task_id) {
             if self
                 .messages
                 .get(row)
                 .is_some_and(|m| m.role == TranscriptRole::Notice)
             {
-                self.messages[row].text = text;
+                self.messages[row].text = text.clone();
                 self.mark_dirty(row);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !updated_existing {
+            let row = self.messages.len();
+            self.push_notice(text);
+            self.task_rows.insert(task.task_id.clone(), row);
+        }
+        if self.rex_auto_open
+            && self.rex_target.is_some()
+            && task.status == session::ChildTaskStatus::Running
+            && self.auto_opened_tasks.insert(task.task_id.clone())
+        {
+            self.launch_worker_in_rex(&task.label, &task.child_session);
+        }
+    }
+
+    /// Spawn a background thread to open `child_session` in an unfocused Rex
+    /// TUI block so Rex CLI calls never stall the screen thread.
+    fn launch_worker_in_rex(&mut self, label: &str, child_session: &str) {
+        let Some(target) = self.rex_target.clone() else {
+            self.push_notice(format!(
+                "no Rex target configured (set AHI_REX_SERVER / AHI_REX_SESSION or run inside Rex); open manually: ahi tui --session {child_session}"
+            ));
+            return;
+        };
+        let ahi_exe = match worker_view::current_ahi_exe() {
+            Ok(exe) => exe,
+            Err(err) => {
+                self.push_alert(err);
                 return;
             }
-        }
-        let row = self.messages.len();
-        self.push_notice(text);
-        self.task_rows.insert(task.task_id.clone(), row);
+        };
+        let cwd = self.workspace_root.clone();
+        let socket = self.service_hooks.as_ref().and_then(|h| h.socket());
+        let label = label.to_string();
+        let child_session = child_session.to_string();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let outcome = worker_view::open_in_rex(
+                target,
+                &ahi_exe,
+                &cwd,
+                &child_session,
+                socket.as_deref(),
+            )
+            .map(|handle| worker_view::format_opened(&label, &handle))
+            .map_err(|err| {
+                format!(
+                    "could not open worker [{label}] in Rex: {err}; open manually: ahi tui --session {child_session}"
+                )
+            });
+            let _ = tx.send(outcome);
+        });
+        self.worker_open_notices.push(rx);
     }
 
     fn resumed_from(
@@ -921,6 +991,10 @@ impl ChatScreen {
             next_queue_id: 0,
             service_hooks: None,
             task_rows: std::collections::HashMap::new(),
+            rex_target: worker_view::rex_target_from_env(),
+            rex_auto_open: worker_view::auto_open_from_env(),
+            auto_opened_tasks: std::collections::HashSet::new(),
+            worker_open_notices: Vec::new(),
         };
         screen.refresh_location();
         if let Some(notice) = notice {
@@ -1797,6 +1871,22 @@ impl ChatScreen {
                 changed = true;
             }
         }
+        let mut still_pending = Vec::new();
+        for rx in std::mem::take(&mut self.worker_open_notices) {
+            match rx.try_recv() {
+                Ok(Ok(notice)) => {
+                    self.push_notice(notice);
+                    changed = true;
+                }
+                Ok(Err(error)) => {
+                    self.push_alert(error);
+                    changed = true;
+                }
+                Err(TryRecvError::Empty) => still_pending.push(rx),
+                Err(TryRecvError::Disconnected) => {}
+            }
+        }
+        self.worker_open_notices = still_pending;
         changed | self.poll_location()
     }
 
@@ -2286,6 +2376,7 @@ impl ChatScreen {
                 backend.reset();
                 self.messages.clear();
                 self.task_rows.clear();
+                self.auto_opened_tasks.clear();
                 self.dirty = transcript::render::Dirty::From(0);
                 self.text_selection.clear();
                 self.meters.clear_counts();
@@ -2429,6 +2520,43 @@ impl ChatScreen {
                     }
                     Err(err) => self.push_alert(err),
                 }
+                Ok(ScreenAction::Continue)
+            }
+            ParsedCommand::OpenWorker(selector) => {
+                let Some(hooks) = &self.service_hooks else {
+                    self.push_notice(
+                        "worker tasks require the session service (`ahi serve`)".into(),
+                    );
+                    return Ok(ScreenAction::Continue);
+                };
+                match hooks.list_tasks() {
+                    Ok(tasks) => match worker_view::select_task(&tasks, &selector) {
+                        Some(task) => {
+                            let label = task.label.clone();
+                            let child_session = task.child_session.clone();
+                            self.launch_worker_in_rex(&label, &child_session);
+                        }
+                        None => {
+                            self.push_alert(format!("no worker task `{selector}` in this session"));
+                        }
+                    },
+                    Err(err) => self.push_alert(err),
+                }
+                Ok(ScreenAction::Continue)
+            }
+            ParsedCommand::WorkerAutoOpen(choice) => {
+                if let Some(enabled) = choice {
+                    self.rex_auto_open = enabled;
+                }
+                let state_label = if self.rex_auto_open { "on" } else { "off" };
+                let target_note = if self.rex_target.is_some() {
+                    "Rex target configured"
+                } else {
+                    "no Rex target configured; set AHI_REX_SERVER / AHI_REX_SESSION or run inside Rex"
+                };
+                self.push_notice(format!(
+                    "worker Rex auto-open: {state_label} ({target_note})"
+                ));
                 Ok(ScreenAction::Continue)
             }
             ParsedCommand::Unknown { name } => {
@@ -6967,6 +7095,22 @@ mod tests {
             command::parse("/worker cancel t1"),
             ParsedCommand::CancelWorker("t1".into())
         );
+        assert_eq!(
+            command::parse("/worker open t1"),
+            ParsedCommand::OpenWorker("t1".into())
+        );
+        assert_eq!(
+            command::parse("/worker auto-open"),
+            ParsedCommand::WorkerAutoOpen(None)
+        );
+        assert_eq!(
+            command::parse("/worker auto-open on"),
+            ParsedCommand::WorkerAutoOpen(Some(true))
+        );
+        assert_eq!(
+            command::parse("/worker auto-open off"),
+            ParsedCommand::WorkerAutoOpen(Some(false))
+        );
 
         let dir = crate::fixture_directory::create_unique_fixture_directory("chat-upsert-task");
         let state = Directories::single_root(dir.clone());
@@ -6975,6 +7119,8 @@ mod tests {
             "lab/m1",
             session::recorder::Recorder::new(false, crate::agent::Origin::Tui),
         );
+        screen.rex_target = None;
+        screen.rex_auto_open = false;
         let mut task = session::ChildTask {
             task_id: "t1".into(),
             label: "reviewer".into(),
@@ -7011,6 +7157,30 @@ mod tests {
             .unwrap()
             .text
             .contains("/worker cancel t1"));
+
+        // Without a Rex target, launch_worker_in_rex falls back to a manual resume hint.
+        screen.launch_worker_in_rex("reviewer", "11111111-1111-4111-8111-111111111111");
+        assert!(screen
+            .messages
+            .last()
+            .unwrap()
+            .text
+            .contains("ahi tui --session 11111111-1111-4111-8111-111111111111"));
+
+        // With a Rex target configured, running task cards advertise `/worker open`.
+        screen.rex_target = Some(crate::terminal_host::Target::Rex {
+            server: "main".into(),
+            session: "session:22222222-2222-4222-8222-222222222222".into(),
+        });
+        task.task_id = "t2".into();
+        task.status = session::ChildTaskStatus::Running;
+        screen.upsert_child_task(&task);
+        assert!(screen
+            .messages
+            .last()
+            .unwrap()
+            .text
+            .contains("/worker open t2"));
 
         let _ = fs::remove_dir_all(&dir);
     }

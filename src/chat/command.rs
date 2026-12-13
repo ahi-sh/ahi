@@ -36,6 +36,10 @@ pub(crate) enum ParsedCommand {
     ListWorkers,
     /// `/worker cancel <task_id|session|label>`: explicitly cancel a worker task.
     CancelWorker(String),
+    /// `/worker open <task_id|session|label>`: open worker session in an unfocused Rex TUI block.
+    OpenWorker(String),
+    /// `/worker auto-open [on|off]`: query or toggle auto-opening Rex TUI blocks for new workers.
+    WorkerAutoOpen(Option<bool>),
     Unknown {
         name: String,
     },
@@ -83,6 +87,12 @@ pub(crate) fn parse(text: &str) -> ParsedCommand {
         ("/worker", ["cancel", target]) if !target.is_empty() => {
             ParsedCommand::CancelWorker((*target).to_string())
         }
+        ("/worker", ["open", target]) if !target.is_empty() => {
+            ParsedCommand::OpenWorker((*target).to_string())
+        }
+        ("/worker", ["auto-open"]) => ParsedCommand::WorkerAutoOpen(None),
+        ("/worker", ["auto-open", "on"]) => ParsedCommand::WorkerAutoOpen(Some(true)),
+        ("/worker", ["auto-open", "off"]) => ParsedCommand::WorkerAutoOpen(Some(false)),
         ("/thinking", []) => ParsedCommand::ShowThinking,
         ("/thinking", [level]) => match ThinkingLevel::parse(level) {
             Some(level) => ParsedCommand::SetThinking(level),
