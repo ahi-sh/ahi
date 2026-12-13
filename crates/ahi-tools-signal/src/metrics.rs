@@ -330,13 +330,19 @@ pub fn fft_in_place(buf: &mut [Complex]) -> Result<(), SignalError> {
     }
 
     let mut len = 2usize;
+    let mut twiddles = Vec::with_capacity(n >> 1);
     while len <= n {
         let half = len >> 1;
         let angle_step = -2.0 * PI / (len as f64);
+        // Precompute stage twiddles once per stage (n/2 sin_cos calls total
+        // instead of n/2 * log2(n) separate cos + sin calls).
+        twiddles.clear();
+        for k in 0..half {
+            let (sin, cos) = (angle_step * (k as f64)).sin_cos();
+            twiddles.push(Complex::new(cos, sin));
+        }
         for start in (0..n).step_by(len) {
-            for k in 0..half {
-                let theta = angle_step * (k as f64);
-                let twiddle = Complex::new(theta.cos(), theta.sin());
+            for (k, &twiddle) in twiddles.iter().enumerate() {
                 let u = buf[start + k];
                 let v = buf[start + k + half] * twiddle;
                 buf[start + k] = u + v;

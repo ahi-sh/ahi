@@ -274,15 +274,15 @@ fn parse_csv(bytes: &[u8]) -> Result<SampleSeries, SignalError> {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let parts: Vec<&str> = line
+        let mut parts = line
             .split([',', ';', '\t'])
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .collect();
-        if parts.is_empty() {
+            .filter(|s| !s.is_empty());
+        let Some(first_part) = parts.next() else {
             continue;
-        }
-        let parsed_first = parts[0].parse::<f64>();
+        };
+        let second_part = parts.next();
+        let parsed_first = first_part.parse::<f64>();
         if first_data_line && parsed_first.is_err() {
             // Skip CSV header line such as `i,q` or `sample`.
             first_data_line = false;
@@ -295,9 +295,9 @@ fn parse_csv(bytes: &[u8]) -> Result<SampleSeries, SignalError> {
                 line_idx + 1
             ))
         })?;
-        let im = if parts.len() >= 2 {
+        let im = if let Some(imag_part) = second_part {
             saw_complex = true;
-            parts[1].parse::<f64>().map_err(|_| {
+            imag_part.parse::<f64>().map_err(|_| {
                 SignalError::new(format!(
                     "invalid imaginary/Q value on CSV line {}",
                     line_idx + 1
@@ -343,17 +343,21 @@ fn parse_hex(bytes: &[u8], opts: HexParseOptions) -> Result<SampleSeries, Signal
                 // Verilog $readmemh address marker.
                 continue;
             }
-            let cleaned: String = token
+            let stripped = token
                 .strip_prefix("0x")
                 .or_else(|| token.strip_prefix("0X"))
-                .unwrap_or(token)
-                .chars()
-                .filter(|&c| c != '_')
-                .collect();
+                .unwrap_or(token);
+            let cleaned_owned;
+            let cleaned = if stripped.contains('_') {
+                cleaned_owned = stripped.replace('_', "");
+                cleaned_owned.as_str()
+            } else {
+                stripped
+            };
             if cleaned.is_empty() {
                 continue;
             }
-            let raw = u64::from_str_radix(&cleaned, 16)
+            let raw = u64::from_str_radix(cleaned, 16)
                 .map_err(|_| SignalError::new(format!("invalid hex sample token `{token}`")))?;
             let masked = raw & mask;
             let value = if opts.signed && (masked & sign_bit) != 0 {

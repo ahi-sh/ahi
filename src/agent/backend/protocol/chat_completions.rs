@@ -97,7 +97,8 @@ pub(super) fn messages(
                                 "type": "function",
                                 "function": {
                                     "name": call.name,
-                                    "arguments": Value::Object(call.arguments.clone()).to_string()
+                                    "arguments": serde_json::to_string(&call.arguments)
+                                        .unwrap_or_else(|_| "{}".to_string())
                                 }
                             })
                         })
@@ -227,7 +228,7 @@ pub(super) fn read_stream(
                     "model stream completed without a finish reason",
                 )),
             };
-            if outcome.is_ok() {
+            if matches!(outcome, Ok(StreamOutcome::ToolCalls { .. })) {
                 sse.drain();
             }
             return outcome;

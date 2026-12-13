@@ -201,14 +201,15 @@ fn resolve_format(
 }
 
 pub(super) fn run(workspace: &Workspace, path: &str, query: &Query) -> Result<String, String> {
-    let value: Value = match query.operation {
+    const HINT: &str = "reduce limit or tap count";
+    match query.operation {
         Operation::Stats => {
             let bytes = read_signal(workspace, path)?;
             let fmt = resolve_format(path, query.format)?;
             let series =
                 parse_capture(&bytes, fmt, query.hex_options).map_err(|e| e.to_string())?;
             let report = compute_stats(&series, query.full_scale).map_err(|e| e.to_string())?;
-            serde_json::to_value(report).map_err(|e| e.to_string())?
+            serialize_bounded_json(&report, INSPECT_SIGNAL, HINT)
         }
         Operation::CompareGolden => {
             let cand_path = query
@@ -230,7 +231,7 @@ pub(super) fn run(workspace: &Workspace, path: &str, query: &Query) -> Result<St
                 query.tol.unwrap_or(1e-3),
             )
             .map_err(|e| e.to_string())?;
-            serde_json::to_value(report).map_err(|e| e.to_string())?
+            serialize_bounded_json(&report, INSPECT_SIGNAL, HINT)
         }
         Operation::FftPeaks => {
             let fs = query
@@ -242,7 +243,7 @@ pub(super) fn run(workspace: &Workspace, path: &str, query: &Query) -> Result<St
                 parse_capture(&bytes, fmt, query.hex_options).map_err(|e| e.to_string())?;
             let report = fft_peaks(&series, fs, query.nfft, query.top_k.unwrap_or(8))
                 .map_err(|e| e.to_string())?;
-            serde_json::to_value(report).map_err(|e| e.to_string())?
+            serialize_bounded_json(&report, INSPECT_SIGNAL, HINT)
         }
         Operation::CheckFixedPoint => {
             let req = query
@@ -250,13 +251,13 @@ pub(super) fn run(workspace: &Workspace, path: &str, query: &Query) -> Result<St
                 .as_ref()
                 .ok_or_else(|| "missing fixed_point".to_owned())?;
             let report = check_fixed_point(req).map_err(|e| e.to_string())?;
-            serde_json::to_value(report).map_err(|e| e.to_string())?
+            serialize_bounded_json(&report, INSPECT_SIGNAL, HINT)
         }
         Operation::PcapSummary => {
             let bytes = read_signal(workspace, path)?;
             let summary =
                 pcap_summary(&bytes, query.limit.unwrap_or(20)).map_err(|e| e.to_string())?;
-            serde_json::to_value(summary).map_err(|e| e.to_string())?
+            serialize_bounded_json(&summary, INSPECT_SIGNAL, HINT)
         }
         Operation::DecodeFrame => {
             let hex = query
@@ -265,7 +266,7 @@ pub(super) fn run(workspace: &Workspace, path: &str, query: &Query) -> Result<St
                 .ok_or_else(|| "missing hex".to_owned())?;
             let report = decode_frame(hex, &query.fields, query.crc.as_ref(), query.lfsr.as_ref())
                 .map_err(|e| e.to_string())?;
-            serde_json::to_value(report).map_err(|e| e.to_string())?
+            serialize_bounded_json(&report, INSPECT_SIGNAL, HINT)
         }
         Operation::DiffFrames => {
             let expected = query
@@ -277,9 +278,7 @@ pub(super) fn run(workspace: &Workspace, path: &str, query: &Query) -> Result<St
                 .as_deref()
                 .ok_or_else(|| "missing actual_hex".to_owned())?;
             let report = diff_frames(expected, actual).map_err(|e| e.to_string())?;
-            serde_json::to_value(report).map_err(|e| e.to_string())?
+            serialize_bounded_json(&report, INSPECT_SIGNAL, HINT)
         }
-    };
-
-    serialize_bounded_json(&value, INSPECT_SIGNAL, "reduce limit or tap count")
+    }
 }

@@ -511,8 +511,13 @@ fn scan_rest(spec: &Spec, c: &mut Cursor) {
                 c.emit(len, Token::Function);
                 continue;
             }
-            let lower = word.to_ascii_lowercase();
-            let key = if spec.cmdlets { lower.as_str() } else { word };
+            let lower;
+            let key = if spec.cmdlets {
+                lower = word.to_ascii_lowercase();
+                lower.as_str()
+            } else {
+                word
+            };
             let declared = c.previous().is_some_and(|(text, token)| {
                 token == Token::Keyword && spec.declares.contains(&text)
             });

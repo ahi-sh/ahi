@@ -48,11 +48,37 @@ pub fn filter_by_types(
     exclude_types: &[String],
     git_modes: &BTreeMap<String, String>,
 ) -> Vec<String> {
+    let mut cache = std::collections::HashMap::new();
+    filter_by_types_cached(
+        root,
+        names,
+        types,
+        types_or,
+        exclude_types,
+        git_modes,
+        &mut cache,
+    )
+}
+
+/// Like [`filter_by_types`], reusing `cache` across hooks so each candidate
+/// file is classified at most once per precommit run.
+pub(crate) fn filter_by_types_cached(
+    root: &Path,
+    names: &[String],
+    types: &[String],
+    types_or: &[String],
+    exclude_types: &[String],
+    git_modes: &BTreeMap<String, String>,
+    cache: &mut std::collections::HashMap<String, Option<std::collections::BTreeSet<&'static str>>>,
+) -> Vec<String> {
     let mut out = Vec::new();
     for name in names {
-        let path = root.join(name);
-        let mode = git_modes.get(name).map(String::as_str);
-        let Ok(tags) = identify::classify(&path, mode) else {
+        let tags = cache.entry(name.clone()).or_insert_with(|| {
+            let path = root.join(name);
+            let mode = git_modes.get(name).map(String::as_str);
+            identify::classify(&path, mode).ok()
+        });
+        let Some(tags) = tags.as_ref() else {
             continue;
         };
         let tag_list: Vec<&str> = tags.iter().copied().collect();

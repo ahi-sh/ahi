@@ -188,14 +188,15 @@ impl CopyState {
         }
     }
 
-    fn poll(&mut self) {
+    fn poll(&mut self) -> bool {
         let outcome = match self {
             Self::InFlight { receiver, .. } => match receiver.try_recv() {
                 Ok(ok) => Some(ok),
                 Err(TryRecvError::Disconnected) => Some(false),
-                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Empty) => return false,
             },
-            Self::Idle | Self::Flash { .. } => return,
+            Self::Idle => return false,
+            Self::Flash { .. } => return true,
         };
         if let Self::InFlight { label, queued, .. } = std::mem::replace(self, Self::Idle) {
             if let Some((next_text, next_label)) = queued {
@@ -212,6 +213,7 @@ impl CopyState {
                 };
             }
         }
+        true
     }
 
     fn clear_status(&mut self) {
@@ -819,8 +821,17 @@ impl ChatScreen {
 
     /// Bring the row layout up to date with the transcript and width.
     fn sync_layout(&mut self) {
-        let root = self.workspace_root.clone();
-        let exists = move |path: &str| file_exists(&root, path);
+        let root = &self.workspace_root;
+        let exists_cache: std::cell::RefCell<std::collections::HashMap<String, bool>> =
+            std::cell::RefCell::new(std::collections::HashMap::new());
+        let exists = |path: &str| {
+            if let Some(&cached) = exists_cache.borrow().get(path) {
+                return cached;
+            }
+            let found = file_exists(root, path);
+            exists_cache.borrow_mut().insert(path.to_owned(), found);
+            found
+        };
         let options = transcript::format::Options {
             markdown: self.preferences.markdown,
             expanded_tools: self.expanded_tools,
@@ -997,6 +1008,10 @@ impl ChatScreen {
             return Ok(ScreenAction::Continue);
         }
         if let Event::Mouse(mouse) = event {
+            if matches!(mouse.kind, MouseEventKind::Moved) {
+                let _ = self.scroll_navigation.mouse(mouse);
+                return Ok(ScreenAction::Continue);
+            }
             if !self.skill_menu.dismissed && self.input.skill_query().is_some() {
                 return Ok(ScreenAction::Continue);
             }
@@ -1354,18 +1369,20 @@ impl ChatScreen {
     }
 
     /// Per-frame work that is not driven by an event.
-    fn tick(&mut self) {
+    fn tick(&mut self) -> bool {
         self.recorder.checkpoint();
         if self.text_selection.edge(self.transcript_area).is_none() {
             self.auto_scroll_at = None;
-            return;
+            return false;
         }
         let due = self
             .auto_scroll_at
             .is_none_or(|last| last.elapsed() >= AUTO_SCROLL_INTERVAL);
         if due && self.auto_scroll() {
             self.auto_scroll_at = Some(Instant::now());
+            return true;
         }
+        false
     }
 
     fn enter_selection_mode(&mut self) {
@@ -1511,16 +1528,24 @@ impl ChatScreen {
         }
     }
 
-    fn poll_clipboard(&mut self) {
-        self.copy.poll();
+    fn poll_clipboard(&mut self) -> bool {
+        self.copy.poll()
     }
 
-    fn poll_backend(&mut self) {
+    fn poll_backend(&mut self) -> bool {
+        let mut changed = false;
         if let Some(receiver) = self.turn.active_mut().and_then(|turn| turn.receiver.take()) {
+            // Compute wrapped row count at most once per drained batch when
+            // scrolled up, avoiding O(tokens^2) re-layout per streaming event.
+            let mut previous_rows: Option<usize> = None;
             loop {
                 match receiver.try_recv() {
                     Ok(event) => {
-                        let finished = self.apply_event(event);
+                        if previous_rows.is_none() && self.scroll_from_bottom > 0 {
+                            previous_rows = Some(self.row_count());
+                        }
+                        changed = true;
+                        let finished = self.apply_event_inner(event);
                         if finished {
                             self.turn = TurnState::Idle;
                             break;
@@ -1533,14 +1558,23 @@ impl ChatScreen {
                         break;
                     }
                     Err(TryRecvError::Disconnected) => {
+                        changed = true;
                         self.prompt_queue_held = true;
                         self.turn = TurnState::Idle;
                         break;
                     }
                 }
             }
+            if let Some(previous_rows) = previous_rows {
+                if self.scroll_from_bottom > 0 {
+                    let current_rows = self.row_count();
+                    self.scroll_from_bottom = self
+                        .scroll_from_bottom
+                        .saturating_add(current_rows.saturating_sub(previous_rows));
+                }
+            }
         }
-        self.poll_location();
+        changed | self.poll_location()
     }
 
     /// Start the next queued prompt after a turn ended cleanly. One prompt
@@ -1578,11 +1612,13 @@ impl ChatScreen {
 
     /// Land a finished Git status probe, then start the one a drained batch
     /// of tool returns asked for. One probe at a time, never on this thread.
-    fn poll_location(&mut self) {
+    fn poll_location(&mut self) -> bool {
         if let Some((directory, git_status)) = self.location_probe.poll() {
             self.location_directory = directory;
             self.location_git = git_status;
+            return true;
         }
+        false
     }
 
     fn draw(&mut self, frame: &mut ratatui_core::terminal::Frame) {
@@ -2122,11 +2158,23 @@ impl ChatScreen {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn apply_event(&mut self, event: ResponseEvent) -> bool {
         // A nonzero offset means the reader has left live-follow mode. Grow
         // that offset with the transcript so the same rows remain visible.
         // Count wrapped rows, not newlines: streamed text can soft-wrap too.
         let previous_rows = (self.scroll_from_bottom > 0).then(|| self.row_count());
+        let finished = self.apply_event_inner(event);
+        if let Some(previous_rows) = previous_rows {
+            let current_rows = self.row_count();
+            self.scroll_from_bottom = self
+                .scroll_from_bottom
+                .saturating_add(current_rows.saturating_sub(previous_rows));
+        }
+        finished
+    }
+
+    fn apply_event_inner(&mut self, event: ResponseEvent) -> bool {
         if !matches!(event, ResponseEvent::Reconnecting { .. }) {
             if let Some(active) = self.turn.active_mut() {
                 if matches!(active.phase, TurnPhase::Reconnecting { .. }) {
@@ -2370,12 +2418,6 @@ impl ChatScreen {
         };
         if finished {
             self.turn = TurnState::Idle;
-        }
-        if let Some(previous_rows) = previous_rows {
-            let current_rows = self.row_count();
-            self.scroll_from_bottom = self
-                .scroll_from_bottom
-                .saturating_add(current_rows.saturating_sub(previous_rows));
         }
         self.surface_recording_failure();
         if finished {
@@ -2770,6 +2812,7 @@ fn session_loop(
 ) -> Result<SessionEnd> {
     // Each terminal entry starts with capture disabled, including picker return.
     let mut mouse_capture = false;
+    let mut needs_redraw = true;
     loop {
         if let Some(resume) = resume.as_deref_mut() {
             resume.update(
@@ -2786,8 +2829,9 @@ fn session_loop(
             }
             .map_err(|err| Error::new(format!("mouse mode: {err}")))?;
             mouse_capture = screen.mouse_capture;
+            needs_redraw = true;
         }
-        {
+        if needs_redraw {
             // Clipboard workers may emit OSC 52. Keep complete render sequences
             // together so a copy cannot split an ANSI command mid-frame.
             let stdout = std::io::stdout();
@@ -2795,24 +2839,38 @@ fn session_loop(
             terminal
                 .draw(|frame| screen.draw(frame))
                 .map_err(|err| Error::new(format!("terminal draw: {err}")))?;
+            needs_redraw = false;
         }
         if crossterm::event::poll(FRAME_INTERVAL).map_err(|err| Error::new(err.to_string()))? {
-            let event = crossterm::event::read().map_err(|err| Error::new(err.to_string()))?;
-            match screen.apply_terminal_event(event, backend)? {
-                ScreenAction::Continue => {}
-                ScreenAction::Exit => return Ok(SessionEnd::Exit),
-                ScreenAction::ReopenModelPicker => {
-                    return Ok(SessionEnd::ReopenModelPicker);
+            loop {
+                let event = crossterm::event::read().map_err(|err| Error::new(err.to_string()))?;
+                needs_redraw = true;
+                match screen.apply_terminal_event(event, backend)? {
+                    ScreenAction::Continue => {}
+                    ScreenAction::Exit => return Ok(SessionEnd::Exit),
+                    ScreenAction::ReopenModelPicker => {
+                        return Ok(SessionEnd::ReopenModelPicker);
+                    }
+                    ScreenAction::OpenCatalog => return Ok(SessionEnd::OpenCatalog),
+                    ScreenAction::Login => return Ok(SessionEnd::Login),
+                    ScreenAction::Gateway => return Ok(SessionEnd::Gateway),
                 }
-                ScreenAction::OpenCatalog => return Ok(SessionEnd::OpenCatalog),
-                ScreenAction::Login => return Ok(SessionEnd::Login),
-                ScreenAction::Gateway => return Ok(SessionEnd::Gateway),
+                if !crossterm::event::poll(Duration::ZERO)
+                    .map_err(|err| Error::new(err.to_string()))?
+                {
+                    break;
+                }
             }
         }
-        screen.tick();
-        screen.poll_clipboard();
-        screen.poll_backend();
+        if screen.tick() | screen.poll_clipboard() | screen.poll_backend() | screen.turn.is_active()
+        {
+            needs_redraw = true;
+        }
+        let was_active = screen.turn.is_active();
         screen.drain_prompt_queue(backend);
+        if screen.turn.is_active() != was_active {
+            needs_redraw = true;
+        }
     }
 }
 

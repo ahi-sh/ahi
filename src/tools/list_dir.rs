@@ -34,25 +34,18 @@ pub(super) fn run_with_options(
         return Err("not a directory");
     }
 
-    let tree = walk::walk(workspace, disk_path, rel_dir)?;
+    let tree = walk::walk_depth(workspace, disk_path, rel_dir, Some(depth))?;
     let mut entries: BTreeSet<(String, bool)> = BTreeSet::new();
-    for file in tree.files() {
-        let below = walk::below(file, rel_dir);
+    for entry in tree.entries() {
+        let below = walk::below(entry.relative, rel_dir);
         let parts: Vec<&str> = below.split('/').filter(|p| !p.is_empty()).collect();
-        if parts.is_empty() {
+        if parts.is_empty() || parts.len() > depth {
             continue;
         }
-        // Add ancestor directories up to `depth`.
-        for d in 1..parts.len().min(depth) {
-            let dir_entry = format!("{}/", parts[..d].join("/"));
-            entries.insert((dir_entry, true));
-        }
-        if parts.len() <= depth {
+        if entry.is_dir {
+            entries.insert((format!("{below}/"), true));
+        } else if !entry.is_symlink {
             entries.insert((below.to_owned(), false));
-        } else {
-            // Directory at max depth has hidden children below it.
-            let dir_entry = format!("{}/", parts[..depth].join("/"));
-            entries.insert((dir_entry, true));
         }
     }
 

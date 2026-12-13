@@ -532,7 +532,9 @@ impl Selection {
                 continue;
             }
             let mut column = 0;
-            let mut spans = Vec::new();
+            let mut spans: Vec<Span<'static>> = Vec::new();
+            let mut run_text = String::new();
+            let mut run_style: Option<Style> = None;
             for span in &line.spans {
                 for grapheme in span.content.graphemes(true) {
                     let next = column + grapheme.width();
@@ -546,8 +548,20 @@ impl Selection {
                     {
                         style = style.patch(cursor_style);
                     }
-                    spans.push(Span::styled(grapheme.to_string(), style));
+                    if run_style == Some(style) {
+                        run_text.push_str(grapheme);
+                    } else {
+                        if let Some(prev) = run_style.replace(style) {
+                            spans.push(Span::styled(std::mem::take(&mut run_text), prev));
+                        }
+                        run_text.push_str(grapheme);
+                    }
                     column = next;
+                }
+            }
+            if let Some(prev) = run_style {
+                if !run_text.is_empty() {
+                    spans.push(Span::styled(run_text, prev));
                 }
             }
             line.spans = spans;

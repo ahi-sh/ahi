@@ -12,6 +12,7 @@
 //! decides in the dialog the screen already has.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -50,6 +51,11 @@ pub(crate) struct ServiceBackend {
     running: Option<String>,
     /// Bumps per approval batch, like the engine's own counter.
     batches: u64,
+    /// Session currently subscribed on this connection so subsequent turns
+    /// avoid re-subscribing (and the daemon's 250ms old-forwarder join).
+    subscribed_session: Option<String>,
+    /// Shared with the `follow` thread; cleared if the subscription lags or closes.
+    subscription_alive: Arc<AtomicBool>,
     /// How to reach the service again after the connection died: for the
     /// local socket, start a server if none answers and open a new client.
     /// `None` for a bridge, whose command the operator restarts.
@@ -75,6 +81,8 @@ impl ServiceBackend {
             settings: None,
             running: None,
             batches: 0,
+            subscribed_session: None,
+            subscription_alive: Arc::new(AtomicBool::new(false)),
             reconnect: None,
         }
     }
@@ -117,6 +125,8 @@ impl ServiceBackend {
             *slot = client;
         }
         self.settings = None;
+        self.subscribed_session = None;
+        self.subscription_alive.store(false, Ordering::Release);
         Ok(())
     }
 
@@ -134,12 +144,20 @@ impl ServiceBackend {
     }
 
     /// Make sure a session exists and its settings match the request.
-    fn prepare(&mut self, selection: &super::Selection, thinking: &str) -> Result<String, String> {
+    /// Returns `(session_id, known_tip, made_rpc)` so callers avoid an extra
+    /// `session.get` while knowing whether the connection was exercised.
+    fn prepare(
+        &mut self,
+        selection: &super::Selection,
+        thinking: &str,
+    ) -> Result<(String, Option<u64>, bool), String> {
         let wanted = (
             selection.gateway.clone(),
             selection.model.clone(),
             thinking.to_owned(),
         );
+        let mut known_tip = None;
+        let mut made_rpc = false;
         let session = match &self.session {
             Some(id) => id.clone(),
             None => {
@@ -152,17 +170,23 @@ impl ServiceBackend {
                         "thinking": wanted.2,
                     }),
                 )?;
+                made_rpc = true;
                 let id = header["id"]
                     .as_str()
                     .ok_or("the service returned no session id")?
                     .to_string();
                 self.session = Some(id.clone());
                 self.settings = Some(wanted.clone());
+                self.subscribed_session = None;
+                self.subscription_alive.store(false, Ordering::Release);
+                known_tip = Some(0);
                 id
             }
         };
         if self.settings.is_none() {
             let info = self.call("session.get", json!({"session": session}))?;
+            made_rpc = true;
+            known_tip = info["tip"].as_u64();
             let settings = &info["settings"];
             self.settings = Some((
                 settings["gateway"].as_str().unwrap_or_default().to_string(),
@@ -184,9 +208,12 @@ impl ServiceBackend {
                 params["thinking"] = json!(wanted.2);
             }
             self.call("session.settings", params)?;
+            made_rpc = true;
             self.settings = Some(wanted);
+            // Settings appends an entry, advancing tip if we later subscribe.
+            known_tip = None;
         }
-        Ok(session)
+        Ok((session, known_tip, made_rpc))
     }
     /// Reconnectable setup. Nothing here may submit work to the model.
     fn prepare_turn(
@@ -195,26 +222,35 @@ impl ServiceBackend {
         prompt: &str,
         run_id: &str,
     ) -> Result<(String, Value), String> {
-        if request.mode != crate::tool_policy::ExecutionMode::Policy {
+        let need_modes = request.mode != crate::tool_policy::ExecutionMode::Policy;
+        let need_skills = !request.skills.is_empty();
+        let mut checked_connection = false;
+        if need_modes || need_skills {
             let health = self.call("health", json!({}))?;
-            if health["execution_modes"] != true {
-                return Err(
-                    "session service does not support execution modes; upgrade or restart it"
-                        .into(),
-                );
+            checked_connection = true;
+            if need_modes {
+                if health["execution_modes"] != true {
+                    return Err(
+                        "session service does not support execution modes; upgrade or restart it"
+                            .into(),
+                    );
+                }
+                // An older service would parse `full-access` as a workspace mode
+                // name and fail, or worse, a future one might read it differently.
+                // Refuse before submitting unless the service names the capability.
+                if request.mode.host_paths() {
+                    crate::service::wire::require_full_access(&health)
+                        .map_err(|err| err.message)?;
+                }
             }
-            // An older service would parse `full-access` as a workspace mode
-            // name and fail, or worse, a future one might read it differently.
-            // Refuse before submitting unless the service names the capability.
-            if request.mode.host_paths() {
-                crate::service::wire::require_full_access(&health).map_err(|err| err.message)?;
+            if need_skills {
+                crate::service::wire::require_skill_selection(&health)
+                    .map_err(|err| err.message)?;
             }
         }
-        if !request.skills.is_empty() {
-            crate::service::wire::require_skill_selection(&self.call("health", json!({}))?)
-                .map_err(|err| err.message)?;
-        }
-        let session = self.prepare(&request.selection, request.thinking.as_str())?;
+        let (session, known_tip, made_rpc) =
+            self.prepare(&request.selection, request.thinking.as_str())?;
+        checked_connection |= made_rpc;
         let turn = TurnRequest {
             mode: request.mode.clone(),
             prompt: prompt.to_string(),
@@ -229,12 +265,27 @@ impl ServiceBackend {
             origin: crate::agent::Origin::Tui,
             client: "ahi tui".to_string(),
         };
-        let info = self.call("session.get", json!({"session": session}))?;
-        let tip = info["tip"].as_u64().unwrap_or(0);
-        self.call(
-            "session.subscribe",
-            json!({"session": session, "after": tip}),
-        )?;
+        let already_subscribed = self.subscribed_session.as_deref() == Some(session.as_str())
+            && self.subscription_alive.load(Ordering::Acquire);
+        if !already_subscribed {
+            let tip = match known_tip {
+                Some(tip) => tip,
+                None => self.call("session.get", json!({"session": session}))?["tip"]
+                    .as_u64()
+                    .unwrap_or(0),
+            };
+            self.call(
+                "session.subscribe",
+                json!({"session": session, "after": tip}),
+            )?;
+            self.subscribed_session = Some(session.clone());
+            self.subscription_alive.store(true, Ordering::Release);
+        } else if !checked_connection {
+            // Reuse the live subscription (no `session.get` or 250ms
+            // resubscribe join), while verifying the server is still alive
+            // before `turn.submit` so a dead daemon triggers safe reconnect.
+            let _ = self.call("health", json!({}))?;
+        }
         let params = crate::service::wire::turn_params(&session, &turn);
         Ok((session, params))
     }
@@ -316,7 +367,18 @@ impl CompletionBackend for ServiceBackend {
             .unwrap_or_default();
         let batch_base = self.batches;
         self.batches += 64;
-        thread::spawn(move || follow(client, events, session, run_id, batch_base, sender));
+        let subscription_alive = Arc::clone(&self.subscription_alive);
+        thread::spawn(move || {
+            follow(
+                client,
+                events,
+                session,
+                run_id,
+                batch_base,
+                subscription_alive,
+                sender,
+            )
+        });
         receiver
     }
 
@@ -325,6 +387,7 @@ impl CompletionBackend for ServiceBackend {
     /// closes the turn by its own grace and deadline. Nothing it says after
     /// this reaches the transcript.
     fn cancel(&mut self) {
+        self.subscription_alive.store(false, Ordering::Release);
         if let (Some(session), Some(run_id)) = (self.session.clone(), self.running.take()) {
             let client = Arc::clone(&self.client);
             thread::spawn(move || {
@@ -391,6 +454,8 @@ impl CompletionBackend for ServiceBackend {
         self.session = None;
         self.settings = None;
         self.running = None;
+        self.subscribed_session = None;
+        self.subscription_alive.store(false, Ordering::Release);
     }
 }
 
@@ -401,6 +466,7 @@ fn follow(
     session: String,
     run_id: String,
     mut batch: u64,
+    subscription_alive: Arc<AtomicBool>,
     sender: Sender<ResponseEvent>,
 ) {
     let mut last_seq = 0u64;
@@ -412,6 +478,7 @@ fn follow(
             Ok(event) => event,
             Err(RecvTimeoutError::Timeout) => continue,
             Err(RecvTimeoutError::Disconnected) => {
+                subscription_alive.store(false, Ordering::Release);
                 let _ = sender.send(ResponseEvent::Failed {
                     message: format!("the connection to the service closed; outcome unknown. Check session {session}, run {run_id} before retrying."),
                     kind: ErrorKind::Other,
@@ -458,6 +525,7 @@ fn follow(
                 if resubscribed.is_some() {
                     false
                 } else {
+                    subscription_alive.store(false, Ordering::Release);
                     let _ = sender.send(ResponseEvent::Failed {
                         message: format!("could not resubscribe; outcome unknown. Check session {session}, run {run_id} before retrying."),
                         kind: ErrorKind::Other,

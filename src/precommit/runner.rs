@@ -3,7 +3,8 @@
 //! Hooks that need another language fail the run. They are not skipped.
 //! Remote repos are not fetched and are not substituted with builtins.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::cell::OnceCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
 use regex::Regex;
@@ -13,7 +14,7 @@ use crate::precommit::checks::{
     self as check, builtin_by_id, writes_enabled, Check, CheckContext, Finding,
 };
 use crate::precommit::config::{stage_selects_files, Config, Hook, HookOriginKind};
-use crate::precommit::filter::{existing_paths, filter_by_include_exclude, filter_by_types};
+use crate::precommit::filter::{existing_paths, filter_by_include_exclude, filter_by_types_cached};
 use crate::precommit::git::{self, GitFiles};
 use crate::precommit::local_hook::{self, LocalRequest};
 use crate::precommit::policy::{self, Policy, SystemAuth};
@@ -112,7 +113,8 @@ pub fn run_with_progress(
                 .to_string(),
         );
     }
-    let unstaged = git::unstaged_paths(request.root).unwrap_or_default();
+    let unstaged: OnceCell<BTreeSet<String>> = OnceCell::new();
+    let mut classify_cache: HashMap<String, Option<BTreeSet<&'static str>>> = HashMap::new();
     let names = existing_paths(request.root, git_files.paths.iter().map(String::as_str));
     let names = filter_by_include_exclude(
         names.iter().map(String::as_str),
@@ -164,7 +166,14 @@ pub fn run_with_progress(
                 continue;
             }
             if hook.kind == HookOriginKind::Local {
-                let outcome = run_local_hook(request, hook, &policy, &names, &git_files.modes);
+                let outcome = run_local_hook(
+                    request,
+                    hook,
+                    &policy,
+                    &names,
+                    &git_files.modes,
+                    &mut classify_cache,
+                );
                 if let LocalRan::Ran { id, env_names } = &outcome.status {
                     local_hooks.push(id.clone());
                     local_env.push(PassedEnv {
@@ -204,7 +213,15 @@ pub fn run_with_progress(
                 )?;
                 continue;
             };
-            let report = run_builtin(request, hook, check, &names, &git_files.modes, &unstaged)?;
+            let report = run_builtin(
+                request,
+                hook,
+                check,
+                &names,
+                &git_files.modes,
+                &unstaged,
+                &mut classify_cache,
+            )?;
             let failed_hook = report.outcome == Outcome::Failed;
             record(report, &mut hooks, &mut progress)?;
             if failed_hook && should_stop(request, hook) {
@@ -270,6 +287,7 @@ fn run_local_hook(
     policy: &Policy,
     names: &[String],
     modes: &BTreeMap<String, String>,
+    classify_cache: &mut HashMap<String, Option<BTreeSet<&'static str>>>,
 ) -> LocalStatus {
     let language = hook.language.as_deref().unwrap_or("");
     let script = language == "unsupported_script";
@@ -325,7 +343,7 @@ fn run_local_hook(
             ),
         };
     }
-    let filtered = match filter_hook(request.root, names, hook, modes, None) {
+    let filtered = match filter_hook(request.root, names, hook, modes, None, classify_cache) {
         Ok(filtered) => filtered,
         Err(err) => {
             return LocalStatus {
@@ -410,9 +428,17 @@ fn run_builtin(
     check: &dyn Check,
     names: &[String],
     modes: &BTreeMap<String, String>,
-    unstaged: &BTreeSet<String>,
+    unstaged: &OnceCell<BTreeSet<String>>,
+    classify_cache: &mut HashMap<String, Option<BTreeSet<&'static str>>>,
 ) -> Result<HookReport> {
-    let filtered = filter_hook(request.root, names, hook, modes, Some(check))?;
+    let filtered = filter_hook(
+        request.root,
+        names,
+        hook,
+        modes,
+        Some(check),
+        classify_cache,
+    )?;
     let always_run = effective_always_run(hook, Some(check));
     if filtered.is_empty() && !always_run {
         return Ok(skipped(hook, "(no files to check)"));
@@ -428,6 +454,8 @@ fn run_builtin(
     };
     let mut outcome = check.check(&ctx, &inputs);
     if fix && !outcome.rewrites.is_empty() {
+        let unstaged =
+            unstaged.get_or_init(|| git::unstaged_paths(request.root).unwrap_or_default());
         outcome.findings.extend(apply_rewrites(
             request,
             &outcome.rewrites,
@@ -494,6 +522,7 @@ fn filter_hook(
     hook: &Hook,
     modes: &BTreeMap<String, String>,
     check: Option<&dyn Check>,
+    classify_cache: &mut HashMap<String, Option<BTreeSet<&'static str>>>,
 ) -> Result<Vec<String>> {
     let types;
     let types_ref: &[String] = if let Some(check) = check {
@@ -529,18 +558,21 @@ fn filter_hook(
     } else {
         &hook.files_re
     };
-    let filtered = filter_by_types(
+    // Filter by cheap in-memory include/exclude regexes BEFORE running
+    // filesystem `identify::classify`, and reuse `classify_cache` across hooks.
+    let by_path = filter_by_include_exclude(
+        names.iter().map(String::as_str),
+        files_ref,
+        &hook.exclude_re,
+    );
+    Ok(filter_by_types_cached(
         root,
-        names,
+        &by_path,
         types_ref,
         &hook.types_or,
         &hook.exclude_types,
         modes,
-    );
-    Ok(filter_by_include_exclude(
-        filtered.iter().map(String::as_str),
-        files_ref,
-        &hook.exclude_re,
+        classify_cache,
     ))
 }
 

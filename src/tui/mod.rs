@@ -10,7 +10,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, IsTerminal};
 use std::path::Path;
 use std::process::Command;
-use std::time::Duration;
 
 use ahi_widgets::{List, ListItem, ListState, Paragraph, Wrap};
 use crossterm::event::{
@@ -775,9 +774,6 @@ fn pick_loop(
     let mut outcome = PickerOutcome::Back;
     loop {
         picker.draw(terminal)?;
-        if !event::poll(Duration::from_millis(200)).map_err(|err| Error::new(err.to_string()))? {
-            continue;
-        }
         let event = event::read().map_err(|err| Error::new(err.to_string()))?;
         if let Event::Paste(text) = &event {
             if let Some(command) = &mut picker.command_input {

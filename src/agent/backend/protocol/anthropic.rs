@@ -518,7 +518,9 @@ pub(super) fn read_stream(
                         ))
                     }
                 };
-                sse.drain();
+                if matches!(outcome, StreamOutcome::ToolCalls { .. }) {
+                    sse.drain();
+                }
                 return Ok(outcome);
             }
             Event::Error => return Err(Error::protocol("Anthropic returned a streaming error")),

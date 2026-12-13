@@ -43,7 +43,20 @@ impl Summary {
     /// parsed, each entry line is parsed only for its type and, for a turn,
     /// its run id and status, and nothing is kept. A torn last line is
     /// skipped as [`ReadSession::read`] skips it; a bad line is the file's problem.
+    /// Deserializes only the small summary fields (`type`, `run_id`, `status`)
+    /// after the header line so multi-MiB tool/replay payloads are skipped
+    /// directly by serde without building a `serde_json::Value` DOM.
     pub fn scan(path: &Path) -> Result<Self, StoreError> {
+        #[derive(serde::Deserialize)]
+        struct ScanLine<'a> {
+            #[serde(rename = "type", borrow)]
+            kind: Option<&'a str>,
+            #[serde(borrow)]
+            run_id: Option<&'a str>,
+            #[serde(borrow)]
+            status: Option<&'a str>,
+        }
+
         let file = File::open(path).map_err(|err| io(path, "cannot read", err))?;
         let mut reader = BufReader::new(file);
         let mut line = String::new();
@@ -64,21 +77,21 @@ impl Summary {
             if line.trim().is_empty() {
                 continue;
             }
-            let value = parse_line(path, &line)?;
             if header.is_none() {
+                let value = parse_line(path, &line)?;
                 header = Some(Header::from_json(&value)?);
                 continue;
             }
+            let parsed: ScanLine<'_> = serde_json::from_str(&line).map_err(|err| {
+                StoreError::Corrupt(format!("{}: invalid json ({err})", path.display()))
+            })?;
             entries += 1;
-            if value["type"] == "turn" {
+            if parsed.kind == Some("turn") {
                 turns += 1;
-                let run_id = value["run_id"].as_str().unwrap_or_default().to_string();
-                let status = value["status"]
-                    .as_str()
-                    .and_then(Status::parse)
-                    .ok_or_else(|| {
-                        StoreError::Corrupt(format!("{}: a turn without a status", path.display()))
-                    })?;
+                let run_id = parsed.run_id.unwrap_or_default().to_string();
+                let status = parsed.status.and_then(Status::parse).ok_or_else(|| {
+                    StoreError::Corrupt(format!("{}: a turn without a status", path.display()))
+                })?;
                 last_turn = Some((run_id, status));
             }
         }
@@ -205,13 +218,14 @@ impl Store {
                 to.display()
             )));
         }
-        let bytes = fs::read(&session.path).map_err(|err| io(&session.path, "cannot read", err))?;
+        let mut src =
+            File::open(&session.path).map_err(|err| io(&session.path, "cannot read", err))?;
         let mut file = private_file()
             .create_new(true)
             .open(to)
             .map_err(|err| io(to, "cannot create", err))?;
-        file.write_all(&bytes)
-            .and_then(|()| file.sync_all())
+        std::io::copy(&mut src, &mut file)
+            .and_then(|_| file.sync_all())
             .map_err(|err| io(to, "cannot write", err))?;
         Ok(session)
     }

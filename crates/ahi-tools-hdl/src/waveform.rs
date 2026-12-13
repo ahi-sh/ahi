@@ -296,12 +296,19 @@ where
                 }
             }
         } else if matches!(first, b'0' | b'1' | b'x' | b'X' | b'z' | b'Z') {
-            // Scalar change: `0!`, `1#`, `x"`
-            let val = (first as char).to_ascii_lowercase().to_string();
+            // Scalar change: `0!`, `1#`, `x"` — look up `tracked_ids` first so
+            // untracked signals (and `waveform_signals`) perform zero allocations.
             let id = line[1..].trim();
             if let Some(&slot) = tracked_ids.get(id) {
+                let val = match first {
+                    b'0' => "0",
+                    b'1' => "1",
+                    b'x' | b'X' => "x",
+                    _ => "z",
+                };
                 if state[slot] != val {
-                    state[slot] = val;
+                    state[slot].clear();
+                    state[slot].push_str(val);
                     changed_at_time = true;
                 }
             }

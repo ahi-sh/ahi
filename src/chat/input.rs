@@ -198,7 +198,7 @@ impl InputEditor {
     }
 
     pub(crate) fn is_blank(&self) -> bool {
-        self.contents().trim().is_empty()
+        self.lines.iter().all(|line| line.trim().is_empty())
     }
 
     pub(crate) fn clear(&mut self) {
