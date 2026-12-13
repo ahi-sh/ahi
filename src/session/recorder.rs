@@ -127,6 +127,19 @@ impl AttachedSession {
             Err(err) => self.failure = RecordFailure::Pending(err.to_string()),
         }
     }
+
+    /// Record a session-wide entry off `active_parent()` without moving
+    /// `self.parent`, so background worker updates never splice into an
+    /// active parent turn's branch chain.
+    fn record_detached(&mut self, kind: Kind) {
+        if self.failure.is_failed() {
+            return;
+        }
+        let anchor = self.session.active_parent();
+        if let Err(err) = super::append_now(&mut self.session, anchor, vec![kind]) {
+            self.failure = RecordFailure::Pending(err.to_string());
+        }
+    }
 }
 
 impl Recorder {
@@ -500,6 +513,15 @@ impl Recorder {
         });
     }
 
+    /// Durable child-task lifecycle update attached to this parent session
+    /// without altering the active turn's conversation branch.
+    #[allow(dead_code)]
+    pub(crate) fn child_task(&mut self, task: super::ChildTask) {
+        if let Some(attached) = self.attached_mut() {
+            attached.record_detached(Kind::ChildTask(task));
+        }
+    }
+
     /// A change outside a turn: written now when the session exists; before
     /// the first turn the header already carries the active model and thinking
     /// level.
@@ -533,6 +555,9 @@ mod tests {
                 Kind::ModelChange { model, .. } => format!("model:{model}"),
                 Kind::ThinkingChange { level } => format!("thinking:{level}"),
                 Kind::SkillLoad { name, .. } => format!("skill:{name}"),
+                Kind::ChildTask(task) => {
+                    format!("child_task:{}:{}", task.task_id, task.status.as_str())
+                }
                 Kind::TextCheckpoint { delta } => format!("checkpoint:{delta}"),
                 Kind::CommandStarted { call_id } => format!("started:{call_id}"),
                 Kind::Unknown(value) => format!("unknown:{}", value["type"]),
@@ -562,6 +587,88 @@ mod tests {
         assert!(session.partial_notice().is_none());
         let shown = crate::session::commands::show(&state, &id, false, None).unwrap();
         assert_eq!(shown.matches(&prefix).count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn child_task_records_detached_without_splicing_active_turn_and_renders_in_session_cli() {
+        let dir = crate::fixture_directory::create_unique_fixture_directory("child-lineage-cli");
+        let state = Directories::single_root(dir.join("state"));
+        let store = crate::session::open_store(&state);
+
+        // Parent session completes Turn 1, starts Turn 2, records a detached
+        // ChildTask mid-turn, then completes Turn 2 cleanly.
+        let mut recorder = Recorder::new(true, Origin::Serve);
+        recorder.begin_turn(&store, &dir, &selection("m"), "off", "parent 1");
+        recorder.text("parent reply 1");
+        recorder.end_turn();
+        let parent_id = recorder.session_id().unwrap().to_string();
+
+        // Create a real child session linked back to parent_id.
+        let child_header = crate::session::new_child_header(
+            &dir.display().to_string(),
+            "local",
+            "m",
+            "off",
+            crate::session::ChildLineage {
+                parent_session: parent_id.clone(),
+                parent_run: Some("pr2".into()),
+                label: Some("reviewer".into()),
+            },
+        );
+        let child_id = child_header.id.clone();
+        let _child_held = store.create(child_header).unwrap();
+        drop(_child_held);
+
+        recorder.begin_turn_as("pr2".into(), "parent 2");
+        recorder.child_task(crate::session::ChildTask {
+            task_id: "t1".into(),
+            label: "reviewer".into(),
+            summary: "audit diff".into(),
+            child_session: child_id.clone(),
+            child_run: Some("cr1".into()),
+            connector: None,
+            status: crate::session::ChildTaskStatus::Running,
+            effects: None,
+            detail: None,
+        });
+        recorder.text("parent reply 2");
+        recorder.end_turn();
+        recorder.child_task(crate::session::ChildTask {
+            task_id: "t1".into(),
+            label: "reviewer".into(),
+            summary: "audit diff".into(),
+            child_session: child_id.clone(),
+            child_run: Some("cr1".into()),
+            connector: None,
+            status: crate::session::ChildTaskStatus::Ok,
+            effects: Some("none".into()),
+            detail: None,
+        });
+
+        let parent = store.open(&parent_id).unwrap();
+        // Inference replay contains only the 4 conversation messages (never ChildTask).
+        assert_eq!(crate::session::active_messages(&parent, None).len(), 4);
+        // Display messages include the folded Ok task card once.
+        let display = crate::session::display_messages(&parent);
+        let task_lines: Vec<&str> = display
+            .iter()
+            .filter(|m| m.text.contains("worker [reviewer]"))
+            .map(|m| m.text.as_str())
+            .collect();
+        assert_eq!(task_lines.len(), 1);
+        assert!(task_lines[0].contains("ok"));
+        assert!(task_lines[0].contains(&child_id));
+
+        // `ahi session list` shows child lineage; `ahi session show` renders both.
+        let (listed, skipped) = crate::session::commands::list(&state, false).unwrap();
+        assert!(skipped.is_empty());
+        assert!(listed.contains(&format!("[child of {} (reviewer)]", &parent_id[..8])));
+        let shown_child = crate::session::commands::show(&state, &child_id, false, None).unwrap();
+        assert!(shown_child.contains(&format!("parent {parent_id} (run pr2, reviewer)")));
+        let shown_parent = crate::session::commands::show(&state, &parent_id, false, None).unwrap();
+        assert!(shown_parent.contains(&format!("worker [reviewer] ok — session {child_id}")));
+
         std::fs::remove_dir_all(dir).unwrap();
     }
 

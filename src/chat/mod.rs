@@ -656,6 +656,13 @@ impl ChatScreen {
         );
         let path = stored.path_to_root(active_parent);
         let mut active = path.iter().map(|entry| entry.seq).peekable();
+        let mut latest_task_seq: std::collections::HashMap<&str, u64> =
+            std::collections::HashMap::new();
+        for entry in stored.entries().iter().filter(|e| e.seq <= snapshot_tip) {
+            if let session::Kind::ChildTask(task) = &entry.kind {
+                latest_task_seq.insert(task.task_id.as_str(), entry.seq);
+            }
+        }
         let completed_messages: Vec<ChatMessage> = stored
             .entries()
             .iter()
@@ -667,31 +674,61 @@ impl ChatScreen {
                         session::Kind::ModelChange { gateway, model } => {
                             Some(ChatMessage::model_change(gateway, model))
                         }
+                        session::Kind::ChildTask(task)
+                            if latest_task_seq.get(task.task_id.as_str()) == Some(&entry.seq) =>
+                        {
+                            Some(ChatMessage::new(
+                                TranscriptRole::Notice,
+                                session::format_child_task(task),
+                            ))
+                        }
                         _ => None,
                     }
-                } else if let session::Kind::ModelChange { gateway, model } = &entry.kind {
-                    Some(ChatMessage::model_change(gateway, model))
                 } else {
-                    None
+                    match &entry.kind {
+                        session::Kind::ModelChange { gateway, model } => {
+                            Some(ChatMessage::model_change(gateway, model))
+                        }
+                        session::Kind::ChildTask(task)
+                            if latest_task_seq.get(task.task_id.as_str()) == Some(&entry.seq) =>
+                        {
+                            Some(ChatMessage::new(
+                                TranscriptRole::Notice,
+                                session::format_child_task(task),
+                            ))
+                        }
+                        _ => None,
+                    }
                 }
             })
             .collect();
-        let in_flight: Vec<session::Entry> = if snapshot_tip > active_parent.unwrap_or(0) {
-            stored
-                .path_to_root(Some(snapshot_tip))
-                .into_iter()
-                .filter(|entry| entry.seq > active_parent.unwrap_or(0))
-                .filter(|entry| {
-                    !matches!(
-                        entry.kind,
-                        session::Kind::TextCheckpoint { .. } | session::Kind::Turn(_)
-                    )
-                })
-                .cloned()
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let branch_tip = stored
+            .entries()
+            .iter()
+            .rev()
+            .find(|entry| {
+                entry.seq <= snapshot_tip && !matches!(entry.kind, session::Kind::ChildTask(_))
+            })
+            .map(|entry| entry.seq);
+        let in_flight: Vec<session::Entry> =
+            if branch_tip.is_some_and(|tip| tip > active_parent.unwrap_or(0)) {
+                stored
+                    .path_to_root(branch_tip)
+                    .into_iter()
+                    .filter(|entry| entry.seq > active_parent.unwrap_or(0))
+                    .filter(|entry| {
+                        !matches!(
+                            entry.kind,
+                            session::Kind::TextCheckpoint { .. }
+                                | session::Kind::Turn(_)
+                                | session::Kind::ChildTask(_)
+                        )
+                    })
+                    .cloned()
+                    .collect()
+            } else {
+                Vec::new()
+            };
         if let Some(level) = thinking::ThinkingLevel::parse(&settings.thinking) {
             screen.thinking = level;
         }

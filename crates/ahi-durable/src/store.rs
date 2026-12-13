@@ -11,7 +11,8 @@ use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use crate::session::{
-    valid_id, Entry, Header, Kind, Role, Settings, Status, StoreError, StoredMessage, Turn,
+    valid_id, ChildTask, Entry, Header, Kind, Role, Settings, Status, StoreError, StoredMessage,
+    Turn,
 };
 
 /// How long `hold` keeps trying a lock another description still has.
@@ -341,7 +342,9 @@ impl HeldSession {
             });
             previous = Some(seq);
         }
-        let durable_boundary = new.iter().any(|entry| matches!(entry.kind, Kind::Turn(_)));
+        let durable_boundary = new
+            .iter()
+            .any(|entry| matches!(entry.kind, Kind::Turn(_) | Kind::ChildTask(_)));
         debug_assert!(
             new.iter()
                 .enumerate()
@@ -487,7 +490,12 @@ impl ReadSession {
     /// Display-only tail of the newest unfinished or cancelled turn. Never
     /// promote a partial turn to the successful branch used for inference.
     pub fn partial_notice(&self) -> Option<String> {
-        let last = self.entries.last()?;
+        let last = self.entries.iter().rev().find(|entry| {
+            !matches!(
+                entry.kind,
+                Kind::ChildTask(_) | Kind::ModelChange { .. } | Kind::ThinkingChange { .. }
+            )
+        })?;
         let label = match &last.kind {
             Kind::Turn(turn) if turn.status == Status::Ok => return None,
             Kind::Turn(turn) => turn.status.as_str(),
@@ -527,21 +535,57 @@ impl ReadSession {
         ))
     }
 
-    /// Model selections are session-wide, including a switch after the last
-    /// completed turn. Interleave them with the active conversation for display
-    /// only; never replay failed-branch messages or notices into inference.
+    /// Model selections and child-task records are session-wide, including
+    /// updates written after the last completed turn. Interleave them with the
+    /// active conversation for display only; fold multiple `ChildTask` updates
+    /// for the same `task_id` down to the latest state; never replay
+    /// failed-branch messages or notices into inference.
     pub fn display_entries(&self) -> Vec<&Entry> {
         let path = self.path_to_root(self.active_parent());
         let mut active = path.iter().map(|entry| entry.seq).peekable();
+        let mut latest_task_seq: std::collections::HashMap<&str, u64> =
+            std::collections::HashMap::new();
+        for entry in &self.entries {
+            if let Kind::ChildTask(task) = &entry.kind {
+                latest_task_seq.insert(task.task_id.as_str(), entry.seq);
+            }
+        }
         self.entries
             .iter()
             .filter(|entry| {
                 if active.next_if_eq(&entry.seq).is_some() {
-                    true
+                    !matches!(entry.kind, Kind::ChildTask(_))
+                        || matches!(&entry.kind, Kind::ChildTask(task) if latest_task_seq.get(task.task_id.as_str()) == Some(&entry.seq))
                 } else {
-                    matches!(entry.kind, Kind::ModelChange { .. })
+                    match &entry.kind {
+                        Kind::ModelChange { .. } => true,
+                        Kind::ChildTask(task) => {
+                            latest_task_seq.get(task.task_id.as_str()) == Some(&entry.seq)
+                        }
+                        _ => false,
+                    }
                 }
             })
+            .collect()
+    }
+
+    /// Folded child-task records in first-seen order, each carrying its latest
+    /// durable state.
+    pub fn child_tasks(&self) -> Vec<&ChildTask> {
+        let mut order: Vec<&str> = Vec::new();
+        let mut latest: std::collections::HashMap<&str, &ChildTask> =
+            std::collections::HashMap::new();
+        for entry in &self.entries {
+            if let Kind::ChildTask(task) = &entry.kind {
+                if !latest.contains_key(task.task_id.as_str()) {
+                    order.push(task.task_id.as_str());
+                }
+                latest.insert(task.task_id.as_str(), task);
+            }
+        }
+        order
+            .into_iter()
+            .filter_map(|id| latest.get(id).copied())
             .collect()
     }
 
@@ -715,6 +759,7 @@ mod tests {
             thinking: "off".into(),
             ahi_version: "0.37.0".into(),
             schema: SCHEMA,
+            lineage: None,
         }
     }
 
@@ -780,6 +825,130 @@ mod tests {
         assert_eq!(more[0].seq, 4);
         assert_eq!(held2.settings().model, "m2");
         drop(held2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn header_lineage_round_trips_and_rejects_invalid_ids() {
+        let dir = temp_store_dir("lineage");
+        let store = Store::open_dir(&dir);
+        let parent_id = "11111111-1111-4111-8111-111111111111";
+        let child_id = "22222222-2222-4222-8222-222222222222";
+
+        // Plain header omits lineage keys completely.
+        let plain = header(parent_id);
+        let plain_json = plain.to_json();
+        assert!(plain_json.get("parent_session").is_none());
+        assert_eq!(Header::from_json(&plain_json).unwrap(), plain);
+
+        // Child header preserves lineage through store create/open/Summary::scan.
+        let mut child = header(child_id);
+        child.lineage = Some(crate::ChildLineage {
+            parent_session: parent_id.into(),
+            parent_run: Some("run-parent-1".into()),
+            label: Some("reviewer".into()),
+        });
+        let held = store.create(child.clone()).unwrap();
+        let child_path = held.path().to_path_buf();
+        drop(held);
+        assert_eq!(store.open(child_id).unwrap().header(), &child);
+        assert_eq!(Summary::scan(&child_path).unwrap().header, child);
+
+        // Invalid parent_session or parent_run is rejected.
+        let mut bad_parent = child.to_json();
+        bad_parent["parent_session"] = json!("../escape");
+        assert!(matches!(
+            Header::from_json(&bad_parent),
+            Err(StoreError::Corrupt(_))
+        ));
+        let mut bad_run = child.to_json();
+        bad_run["parent_run"] = json!("bad run with spaces");
+        assert!(matches!(
+            Header::from_json(&bad_run),
+            Err(StoreError::Corrupt(_))
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn child_task_entries_fold_in_display_and_do_not_trigger_partial_notice() {
+        let dir = temp_store_dir("child-task");
+        let store = Store::open_dir(&dir);
+        let parent_id = "33333333-3333-4333-8333-333333333333";
+        let child_id = "44444444-4444-4444-8444-444444444444";
+
+        let mut held = store.create(header(parent_id)).unwrap();
+        held.append_at(
+            None,
+            "2026-01-01T00:00:01Z".into(),
+            vec![
+                Kind::Message(StoredMessage {
+                    role: Role::Operator,
+                    text: "delegate tests".into(),
+                    tool: None,
+                    presentation: None,
+                }),
+                Kind::Message(StoredMessage {
+                    role: Role::Assistant,
+                    text: "started worker".into(),
+                    tool: None,
+                    presentation: None,
+                }),
+                Kind::Turn(Turn {
+                    run_id: "r1".into(),
+                    status: Status::Ok,
+                    prompt_sha256: "abc".into(),
+                    result: json!({"status": "ok"}),
+                }),
+            ],
+        )
+        .unwrap();
+        // Append two transitions for the same task_id after Turn 1 closed.
+        let task_running = crate::ChildTask {
+            task_id: "task-1".into(),
+            label: "tests".into(),
+            summary: "run workspace tests".into(),
+            child_session: child_id.into(),
+            child_run: Some("cr1".into()),
+            connector: None,
+            status: crate::ChildTaskStatus::Running,
+            effects: None,
+            detail: None,
+        };
+        let mut task_done = task_running.clone();
+        task_done.status = crate::ChildTaskStatus::Ok;
+        task_done.effects = Some("none".into());
+        task_done.detail = Some("all green".into());
+
+        let anchor = held.active_parent();
+        held.append_at(
+            anchor,
+            "2026-01-01T00:00:02Z".into(),
+            vec![Kind::ChildTask(task_running)],
+        )
+        .unwrap();
+        held.append_at(
+            anchor,
+            "2026-01-01T00:00:03Z".into(),
+            vec![Kind::ChildTask(task_done.clone())],
+        )
+        .unwrap();
+        drop(held);
+
+        let read = store.open(parent_id).unwrap();
+        assert!(read.partial_notice().is_none());
+        assert_eq!(read.child_tasks(), vec![&task_done]);
+        let displayed_tasks: Vec<&crate::ChildTask> = read
+            .display_entries()
+            .into_iter()
+            .filter_map(|e| match &e.kind {
+                Kind::ChildTask(t) => Some(t),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(displayed_tasks, vec![&task_done]);
 
         let _ = fs::remove_dir_all(&dir);
     }

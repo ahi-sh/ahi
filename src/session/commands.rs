@@ -47,8 +47,18 @@ pub fn list(state: &Directories, json: bool) -> Result<(String, Vec<String>)> {
             .as_ref()
             .map(|(run_id, status)| format!("{} ({run_id})", status.as_str()))
             .unwrap_or_else(|| "no turn".to_string());
+        let lineage = match &row.header.lineage {
+            Some(lineage) => {
+                let short_parent = &lineage.parent_session[..8.min(lineage.parent_session.len())];
+                match &lineage.label {
+                    Some(label) => format!("  [child of {short_parent} ({label})]"),
+                    None => format!("  [child of {short_parent}]"),
+                }
+            }
+            None => String::new(),
+        };
         out.push_str(&format!(
-            "{}  {}  {}/{}  {}  {} turn{}  last {}\n",
+            "{}  {}  {}/{}  {}  {} turn{}  last {}{}\n",
             row.header.id,
             row.header.started,
             row.header.gateway,
@@ -56,7 +66,8 @@ pub fn list(state: &Directories, json: bool) -> Result<(String, Vec<String>)> {
             row.header.cwd,
             row.turns,
             if row.turns == 1 { "" } else { "s" },
-            last
+            last,
+            lineage
         ));
     }
     Ok((out, skipped))
@@ -96,9 +107,20 @@ pub fn show(state: &Directories, target: &str, json: bool, branch: Option<u64>) 
         return Ok(out);
     }
     let header = session.header();
+    let lineage = match &header.lineage {
+        Some(lineage) => match (&lineage.parent_run, &lineage.label) {
+            (Some(run), Some(label)) => {
+                format!("  parent {} (run {run}, {label})", lineage.parent_session)
+            }
+            (Some(run), None) => format!("  parent {} (run {run})", lineage.parent_session),
+            (None, Some(label)) => format!("  parent {} ({label})", lineage.parent_session),
+            (None, None) => format!("  parent {}", lineage.parent_session),
+        },
+        None => String::new(),
+    };
     out.push_str(&format!(
-        "session {}  {}/{}  {}  started {}  host {}\n",
-        header.id, header.gateway, header.model, header.cwd, header.started, header.host
+        "session {}  {}/{}  {}  started {}  host {}{}\n",
+        header.id, header.gateway, header.model, header.cwd, header.started, header.host, lineage
     ));
     let mut pending = String::new();
     for entry in path {
@@ -178,6 +200,7 @@ fn render(entry: &Entry) -> String {
         ),
         Kind::TextCheckpoint { .. } => String::new(),
         Kind::CommandStarted { call_id } => format!("  [command started {call_id}]\n"),
+        Kind::ChildTask(task) => format!("— {}\n", super::format_child_task(task)),
         Kind::Unknown(value) => format!(
             "— {} (an entry this ahi does not know)\n",
             value["type"].as_str().unwrap_or("?")

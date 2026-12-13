@@ -165,6 +165,7 @@ proptest! {
             thinking: "off".into(),
             ahi_version: "0.37.0".into(),
             schema: SCHEMA,
+            lineage: None,
         };
 
         let mut held = primary.create(header.clone()).expect("create session");

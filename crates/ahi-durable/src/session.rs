@@ -15,6 +15,17 @@ use crate::{ToolPresentation, MAX_TOOL_DETAIL_BYTES};
 /// never read with guesses.
 pub const SCHEMA: u32 = 1;
 
+/// Optional lineage metadata linking a sub-agent session back to its parent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChildLineage {
+    /// Parent session ID that spawned this worker session.
+    pub parent_session: String,
+    /// Parent turn `run_id` that spawned this worker, when started during a turn.
+    pub parent_run: Option<String>,
+    /// Short operator-facing worker/task label (e.g. "reviewer", "tests").
+    pub label: Option<String>,
+}
+
 /// The first line of a session: where, when, and with what it started.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Header {
@@ -28,22 +39,33 @@ pub struct Header {
     pub thinking: String,
     pub ahi_version: String,
     pub schema: u32,
+    /// Present for sub-agent sessions spawned from a parent session.
+    pub lineage: Option<ChildLineage>,
 }
 
 impl Header {
     pub fn to_json(&self) -> Value {
-        json!({
-            "type": "session",
-            "schema": self.schema,
-            "id": self.id,
-            "started": self.started,
-            "host": self.host,
-            "cwd": self.cwd,
-            "gateway": self.gateway,
-            "model": self.model,
-            "thinking": self.thinking,
-            "ahi_version": self.ahi_version,
-        })
+        let mut object = Map::new();
+        object.insert("type".into(), json!("session"));
+        object.insert("schema".into(), json!(self.schema));
+        object.insert("id".into(), json!(self.id));
+        object.insert("started".into(), json!(self.started));
+        object.insert("host".into(), json!(self.host));
+        object.insert("cwd".into(), json!(self.cwd));
+        object.insert("gateway".into(), json!(self.gateway));
+        object.insert("model".into(), json!(self.model));
+        object.insert("thinking".into(), json!(self.thinking));
+        object.insert("ahi_version".into(), json!(self.ahi_version));
+        if let Some(lineage) = &self.lineage {
+            object.insert("parent_session".into(), json!(lineage.parent_session));
+            if let Some(parent_run) = &lineage.parent_run {
+                object.insert("parent_run".into(), json!(parent_run));
+            }
+            if let Some(label) = &lineage.label {
+                object.insert("label".into(), json!(label));
+            }
+        }
+        Value::Object(object)
     }
 
     pub fn from_json(value: &Value) -> Result<Self, StoreError> {
@@ -72,6 +94,37 @@ impl Header {
                 "header id `{id}` is not a session id"
             )));
         }
+        let lineage = match value.get("parent_session").and_then(Value::as_str) {
+            Some(parent_session) => {
+                if !valid_id(parent_session) {
+                    return Err(StoreError::Corrupt(format!(
+                        "header parent_session `{parent_session}` is not a session id"
+                    )));
+                }
+                let parent_run = match value.get("parent_run").and_then(Value::as_str) {
+                    Some(run_id) => {
+                        if !valid_run_id(run_id) {
+                            return Err(StoreError::Corrupt(format!(
+                                "header parent_run `{run_id}` is not a run id"
+                            )));
+                        }
+                        Some(run_id.to_string())
+                    }
+                    None => None,
+                };
+                let label = value
+                    .get("label")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                Some(ChildLineage {
+                    parent_session: parent_session.to_string(),
+                    parent_run,
+                    label,
+                })
+            }
+            None => None,
+        };
         Ok(Self {
             id,
             started: text("started")?,
@@ -82,6 +135,7 @@ impl Header {
             thinking: text("thinking").unwrap_or_else(|_| "off".into()),
             ahi_version: text("ahi_version").unwrap_or_default(),
             schema: schema as u32,
+            lineage,
         })
     }
 }
@@ -128,10 +182,100 @@ pub enum Kind {
         sha256: String,
         bytes: usize,
     },
+    /// Durable lifecycle update for a delegated child worker task linked to
+    /// this parent session. Append-only: later entries with the same `task_id`
+    /// supersede earlier state when folded for display.
+    ChildTask(ChildTask),
     /// An entry type this ahi does not know, kept whole: a newer ahi wrote
     /// it. It holds its place in the sequence, says nothing to the model,
     /// and is written back unchanged by `export` and `import`.
     Unknown(Value),
+}
+
+/// Lifecycle state of a delegated child worker task recorded in its parent session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChildTaskStatus {
+    /// Submission recorded before the worker acknowledged a run ID.
+    Submitted,
+    /// Worker acknowledged and is running `child_run`.
+    Running,
+    /// Operator requested explicit cancellation; awaiting terminal report.
+    CancelRequested,
+    /// Submission outcome could not be confirmed (no run ID saved).
+    Unknown,
+    /// Observation connection was lost (not proof of failure).
+    Disconnected,
+    /// Worker finished cleanly.
+    Ok,
+    /// Worker failed.
+    Failed,
+    /// Worker cancelled.
+    Cancelled,
+    /// Worker timed out.
+    Timeout,
+}
+
+impl ChildTaskStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Submitted => "submitted",
+            Self::Running => "running",
+            Self::CancelRequested => "cancel_requested",
+            Self::Unknown => "unknown",
+            Self::Disconnected => "disconnected",
+            Self::Ok => "ok",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+            Self::Timeout => "timeout",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "submitted" => Some(Self::Submitted),
+            "running" => Some(Self::Running),
+            "cancel_requested" => Some(Self::CancelRequested),
+            "unknown" => Some(Self::Unknown),
+            "disconnected" => Some(Self::Disconnected),
+            "ok" => Some(Self::Ok),
+            "failed" => Some(Self::Failed),
+            "cancelled" => Some(Self::Cancelled),
+            "timeout" => Some(Self::Timeout),
+            _ => None,
+        }
+    }
+
+    pub fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            Self::Ok | Self::Failed | Self::Cancelled | Self::Timeout
+        )
+    }
+}
+
+/// Durable task-link entry in a parent session referencing a local or remote
+/// child worker session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChildTask {
+    /// Stable identifier for this delegated task within the parent session.
+    pub task_id: String,
+    /// Short worker or task label (e.g. "reviewer", "docs", "local").
+    pub label: String,
+    /// Short operator-facing task summary (never raw secrets or full transcripts).
+    pub summary: String,
+    /// Worker's durable session ID.
+    pub child_session: String,
+    /// Worker's acknowledged run ID, once known.
+    pub child_run: Option<String>,
+    /// Explicit remote connector template/label when remote; `None` for local `Service` sub-agents.
+    pub connector: Option<String>,
+    /// Current lifecycle status.
+    pub status: ChildTaskStatus,
+    /// Worker's reported effects (`none`, `some`, `unknown`), once terminal.
+    pub effects: Option<String>,
+    /// Optional short terminal note or error message.
+    pub detail: Option<String>,
 }
 
 /// Wire-agnostic tool call stored in a session record.
@@ -328,6 +472,26 @@ impl Entry {
                 object.insert("sha256".into(), json!(sha256));
                 object.insert("bytes".into(), json!(bytes));
             }
+            Kind::ChildTask(task) => {
+                object.insert("type".into(), json!("child_task"));
+                object.insert("task_id".into(), json!(task.task_id));
+                object.insert("label".into(), json!(task.label));
+                object.insert("summary".into(), json!(task.summary));
+                object.insert("child_session".into(), json!(task.child_session));
+                if let Some(child_run) = &task.child_run {
+                    object.insert("child_run".into(), json!(child_run));
+                }
+                if let Some(connector) = &task.connector {
+                    object.insert("connector".into(), json!(connector));
+                }
+                object.insert("status".into(), json!(task.status.as_str()));
+                if let Some(effects) = &task.effects {
+                    object.insert("effects".into(), json!(effects));
+                }
+                if let Some(detail) = &task.detail {
+                    object.insert("detail".into(), json!(detail));
+                }
+            }
             Kind::Unknown(original) => return original.clone(),
         }
         Value::Object(object)
@@ -449,6 +613,20 @@ impl Entry {
                 sha256: text("sha256").ok_or_else(|| corrupt("sha256"))?,
                 bytes: value["bytes"].as_u64().ok_or_else(|| corrupt("bytes"))? as usize,
             },
+            Some("child_task") => Kind::ChildTask(ChildTask {
+                task_id: text("task_id").ok_or_else(|| corrupt("task_id"))?,
+                label: text("label").ok_or_else(|| corrupt("label"))?,
+                summary: text("summary").unwrap_or_default(),
+                child_session: text("child_session").ok_or_else(|| corrupt("child_session"))?,
+                child_run: text("child_run"),
+                connector: text("connector"),
+                status: value["status"]
+                    .as_str()
+                    .and_then(ChildTaskStatus::parse)
+                    .ok_or_else(|| corrupt("status"))?,
+                effects: text("effects"),
+                detail: text("detail"),
+            }),
             // A type a newer ahi wrote: kept whole, in its place.
             Some(_) => Kind::Unknown(value.clone()),
             None => return Err(corrupt("type")),

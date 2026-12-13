@@ -14,8 +14,9 @@ mod tool_record;
 
 pub use ledger::Ledger;
 pub use session::{
-    valid_id, valid_run_id, Entry, Header, Kind, Role, Settings, Status, StoreError, StoredMessage,
-    StoredNativeReplay, StoredToolCall, StoredToolPayload, Turn, SCHEMA,
+    valid_id, valid_run_id, ChildLineage, ChildTask, ChildTaskStatus, Entry, Header, Kind, Role,
+    Settings, Status, StoreError, StoredMessage, StoredNativeReplay, StoredToolCall,
+    StoredToolPayload, Turn, SCHEMA,
 };
 pub use store::{HeldSession, ReadSession, Store, Summary, SESSION_BUDGET};
 pub use tool_presentation::{
