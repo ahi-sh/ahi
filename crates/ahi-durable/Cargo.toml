@@ -1,6 +1,6 @@
 [package]
 name = "ahi-durable"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 rust-version = "1.88"
 license = "MIT"
@@ -8,7 +8,7 @@ repository = "https://github.com/iancleary/ahi"
 description = "Durable session store, execution records, and effect accounting for ahi"
 
 [dependencies]
-ahi-unix = { path = "../ahi-unix", version = "=0.4.0" }
+ahi-unix = { path = "../ahi-unix", version = "=0.4.1" }
 serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = { version = "=1.0.157", features = ["preserve_order"] }
 

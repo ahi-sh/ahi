@@ -89,6 +89,69 @@ fn parse_bit_range(range: &str) -> Option<(u8, u8)> {
     }
 }
 
+const MAX_YAML_EVENTS: usize = 100_000;
+const MAX_YAML_DEPTH: usize = 64;
+
+/// Reject YAML aliases/anchors, deep nesting, and excessive event counts
+/// before materializing a tree with `YamlLoader` (blocks YAML alias bombs).
+fn check_safe_yaml(text: &str) -> Result<(), HdlError> {
+    use yaml_rust2::parser::{Event as YamlEvent, Parser};
+
+    let mut parser = Parser::new_from_str(text);
+    let mut depth = 0usize;
+    let mut events = 0usize;
+    let mut documents = 0usize;
+
+    loop {
+        let (event, _marker) = parser
+            .next_token()
+            .map_err(|e| HdlError::new(format!("invalid register-map YAML: {e}")))?;
+        events += 1;
+        if events > MAX_YAML_EVENTS {
+            return Err(HdlError::new(
+                "register-map YAML exceeds maximum event limit",
+            ));
+        }
+        match event {
+            YamlEvent::StreamEnd => break,
+            YamlEvent::DocumentStart => {
+                documents += 1;
+                if documents > 1 {
+                    return Err(HdlError::new("register-map YAML must be a single document"));
+                }
+            }
+            YamlEvent::Alias(_) => {
+                return Err(HdlError::new(
+                    "YAML aliases and anchors are not allowed in register maps",
+                ));
+            }
+            YamlEvent::MappingStart(anchor, _) | YamlEvent::SequenceStart(anchor, _) => {
+                if anchor != 0 {
+                    return Err(HdlError::new(
+                        "YAML aliases and anchors are not allowed in register maps",
+                    ));
+                }
+                depth += 1;
+                if depth > MAX_YAML_DEPTH {
+                    return Err(HdlError::new("register-map YAML nesting is too deep"));
+                }
+            }
+            YamlEvent::MappingEnd | YamlEvent::SequenceEnd => {
+                depth = depth.saturating_sub(1);
+            }
+            YamlEvent::Scalar(_, _, anchor, _) => {
+                if anchor != 0 {
+                    return Err(HdlError::new(
+                        "YAML aliases and anchors are not allowed in register maps",
+                    ));
+                }
+            }
+            YamlEvent::Nothing | YamlEvent::StreamStart | YamlEvent::DocumentEnd => {}
+        }
+    }
+    Ok(())
+}
+
 fn parse_regmap(text: &str) -> Result<(String, Vec<RegisterDef>), HdlError> {
     let trimmed = text.trim_start();
     if trimmed.starts_with('<') {
@@ -101,6 +164,7 @@ fn parse_regmap(text: &str) -> Result<(String, Vec<RegisterDef>), HdlError> {
         let regs = parse_structured_value(&val)?;
         return Ok(("json".to_owned(), regs));
     }
+    check_safe_yaml(text)?;
     let docs = yaml_rust2::YamlLoader::load_from_str(text)
         .map_err(|e| HdlError::new(format!("invalid register-map YAML: {e}")))?;
     let doc = docs
@@ -610,5 +674,30 @@ mod tests {
         assert_eq!(decoded.fields[1].bits, "[7:4]");
         assert_eq!(decoded.fields[1].value_dec, 5);
         assert_eq!(decoded.fields[1].differs_from_reset, Some(true));
+    }
+
+    #[test]
+    fn yaml_regmap_parses_normal_input_and_rejects_alias_bombs_and_deep_nesting() {
+        let valid = r#"
+name: UART
+base_address: "0x40000000"
+registers:
+  - name: STATUS
+    offset: "0x00"
+    fields:
+      - name: TX_READY
+        bits: "[0:0]"
+"#;
+        let lookup = regmap_lookup(valid, "STATUS", 10).unwrap();
+        assert_eq!(lookup.format, "yaml");
+        assert_eq!(lookup.matches.len(), 1);
+
+        let bomb = "a: &a [1, 2]\nb: [*a, *a]\n";
+        let err = regmap_lookup(bomb, "", 10).unwrap_err();
+        assert!(err.to_string().contains("aliases and anchors"));
+
+        let deep = format!("root: {}{}", "[".repeat(70), "]".repeat(70));
+        let err = regmap_lookup(&deep, "", 10).unwrap_err();
+        assert!(err.to_string().contains("nesting is too deep"), "{err}");
     }
 }

@@ -14,7 +14,10 @@ def encode(value):
 
 
 offset = request.get("offset", 1)
+filter_symbol = request.get("filter_symbol")
 page = dict(path=path, offset=offset, declarations=[])
+if filter_symbol is not None:
+    page["available_symbols"] = []
 page_bytes = len(encode(page).encode("utf-8")) + 32
 
 
@@ -42,23 +45,47 @@ class Outline(ast.NodeVisitor):
         else:
             kind = "function"
         if request["outline"]:
-            self.ordinal += 1
-            if self.ordinal >= offset:
-                row = dict(
-                    kind=kind,
-                    name=node.name,
-                    parent=parent or None,
-                    path=path,
-                    start_line=node.lineno,
-                    end_line=node.end_lineno,
+            if filter_symbol is not None:
+                if len(page["available_symbols"]) < 50 and node.name:
+                    label = f"{parent}::{node.name}" if parent else node.name
+                    page["available_symbols"].append(label)
+                matched = node.name == filter_symbol or (
+                    bool(parent)
+                    and (
+                        f"{parent}::{node.name}" == filter_symbol
+                        or f"{parent}.{node.name}" == filter_symbol
+                    )
                 )
-                self.page_bytes += len(encode(row).encode("utf-8")) + 1
-                if self.page_bytes >= 64 * 1024:
-                    if not page["declarations"]:
-                        sys.exit(3)
-                    page["next_offset"] = self.ordinal
-                    raise PageComplete
-                page["declarations"].append(row)
+                if matched:
+                    row = dict(
+                        kind=kind,
+                        name=node.name,
+                        parent=parent or None,
+                        path=path,
+                        start_line=node.lineno,
+                        end_line=node.end_lineno,
+                    )
+                    self.page_bytes += len(encode(row).encode("utf-8")) + 1
+                    if self.page_bytes < 64 * 1024:
+                        page["declarations"].append(row)
+            else:
+                self.ordinal += 1
+                if self.ordinal >= offset:
+                    row = dict(
+                        kind=kind,
+                        name=node.name,
+                        parent=parent or None,
+                        path=path,
+                        start_line=node.lineno,
+                        end_line=node.end_lineno,
+                    )
+                    self.page_bytes += len(encode(row).encode("utf-8")) + 1
+                    if self.page_bytes >= 64 * 1024:
+                        if not page["declarations"]:
+                            sys.exit(3)
+                        page["next_offset"] = self.ordinal
+                        raise PageComplete
+                    page["declarations"].append(row)
         else:
             definitions.setdefault(full_name, []).append(node)
         self.scope.append((node.name, kind))

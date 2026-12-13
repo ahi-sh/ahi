@@ -66,12 +66,26 @@ pub fn ip_graph(
     include_sim: bool,
     include_formal: bool,
 ) -> Result<IpGraphSummary, IpError> {
+    ip_graph_in_root(manifest_path, features, include_sim, include_formal, None)
+}
+
+/// Workspace-confined variant of [`ip_graph`]: every resolved manifest, source,
+/// constraint, and include directory must canonicalize inside `boundary_root`.
+pub fn ip_graph_in_root(
+    manifest_path: &Path,
+    features: &[String],
+    include_sim: bool,
+    include_formal: bool,
+    boundary_root: Option<&Path>,
+) -> Result<IpGraphSummary, IpError> {
     let graph = resolve_manifest(
         manifest_path,
         &ResolveOptions {
             features: features.to_vec(),
             include_sim,
             include_formal,
+            boundary_root: boundary_root.map(Path::to_path_buf),
+            ..Default::default()
         },
     )?;
     let cores = graph
@@ -116,26 +130,68 @@ pub fn ip_check(
     features: &[String],
     lockfile_path: Option<&Path>,
 ) -> Result<IpCheckOutput, IpError> {
+    ip_check_in_root(manifest_path, features, lockfile_path, None)
+}
+
+/// Workspace-confined variant of [`ip_check`].
+pub fn ip_check_in_root(
+    manifest_path: &Path,
+    features: &[String],
+    lockfile_path: Option<&Path>,
+    boundary_root: Option<&Path>,
+) -> Result<IpCheckOutput, IpError> {
     let graph = resolve_manifest(
         manifest_path,
         &ResolveOptions {
             features: features.to_vec(),
             include_sim: false,
             include_formal: false,
+            boundary_root: boundary_root.map(Path::to_path_buf),
+            ..Default::default()
         },
     )?;
     let check = graph.check_report();
+    let canon_boundary = match boundary_root {
+        Some(root) => Some(std::fs::canonicalize(root).map_err(|e| {
+            IpError::new(format!(
+                "cannot canonicalize boundary root `{}`: {e}",
+                root.display()
+            ))
+        })?),
+        None => None,
+    };
+    let check_lock_boundary = |path: &Path| -> Result<std::path::PathBuf, IpError> {
+        let canon = std::fs::canonicalize(path).map_err(|e| {
+            IpError::new(format!("cannot resolve lockfile `{}`: {e}", path.display()))
+        })?;
+        if let Some(boundary) = canon_boundary.as_deref() {
+            if !canon.starts_with(boundary) {
+                return Err(IpError::new(format!(
+                    "lockfile `{}` escapes allowed root `{}`",
+                    canon.display(),
+                    boundary.display()
+                )));
+            }
+        }
+        Ok(canon)
+    };
 
     let lockfile = match lockfile_path {
         Some(path) => {
-            let lock = IpLockfile::load(path)?;
+            let canon = check_lock_boundary(path)?;
+            let lock = IpLockfile::load(&canon)?;
             Some(verify_lockfile(&graph, &lock))
         }
         None => {
             let sibling = graph.root_dir.join(LOCKFILE_NAME);
-            if sibling.is_file() {
-                let lock = IpLockfile::load(&sibling)?;
-                Some(verify_lockfile(&graph, &lock))
+            if sibling.exists() {
+                let canon = check_lock_boundary(&sibling)?;
+                if canon.is_file() {
+                    let lock = IpLockfile::load(&canon)?;
+                    Some(verify_lockfile(&graph, &lock))
+                } else {
+                    None
+                }
             } else {
                 None
             }
@@ -154,12 +210,33 @@ pub fn ip_emit_preview(
     include_sim: bool,
     include_formal: bool,
 ) -> Result<EmittedOutput, IpError> {
+    ip_emit_preview_in_root(
+        manifest_path,
+        target,
+        features,
+        include_sim,
+        include_formal,
+        None,
+    )
+}
+
+/// Workspace-confined variant of [`ip_emit_preview`].
+pub fn ip_emit_preview_in_root(
+    manifest_path: &Path,
+    target: EmitTarget,
+    features: &[String],
+    include_sim: bool,
+    include_formal: bool,
+    boundary_root: Option<&Path>,
+) -> Result<EmittedOutput, IpError> {
     let graph = resolve_manifest(
         manifest_path,
         &ResolveOptions {
             features: features.to_vec(),
             include_sim,
             include_formal,
+            boundary_root: boundary_root.map(Path::to_path_buf),
+            ..Default::default()
         },
     )?;
     let mut emitted = emit_target(

@@ -173,7 +173,7 @@ pub fn exposed(path: &Path) -> Option<bool> {
 /// The paths under `dirs` that other users can reach, for `ahi doctor`. The
 /// XDG bases are not listed: they are the user's, not ahi's.
 pub fn exposed_paths(dirs: &Directories) -> Vec<PathBuf> {
-    let mut candidates = vec![
+    let candidates = vec![
         dirs.config.clone(),
         dirs.config.join("models.json"),
         dirs.data.clone(),
@@ -185,10 +185,10 @@ pub fn exposed_paths(dirs: &Directories) -> Vec<PathBuf> {
         dirs.state.join("selection"),
         dirs.state.join("thinking"),
     ];
-    candidates.dedup();
+    let mut seen = std::collections::HashSet::with_capacity(candidates.len());
     candidates
         .into_iter()
-        .filter(|path| exposed(path) == Some(true))
+        .filter(|path| seen.insert(path.clone()) && exposed(path) == Some(true))
         .collect()
 }
 
@@ -318,6 +318,22 @@ mod tests {
         .to_string();
         assert!(error.contains("XDG_CONFIG_HOME"), "{error}");
         assert!(error.contains("--state-dir"), "{error}");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn exposed_paths_deduplicates_single_root_directories() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = crate::fixture_directory::create_unique_fixture_directory("exposed-dedup");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let dirs = Directories::single_root(&dir);
+        let found = exposed_paths(&dirs);
+        assert_eq!(
+            found.iter().filter(|p| *p == &dir).count(),
+            1,
+            "single_root must not report the shared root multiple times: {found:?}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

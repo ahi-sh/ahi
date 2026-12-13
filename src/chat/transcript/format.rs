@@ -423,9 +423,14 @@ fn tool_result(message: &ChatMessage, exit_code: i32, options: &Options) -> Vec<
     }
     let mut summary: Vec<String> = Vec::new();
     let mut preview = Vec::new();
+    let mut write_hunks: Option<Vec<diff::Hunk>> = None;
     match &message.detail {
         Some(ToolDetail::Write { before, after }) => {
-            let hunks = diff::unified(before.as_deref(), after, 3);
+            let hunks = if options.expanded_tools {
+                diff::unified(before.as_deref(), after, 3)
+            } else {
+                diff::unified_plain(before.as_deref(), after, 3)
+            };
             let (added, removed) = hunks.iter().fold((0, 0), |(a, r), hunk| {
                 hunk.lines.iter().fold((a, r), |(a, r), line| match line {
                     diff::HunkLine::Added { .. } => (a + 1, r),
@@ -448,6 +453,8 @@ fn tool_result(message: &ChatMessage, exit_code: i32, options: &Options) -> Vec<
                     row.push(&format!("{prefix} {snippet}"),style);
                     preview.push(row);
                 }
+            } else {
+                write_hunks = Some(hunks);
             }
         }
         Some(ToolDetail::Command {
@@ -537,14 +544,10 @@ fn tool_result(message: &ChatMessage, exit_code: i32, options: &Options) -> Vec<
     }
 
     match &message.detail {
-        Some(ToolDetail::Write { before, after }) => {
-            diff_rows(
-                before.as_deref(),
-                after,
-                &target,
-                &options.appearance.theme,
-                &mut out,
-            );
+        Some(ToolDetail::Write { .. }) => {
+            if let Some(hunks) = write_hunks.as_deref() {
+                diff_rows(hunks, &target, &options.appearance.theme, &mut out);
+            }
         }
         Some(ToolDetail::Command {
             stdout,
@@ -771,13 +774,11 @@ fn stream_rows(label: &str, text: &str, cut: bool, style: Option<Style>, out: &m
 }
 
 fn diff_rows(
-    before: Option<&str>,
-    after: &str,
+    hunks: &[diff::Hunk],
     path: &str,
     colors: &crate::chat::appearance::Theme,
     out: &mut Vec<Styled>,
 ) {
-    let hunks = diff::unified(before, after, 3);
     let language = path.rsplit('.').next().and_then(highlight::language);
     let digits = hunks
         .iter()
@@ -793,7 +794,7 @@ fn diff_rows(
         };
         format!("{} {} ", cell(old), cell(new))
     };
-    for hunk in &hunks {
+    for hunk in hunks {
         let mut head = Styled::default();
         head.push(
             &format!(

@@ -1,7 +1,8 @@
 //! Deterministic SHA-256 lockfile (`ahi.ip.lock`) generation and verification.
 
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::File;
+use std::io::Read;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -12,6 +13,9 @@ use crate::IpError;
 
 /// Default lockfile filename written beside `ahi.ip.toml`.
 pub const LOCKFILE_NAME: &str = "ahi.ip.lock";
+
+/// Default upper bound for any manifest, lockfile, or source file read by `ahi-ip` (32 MiB).
+pub const DEFAULT_MAX_FILE_BYTES: u64 = 32 * 1024 * 1024;
 
 /// One locked core entry inside `ahi.ip.lock`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,16 +53,122 @@ pub struct LockVerifyReport {
     pub drifts: Vec<LockDrift>,
 }
 
-/// Compute lowercase hex SHA-256 digest of a file on disk.
-pub fn compute_file_sha256(path: &Path) -> Result<String, IpError> {
-    let bytes = fs::read(path)
-        .map_err(|e| IpError::new(format!("cannot read `{}` for SHA-256: {e}", path.display())))?;
-    let digest = Sha256::digest(&bytes);
+/// Compute lowercase hex SHA-256 digest of an in-memory byte slice.
+pub(crate) fn sha256_hex_bytes(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let digest = Sha256::digest(bytes);
     let mut out = String::with_capacity(64);
     for b in digest {
-        out.push_str(&format!("{b:02x}"));
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+/// Read up to `max_bytes` from `path`, refusing files larger than `max_bytes`.
+pub(crate) fn read_bounded_bytes(
+    path: &Path,
+    max_bytes: u64,
+    label: &str,
+) -> Result<Vec<u8>, IpError> {
+    let file = File::open(path)
+        .map_err(|e| IpError::new(format!("cannot read {label} `{}`: {e}", path.display())))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| IpError::new(format!("cannot stat {label} `{}`: {e}", path.display())))?;
+    if !meta.is_file() {
+        return Err(IpError::new(format!(
+            "{label} `{}` is not a regular file",
+            path.display()
+        )));
+    }
+    if meta.len() > max_bytes {
+        return Err(IpError::new(format!(
+            "{label} `{}` exceeds maximum size limit ({max_bytes} bytes)",
+            path.display()
+        )));
+    }
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(64 * 1024));
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| IpError::new(format!("cannot read {label} `{}`: {e}", path.display())))?;
+    if buf.len() as u64 > max_bytes {
+        return Err(IpError::new(format!(
+            "{label} `{}` exceeds maximum size limit ({max_bytes} bytes)",
+            path.display()
+        )));
+    }
+    Ok(buf)
+}
+
+/// Read a bounded UTF-8 file up to `max_bytes`.
+pub(crate) fn read_bounded_string(
+    path: &Path,
+    max_bytes: u64,
+    label: &str,
+) -> Result<String, IpError> {
+    let bytes = read_bounded_bytes(path, max_bytes, label)?;
+    String::from_utf8(bytes).map_err(|e| {
+        IpError::new(format!(
+            "{label} `{}` is not valid UTF-8: {e}",
+            path.display()
+        ))
+    })
+}
+
+/// Compute lowercase hex SHA-256 digest of a file on disk using streaming I/O
+/// capped at `max_bytes`.
+pub fn compute_file_sha256_bounded(path: &Path, max_bytes: u64) -> Result<String, IpError> {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let file = File::open(path)
+        .map_err(|e| IpError::new(format!("cannot read `{}` for SHA-256: {e}", path.display())))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| IpError::new(format!("cannot stat `{}` for SHA-256: {e}", path.display())))?;
+    if !meta.is_file() {
+        return Err(IpError::new(format!(
+            "`{}` is not a regular file",
+            path.display()
+        )));
+    }
+    if meta.len() > max_bytes {
+        return Err(IpError::new(format!(
+            "`{}` exceeds maximum size limit ({max_bytes} bytes)",
+            path.display()
+        )));
+    }
+    let mut hasher = Sha256::new();
+    let mut reader = file.take(max_bytes.saturating_add(1));
+    let mut chunk = [0u8; 8192];
+    let mut total = 0u64;
+    loop {
+        let n = reader.read(&mut chunk).map_err(|e| {
+            IpError::new(format!("cannot read `{}` for SHA-256: {e}", path.display()))
+        })?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        if total > max_bytes {
+            return Err(IpError::new(format!(
+                "`{}` exceeds maximum size limit ({max_bytes} bytes)",
+                path.display()
+            )));
+        }
+        hasher.update(&chunk[..n]);
+    }
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
     }
     Ok(out)
+}
+
+/// Compute lowercase hex SHA-256 digest of a file on disk (bounded at [`DEFAULT_MAX_FILE_BYTES`]).
+pub fn compute_file_sha256(path: &Path) -> Result<String, IpError> {
+    compute_file_sha256_bounded(path, DEFAULT_MAX_FILE_BYTES)
 }
 
 impl IpLockfile {
@@ -84,11 +194,15 @@ impl IpLockfile {
         Ok(lock)
     }
 
-    /// Load and parse a lockfile from disk.
-    pub fn load(path: &Path) -> Result<Self, IpError> {
-        let text = fs::read_to_string(path)
-            .map_err(|e| IpError::new(format!("cannot read lockfile `{}`: {e}", path.display())))?;
+    /// Load and parse a lockfile from disk, enforcing `max_bytes`.
+    pub fn load_bounded(path: &Path, max_bytes: u64) -> Result<Self, IpError> {
+        let text = read_bounded_string(path, max_bytes, "lockfile")?;
         Self::parse_str(&text)
+    }
+
+    /// Load and parse a lockfile from disk (bounded at [`DEFAULT_MAX_FILE_BYTES`]).
+    pub fn load(path: &Path) -> Result<Self, IpError> {
+        Self::load_bounded(path, DEFAULT_MAX_FILE_BYTES)
     }
 }
 

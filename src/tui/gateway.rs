@@ -55,60 +55,63 @@ fn discovery_loop(
                 Err(TryRecvError::Empty) => {}
             }
         }
-        terminal
-            .draw(|frame| {
-                let areas = Layout::vertical([
-                    Constraint::Length(2),
-                    Constraint::Length(3),
-                    Constraint::Length(3),
-                    Constraint::Min(1),
-                    Constraint::Length(4),
-                ])
-                .split(frame.area());
-                frame.render_widget(
-                    Paragraph::new(match discovery {
-                        DiscoveryState::Preview(_) => "Add gateway · 2 Review\n1 Connect → 2 Review → 3 Choose models",
-                        _ => "Add gateway · 1 Connect\n1 Connect → 2 Review → 3 Choose models",
-                    })
-                        .wrap(Wrap { trim: false }),
-                    areas[0],
-                );
-                let editing = matches!(discovery, DiscoveryState::Editing);
-                let field_areas = Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).split(areas[1]);
-                frame.render_widget(
-                    Paragraph::new(if editing { "Gateway URL · editing" } else { "Gateway URL" })
-                        .style(Style::default().fg(if editing { Color::Cyan } else { Color::DarkGray })),
-                    field_areas[0],
-                );
-                let field = field_areas[1];
-                let viewport = input.viewport(field.width as usize, field.height as usize);
-                frame.render_widget(Paragraph::new(viewport.lines.join("\n")), field);
-                if matches!(discovery, DiscoveryState::Editing) && field.width > 0 && field.height > 0 {
-                    frame.set_cursor_position((
-                        field.x + viewport.cursor_column as u16,
-                        field.y + viewport.cursor_row as u16,
-                    ));
-                }
-                frame.render_widget(Paragraph::new("Validated catalog baseUrl overrides the entered URL.\nEntered URL is the fallback; paths are never guessed.\nDiscovery: <origin>/agent/models.json · no credentials").wrap(Wrap { trim: false }), areas[2]);
-                let detail = match &discovery {
-                    DiscoveryState::Editing => "Enter discovers; review before registering. Errors keep your URL for retry.".to_string(),
-                    DiscoveryState::Fetching(_) => "Discovering gateway… Esc cancels without saving".to_string(),
-                    DiscoveryState::Preview(gateway) => {
-                        let preview_limit = areas[3].height.saturating_sub(7) as usize;
-                        format!("{}\n{} models discovered; no models selected automatically\n{}\n{}", gateway.review_summary(registry), gateway.models().len(), gateway.models().iter().take(preview_limit).map(String::as_str).collect::<Vec<_>>().join("\n"), if gateway.models().len() > preview_limit { "More models in Catalog after confirmation" } else { "" })
-                    },
-                };
-                frame.render_widget(Paragraph::new(detail).wrap(Wrap { trim: false }), areas[3]);
-                let footer = Layout::vertical([Constraint::Length(2), Constraint::Length(2)]).split(areas[4]);
-                frame.render_widget(Paragraph::new(&*status).wrap(Wrap { trim: false }), footer[0]);
-                let controls = match discovery {
-                    DiscoveryState::Preview(_) => "Enter register → Catalog · e edit URL · Ctrl+Y copy URL\nEsc/Ctrl+C cancel without saving",
-                    DiscoveryState::Fetching(_) => "Loading… Esc/Ctrl+C cancel without saving",
-                    DiscoveryState::Editing => "Enter discover/retry · Ctrl+U clear URL · Ctrl+Y copy URL\nEsc/Ctrl+C cancel without saving",
-                };
-                frame.render_widget(Paragraph::new(controls).wrap(Wrap { trim: false }), footer[1]);
-            })
-            .map_err(|error| Error::new(error.to_string()))?;
+        {
+            let _stdout = std::io::stdout().lock();
+            terminal
+                .draw(|frame| {
+                    let areas = Layout::vertical([
+                        Constraint::Length(2),
+                        Constraint::Length(3),
+                        Constraint::Length(3),
+                        Constraint::Min(1),
+                        Constraint::Length(4),
+                    ])
+                    .split(frame.area());
+                    frame.render_widget(
+                        Paragraph::new(match discovery {
+                            DiscoveryState::Preview(_) => "Add gateway · 2 Review\n1 Connect → 2 Review → 3 Choose models",
+                            _ => "Add gateway · 1 Connect\n1 Connect → 2 Review → 3 Choose models",
+                        })
+                            .wrap(Wrap { trim: false }),
+                        areas[0],
+                    );
+                    let editing = matches!(discovery, DiscoveryState::Editing);
+                    let field_areas = Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).split(areas[1]);
+                    frame.render_widget(
+                        Paragraph::new(if editing { "Gateway URL · editing" } else { "Gateway URL" })
+                            .style(Style::default().fg(if editing { Color::Cyan } else { Color::DarkGray })),
+                        field_areas[0],
+                    );
+                    let field = field_areas[1];
+                    let viewport = input.viewport(field.width as usize, field.height as usize);
+                    frame.render_widget(Paragraph::new(viewport.lines.join("\n")), field);
+                    if matches!(discovery, DiscoveryState::Editing) && field.width > 0 && field.height > 0 {
+                        frame.set_cursor_position((
+                            field.x + viewport.cursor_column as u16,
+                            field.y + viewport.cursor_row as u16,
+                        ));
+                    }
+                    frame.render_widget(Paragraph::new("Validated catalog baseUrl overrides the entered URL.\nEntered URL is the fallback; paths are never guessed.\nDiscovery: <origin>/agent/models.json · no credentials").wrap(Wrap { trim: false }), areas[2]);
+                    let detail = match &discovery {
+                        DiscoveryState::Editing => "Enter discovers; review before registering. Errors keep your URL for retry.".to_string(),
+                        DiscoveryState::Fetching(_) => "Discovering gateway… Esc cancels without saving".to_string(),
+                        DiscoveryState::Preview(gateway) => {
+                            let preview_limit = areas[3].height.saturating_sub(7) as usize;
+                            format!("{}\n{} models discovered; no models selected automatically\n{}\n{}", gateway.review_summary(registry), gateway.models().len(), gateway.models().iter().take(preview_limit).map(String::as_str).collect::<Vec<_>>().join("\n"), if gateway.models().len() > preview_limit { "More models in Catalog after confirmation" } else { "" })
+                        },
+                    };
+                    frame.render_widget(Paragraph::new(detail).wrap(Wrap { trim: false }), areas[3]);
+                    let footer = Layout::vertical([Constraint::Length(2), Constraint::Length(2)]).split(areas[4]);
+                    frame.render_widget(Paragraph::new(&*status).wrap(Wrap { trim: false }), footer[0]);
+                    let controls = match discovery {
+                        DiscoveryState::Preview(_) => "Enter register → Catalog · e edit URL · Ctrl+Y copy URL\nEsc/Ctrl+C cancel without saving",
+                        DiscoveryState::Fetching(_) => "Loading… Esc/Ctrl+C cancel without saving",
+                        DiscoveryState::Editing => "Enter discover/retry · Ctrl+U clear URL · Ctrl+Y copy URL\nEsc/Ctrl+C cancel without saving",
+                    };
+                    frame.render_widget(Paragraph::new(controls).wrap(Wrap { trim: false }), footer[1]);
+                })
+                .map_err(|error| Error::new(error.to_string()))?;
+        }
         if let DiscoveryState::Fetching(receiver) = &discovery {
             let result = match receiver.try_recv() {
                 Ok(result) => Some(result),

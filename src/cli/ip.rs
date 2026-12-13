@@ -169,6 +169,7 @@ fn run_check(args: &CheckArgs) -> Result<ExitCode, String> {
             features: args.features.clone(),
             include_sim: false,
             include_formal: false,
+            ..Default::default()
         },
     )
     .map_err(|e| e.to_string())?;
@@ -254,6 +255,7 @@ fn run_tree(args: &TreeArgs) -> Result<ExitCode, String> {
             features: args.features.clone(),
             include_sim: args.sim,
             include_formal: args.formal,
+            ..Default::default()
         },
     )
     .map_err(|e| e.to_string())?;
@@ -303,6 +305,7 @@ fn run_lock(args: &LockArgs) -> Result<ExitCode, String> {
             features: args.features.clone(),
             include_sim: false,
             include_formal: false,
+            ..Default::default()
         },
     )
     .map_err(|e| e.to_string())?;
@@ -330,6 +333,7 @@ fn run_emit(args: &EmitArgs) -> Result<ExitCode, String> {
             features: args.features.clone(),
             include_sim: args.sim,
             include_formal: args.formal,
+            ..Default::default()
         },
     )
     .map_err(|e| e.to_string())?;

@@ -1,46 +1,12 @@
 //! The `O_NOFOLLOW` open flag per platform, so a file can be opened without
-//! following a symbolic link at its final component. Values are the
-//! kernel ABI constants from each platform's `fcntl.h`.
+//! following a symbolic link at its final component. Derived from `rustix` so
+//! per-architecture kernel ABI differences (e.g. Linux `x86_64` vs `aarch64`)
+//! are always accurate.
 
-/// `None` on a Unix whose value is not listed here; callers keep their
-/// `symlink_metadata` check, which already refuses links, and lose only
-/// the open-time race protection.
+/// `O_NOFOLLOW` bit for `OpenOptionsExt::custom_flags` on Unix.
 #[cfg(unix)]
 pub(crate) const fn o_nofollow() -> Option<i32> {
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    {
-        Some(0o400000)
-    }
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    ))]
-    {
-        Some(0x100)
-    }
-    #[cfg(any(target_os = "illumos", target_os = "solaris"))]
-    {
-        Some(0x20000)
-    }
-    #[cfg(not(any(
-        target_os = "linux",
-        target_os = "android",
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly",
-        target_os = "illumos",
-        target_os = "solaris"
-    )))]
-    {
-        None
-    }
+    Some(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
 }
 
 #[cfg(all(test, unix))]

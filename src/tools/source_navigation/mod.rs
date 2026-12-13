@@ -52,6 +52,11 @@ pub(super) struct OutlineReport {
     pub(super) offset: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) next_offset: Option<usize>,
+    /// Populated by server-side filtered analyzers (e.g. Python `read_symbol`)
+    /// so missing-symbol diagnostics still list available declarations without
+    /// hitting the 64 KiB outline page cap.
+    #[serde(default, skip_serializing)]
+    pub(super) available_symbols: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -164,10 +169,11 @@ fn collect_outline(
     workspace: &Workspace,
     scope: &str,
     query: &Query,
+    filter_symbol: Option<&str>,
     cancel: &AtomicBool,
 ) -> Result<OutlineReport, &'static str> {
     match query.language {
-        SourceLanguage::Python => python::outline(workspace, scope, query, cancel),
+        SourceLanguage::Python => python::outline(workspace, scope, query, filter_symbol, cancel),
         SourceLanguage::Rust => rust::outline_file(workspace, scope, query),
         SourceLanguage::C | SourceLanguage::Cpp => {
             native::outline_file(workspace, scope, query, cancel)
@@ -190,7 +196,7 @@ pub(super) fn run(
     match query.operation {
         Operation::ReadSymbol => run_read_symbol(workspace, scope, query, cancel),
         Operation::Outline => {
-            let mut report = collect_outline(workspace, scope, query, cancel)?;
+            let mut report = collect_outline(workspace, scope, query, None, cancel)?;
             if report.offset.is_none() {
                 page_outline(&mut report, query.offset.map_or(1, |n| n.get()))?;
             }
@@ -238,10 +244,10 @@ fn run_read_symbol(
     let mut outline_query = query.clone();
     outline_query.operation = Operation::Outline;
     outline_query.offset = None;
-    let outline = collect_outline(workspace, scope, &outline_query, cancel)?;
+    let outline = collect_outline(workspace, scope, &outline_query, Some(target), cancel)?;
 
     let mut matches = Vec::new();
-    let mut available = Vec::new();
+    let mut available = outline.available_symbols.clone();
     let mut truncated = false;
     let mut approx_bytes = 256usize;
     const CAP: usize = super::search_files::MAX_OUTPUT_BYTES;

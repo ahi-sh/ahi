@@ -203,6 +203,7 @@ pub(super) fn prepare(call: &ToolCall, host_paths: bool) -> Result<PreparedCall,
                 return Err("hunks mode does not accept replace_all or overwrite");
             }
             let hunks = edit_lines::validate(raw_hunks)?;
+            total_bytes = total_bytes.saturating_add(edit_lines::replacement_bytes(&hunks));
             FileOp::Lines { hunks }
         } else {
             if entry.replace_all.is_some() {

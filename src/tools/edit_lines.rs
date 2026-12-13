@@ -40,6 +40,13 @@ pub(super) fn counts(hunks: &[Hunk]) -> (usize, usize) {
     })
 }
 
+/// Total replacement payload size in bytes across all hunks.
+pub(super) fn replacement_bytes(hunks: &[Hunk]) -> usize {
+    hunks.iter().fold(0usize, |acc, hunk| {
+        acc.saturating_add(hunk.replacement.len())
+    })
+}
+
 /// Lexical validation: one to `MAX_HUNKS` hunks, each a well-formed range
 /// with text and no NUL, none overlapping another. Nothing on disk is
 /// consulted; whether the ranges exist is checked at execution. Returned in

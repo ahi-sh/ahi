@@ -416,6 +416,28 @@ impl PreparedCall {
                     paths
                 }
             }
+            #[cfg(feature = "tools-hdl")]
+            Arguments::Hardware(query) => {
+                let extra = query.extra_policy_paths();
+                let mut paths = Vec::with_capacity(extra.len() + 1);
+                paths.push(self.path.as_str());
+                for p in extra {
+                    if !paths.contains(&p) {
+                        paths.push(p);
+                    }
+                }
+                paths
+            }
+            #[cfg(feature = "tools-signal")]
+            Arguments::Signal(query) => {
+                let mut paths = vec![self.path.as_str()];
+                if let Some(cand) = query.extra_policy_path() {
+                    if !paths.contains(&cand) {
+                        paths.push(cand);
+                    }
+                }
+                paths
+            }
             _ => vec![self.path.as_str()],
         }
     }
@@ -1020,6 +1042,7 @@ pub(super) fn prepare_with_targets(
                     && raw.old.is_none()
                     && raw.new.is_none()
                     && raw.replace_all.is_none()
+                    && raw.edits.is_none()
                     && raw.content.is_none()
                     && raw.overwrite.is_none()
                     && raw.argv.is_none()
@@ -1303,7 +1326,7 @@ pub(super) fn prepare_with_targets(
             if protected(&path) {
                 return Err("path is protected: AGENTS.md, ahi policy files, hook configuration, .gitignore, .git, .agents/skills, and .ahi/skills are never written by file tools");
             }
-            only(no_paging && no_search)?;
+            only(no_paging && no_search && no_skill)?;
             if tool == EDIT_LINES {
                 only(
                     raw.old.is_none()
@@ -4855,5 +4878,132 @@ mod timing {
                 started.elapsed()
             );
         }
+    }
+
+    #[test]
+    fn raw_arguments_reject_drifted_unknown_fields_and_edit_files_caps_hunks() {
+        let bad_skill = ToolCall {
+            id: "1".into(),
+            name: LOAD_SKILL.into(),
+            arguments: serde_json::from_value(json!({
+                "name": "repo/demo",
+                "edits": [{"start_line": 1, "new": "x"}]
+            }))
+            .unwrap(),
+        };
+        assert!(prepare(&bad_skill).is_err());
+
+        for (tool, body) in [
+            (
+                WRITE_FILE,
+                json!({"path": "a.txt", "content": "hi", "name": "stray"}),
+            ),
+            (
+                EDIT_FILE,
+                json!({"path": "a.txt", "old": "a", "new": "b", "file": "stray"}),
+            ),
+            (
+                EDIT_LINES,
+                json!({"path": "a.txt", "edits": [{"start_line": 1, "new": "b"}], "name": "stray"}),
+            ),
+        ] {
+            let call = ToolCall {
+                id: "2".into(),
+                name: tool.into(),
+                arguments: serde_json::from_value(body).unwrap(),
+            };
+            assert!(
+                prepare(&call).is_err(),
+                "{tool} must reject stray skill fields"
+            );
+        }
+
+        // Combined edit_files hunks payload across two files exceeding 8 MiB must fail.
+        let five_mib = "a".repeat(5 * 1024 * 1024);
+        let huge_batch = ToolCall {
+            id: "3".into(),
+            name: EDIT_FILES.into(),
+            arguments: serde_json::from_value(json!({
+                "edits": [
+                    {"path": "a.txt", "hunks": [{"start_line": 1, "new": five_mib}]},
+                    {"path": "b.txt", "hunks": [{"start_line": 1, "new": five_mib}]}
+                ]
+            }))
+            .unwrap(),
+        };
+        assert!(prepare(&huge_batch).is_err());
+    }
+
+    #[cfg(feature = "tools-hdl")]
+    #[test]
+    fn hardware_policy_paths_include_secondary_and_lockfile_paths() {
+        let diff_call = ToolCall {
+            id: "1".into(),
+            name: INSPECT_HARDWARE.into(),
+            arguments: serde_json::from_value(json!({
+                "operation": "waveform_diff",
+                "path": "sim/golden.vcd",
+                "candidate_path": "secret/candidate.vcd",
+                "signals": ["clk"]
+            }))
+            .unwrap(),
+        };
+        let prepared = prepare(&diff_call).unwrap();
+        assert_eq!(
+            prepared.policy_paths(),
+            vec!["sim/golden.vcd", "secret/candidate.vcd"]
+        );
+
+        #[cfg(feature = "tools-ip")]
+        {
+            let explicit_lock = ToolCall {
+                id: "2".into(),
+                name: INSPECT_HARDWARE.into(),
+                arguments: serde_json::from_value(json!({
+                    "operation": "ip_check",
+                    "path": "ip/top/ahi.ip.toml",
+                    "lockfile_path": "secret/other.lock"
+                }))
+                .unwrap(),
+            };
+            assert_eq!(
+                prepare(&explicit_lock).unwrap().policy_paths(),
+                vec!["ip/top/ahi.ip.toml", "secret/other.lock"]
+            );
+
+            let implicit_lock = ToolCall {
+                id: "3".into(),
+                name: INSPECT_HARDWARE.into(),
+                arguments: serde_json::from_value(json!({
+                    "operation": "ip_check",
+                    "path": "ip/top/ahi.ip.toml"
+                }))
+                .unwrap(),
+            };
+            assert_eq!(
+                prepare(&implicit_lock).unwrap().policy_paths(),
+                vec!["ip/top/ahi.ip.toml", "ip/top/ahi.ip.lock"]
+            );
+        }
+    }
+
+    #[cfg(feature = "tools-signal")]
+    #[test]
+    fn signal_policy_paths_include_candidate_path() {
+        let compare_call = ToolCall {
+            id: "1".into(),
+            name: INSPECT_SIGNAL.into(),
+            arguments: serde_json::from_value(json!({
+                "operation": "compare_golden",
+                "path": "captures/golden.csv",
+                "candidate_path": "secret/cand.csv"
+            }))
+            .unwrap(),
+        };
+        let prepared = prepare(&compare_call).unwrap();
+        assert_eq!(
+            prepared.policy_paths(),
+            vec!["captures/golden.csv", "secret/cand.csv"]
+        );
     }
 }

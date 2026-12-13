@@ -153,9 +153,10 @@ pub(super) fn outline(
     workspace: &Workspace,
     scope: &str,
     query: &Query,
+    filter_symbol: Option<&str>,
     cancel: &AtomicBool,
 ) -> Result<OutlineReport, &'static str> {
-    let val = run_python(workspace, scope, query, true, cancel)?;
+    let val = run_python(workspace, scope, query, true, filter_symbol, cancel)?;
     serde_json::from_value(val).map_err(|_| "invalid Python outline result")
 }
 
@@ -165,7 +166,7 @@ pub(super) fn trace_entry(
     query: &Query,
     cancel: &AtomicBool,
 ) -> Result<Value, &'static str> {
-    run_python(workspace, scope, query, false, cancel)
+    run_python(workspace, scope, query, false, None, cancel)
 }
 
 fn run_python(
@@ -173,6 +174,7 @@ fn run_python(
     scope: &str,
     query: &Query,
     outline: bool,
+    filter_symbol: Option<&str>,
     cancel: &AtomicBool,
 ) -> Result<Value, &'static str> {
     let mut steps = Vec::new();
@@ -187,7 +189,7 @@ fn run_python(
         .ok_or("Python source navigation requires an operator Python interpreter")?;
     let temp = analysis::temporary_directory(workspace.root())?;
     let input = temp.path().join("navigation.json");
-    fs::write(&input, json!({"path":evidence_path(scope,&source),"source":contents,"symbol":symbol,"outline":outline,"offset":query.offset.map_or(1,|value|value.get()),"steps":steps}).to_string()).map_err(|_|"cannot stage Python source")?;
+    fs::write(&input, json!({"path":evidence_path(scope,&source),"source":contents,"symbol":symbol,"filter_symbol":filter_symbol,"outline":outline,"offset":query.offset.map_or(1,|value|value.get()),"steps":steps}).to_string()).map_err(|_|"cannot stage Python source")?;
     let mut command = Command::new(program);
     command
         .current_dir(temp.path())

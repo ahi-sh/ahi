@@ -11,6 +11,10 @@ use unicode_segmentation::UnicodeSegmentation;
 /// too slow for a frame, so the diff degrades to "everything replaced".
 pub(crate) const MAX_LINES: usize = 10_000;
 
+/// Cap Myers edit distance `D` so the `O(D^2)` trace cannot allocate gigabytes
+/// on two large dissimilar files (at `D = 2_000`, `trace` is at most ~16 MiB).
+const MAX_EDIT_DISTANCE: usize = 2_000;
+
 /// Lines longer than this on either side of a pair are not word-diffed: the
 /// tokeniser and the inner Myers would dominate render time for no legible gain.
 const MAX_EMPHASIS_BYTES: usize = 1024;
@@ -93,6 +97,21 @@ pub(crate) enum HunkLine {
 /// not marked. `before == None` means a created file: one hunk, every line Added. An empty
 /// created file has nothing to show and yields no hunks.
 pub(crate) fn unified(before: Option<&str>, after: &str, context: usize) -> Vec<Hunk> {
+    unified_inner(before, after, context, true)
+}
+
+/// Like [`unified`], but skips per-line word-level emphasis (for collapsed
+/// summaries that only need `+added -removed` counts and plain-text previews).
+pub(crate) fn unified_plain(before: Option<&str>, after: &str, context: usize) -> Vec<Hunk> {
+    unified_inner(before, after, context, false)
+}
+
+fn unified_inner(
+    before: Option<&str>,
+    after: &str,
+    context: usize,
+    with_emphasis: bool,
+) -> Vec<Hunk> {
     let Some(before) = before else {
         let lines = split_lines(after);
         if lines.is_empty() {
@@ -175,26 +194,34 @@ pub(crate) fn unified(before: Option<&str>, after: &str, context: usize) -> Vec<
                 }
                 position += 1;
             }
-            for (offset, text) in removed.iter().enumerate() {
+            let paired = removed.len().min(added.len());
+            let mut removed_emph: Vec<Vec<std::ops::Range<usize>>> = Vec::new();
+            let mut added_emph: Vec<Vec<std::ops::Range<usize>>> = Vec::new();
+            if with_emphasis && paired > 0 {
+                removed_emph.reserve(paired);
+                added_emph.reserve(paired);
+                for offset in 0..paired {
+                    let (rem, add) = word_emphasis(removed[offset], added[offset]);
+                    removed_emph.push(rem);
+                    added_emph.push(add);
+                }
+            }
+            let mut rem_iter = removed_emph.into_iter();
+            for text in removed {
                 old_line += 1;
-                let emphasis = added
-                    .get(offset)
-                    .map_or_else(Vec::new, |pair| word_emphasis(text, pair).0);
                 rows.push(HunkLine::Removed {
                     old: old_line,
-                    text: (*text).to_owned(),
-                    emphasis,
+                    text: text.to_owned(),
+                    emphasis: rem_iter.next().unwrap_or_default(),
                 });
             }
-            for (offset, text) in added.iter().enumerate() {
+            let mut add_iter = added_emph.into_iter();
+            for text in added {
                 new_line += 1;
-                let emphasis = removed
-                    .get(offset)
-                    .map_or_else(Vec::new, |pair| word_emphasis(pair, text).1);
                 rows.push(HunkLine::Added {
                     new: new_line,
-                    text: (*text).to_owned(),
-                    emphasis,
+                    text: text.to_owned(),
+                    emphasis: add_iter.next().unwrap_or_default(),
                 });
             }
         }
@@ -323,14 +350,15 @@ fn middle_script<T: PartialEq>(a: &[T], b: &[T], n: usize, m: usize) -> Vec<Chan
         return vec![Change::Removed; n];
     }
     let max = n + m;
-    let offset = max as isize;
+    let limit = max.min(MAX_EDIT_DISTANCE);
+    let offset = limit as isize;
     // v[k + offset] is the furthest x reached on diagonal k = x - y.
-    let mut v = vec![0usize; 2 * max + 2];
+    let mut v = vec![0usize; 2 * limit + 2];
     // trace[d] holds v for diagonals -(d-1)..=(d-1) as they were before round d.
     let mut trace: Vec<Vec<usize>> = Vec::new();
     let at = |k: isize| (k + offset) as usize;
     let mut found = None;
-    'rounds: for d in 0..=max as isize {
+    'rounds: for d in 0..=limit as isize {
         let window = if d == 0 {
             Vec::new()
         } else {
@@ -358,8 +386,12 @@ fn middle_script<T: PartialEq>(a: &[T], b: &[T], n: usize, m: usize) -> Vec<Chan
         }
     }
     let Some(found) = found else {
-        // Unreachable: round n + m always reaches the far corner.
-        return Vec::new();
+        // Edit distance exceeded `MAX_EDIT_DISTANCE`: degrade cleanly to
+        // everything removed then everything added without quadratic OOM.
+        let mut fallback = Vec::with_capacity(max);
+        fallback.resize(n, Change::Removed);
+        fallback.resize(max, Change::Added);
+        return fallback;
     };
 
     let mut edits = Vec::with_capacity(max);
@@ -674,5 +706,31 @@ mod tests {
                 prop_assert!(new.is_char_boundary(range.start) && new.is_char_boundary(range.end));
             }
         }
+    }
+
+    #[test]
+    fn dissimilar_large_inputs_respect_edit_distance_cap_and_plain_skips_emphasis() {
+        // 3,000 completely dissimilar lines exceed MAX_EDIT_DISTANCE (2,000)
+        // and degrade cleanly to all-removed + all-added without quadratic OOM.
+        let before: Vec<String> = (0..3_000).map(|i| format!("old-{i}")).collect();
+        let after: Vec<String> = (0..3_000).map(|i| format!("new-{i}")).collect();
+        let b_refs: Vec<&str> = before.iter().map(String::as_str).collect();
+        let a_refs: Vec<&str> = after.iter().map(String::as_str).collect();
+        let script = lines(&b_refs, &a_refs);
+        assert_eq!(apply(&script), a_refs);
+        assert_eq!(removed(&script), b_refs);
+
+        let with_emph = unified(Some("hello world\n"), "hello rust\n", 3);
+        let plain = unified_plain(Some("hello world\n"), "hello rust\n", 3);
+        assert_eq!(with_emph.len(), 1);
+        assert_eq!(plain.len(), 1);
+        assert!(matches!(
+            &with_emph[0].lines[0],
+            HunkLine::Removed { emphasis, .. } if !emphasis.is_empty()
+        ));
+        assert!(matches!(
+            &plain[0].lines[0],
+            HunkLine::Removed { emphasis, .. } if emphasis.is_empty()
+        ));
     }
 }

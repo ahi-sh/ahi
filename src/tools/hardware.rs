@@ -73,6 +73,32 @@ pub(crate) struct Query {
     emit_target: Option<String>,
     #[cfg(feature = "tools-ip")]
     lockfile_path: Option<String>,
+    /// Sibling `ahi.ip.lock` computed during `prepare` when `ip_check` omits
+    /// `lockfile_path`, so `ActionPolicy` evaluates it before execution.
+    #[cfg(feature = "tools-ip")]
+    #[serde(skip)]
+    implicit_lockfile_path: Option<String>,
+}
+
+impl Query {
+    /// Additional workspace-relative paths read by this hardware operation
+    /// beyond the primary `path` (e.g. `waveform_diff`'s `candidate_path` or
+    /// `ip_check`'s explicit/sibling lockfile).
+    pub(super) fn extra_policy_paths(&self) -> Vec<&str> {
+        let mut paths = Vec::new();
+        if let Some(cand) = self.candidate_path.as_deref() {
+            paths.push(cand);
+        }
+        #[cfg(feature = "tools-ip")]
+        if let Some(lock) = self
+            .lockfile_path
+            .as_deref()
+            .or(self.implicit_lockfile_path.as_deref())
+        {
+            paths.push(lock);
+        }
+        paths
+    }
 }
 
 pub(super) fn schema() -> ToolSchema {
@@ -194,7 +220,22 @@ pub(super) fn prepare(call: &ToolCall) -> Result<PreparedCall, &'static str> {
             }
         }
         #[cfg(feature = "tools-ip")]
-        Operation::IpGraph | Operation::IpCheck => {}
+        Operation::IpCheck => {
+            if query.lockfile_path.is_none() {
+                let parent = std::path::Path::new(&path)
+                    .parent()
+                    .and_then(|p| p.to_str())
+                    .unwrap_or("");
+                let sibling = if parent.is_empty() {
+                    ahi_ip::LOCKFILE_NAME.to_owned()
+                } else {
+                    format!("{parent}/{}", ahi_ip::LOCKFILE_NAME)
+                };
+                query.implicit_lockfile_path = Some(sibling);
+            }
+        }
+        #[cfg(feature = "tools-ip")]
+        Operation::IpGraph => {}
         Operation::WaveformSignals
         | Operation::ClockDomains
         | Operation::ParamMatrix
@@ -341,11 +382,12 @@ pub(super) fn run(workspace: &Workspace, path: &str, query: &Query) -> Result<St
         #[cfg(feature = "tools-ip")]
         Operation::IpGraph => {
             let manifest = workspace.resolve(path).map_err(str::to_owned)?;
-            let summary = ahi_tools_ip::ip_graph(
+            let summary = ahi_tools_ip::ip_graph_in_root(
                 &manifest,
                 &query.features,
                 query.include_sim,
                 query.include_formal,
+                Some(workspace.root()),
             )
             .map_err(|e| e.to_string())?;
             serde_json::to_value(summary).map_err(|e| e.to_string())?
@@ -357,8 +399,13 @@ pub(super) fn run(workspace: &Workspace, path: &str, query: &Query) -> Result<St
                 Some(p) => Some(workspace.resolve(p).map_err(str::to_owned)?),
                 None => None,
             };
-            let report = ahi_tools_ip::ip_check(&manifest, &query.features, lock.as_deref())
-                .map_err(|e| e.to_string())?;
+            let report = ahi_tools_ip::ip_check_in_root(
+                &manifest,
+                &query.features,
+                lock.as_deref(),
+                Some(workspace.root()),
+            )
+            .map_err(|e| e.to_string())?;
             serde_json::to_value(report).map_err(|e| e.to_string())?
         }
         #[cfg(feature = "tools-ip")]
@@ -369,12 +416,13 @@ pub(super) fn run(workspace: &Workspace, path: &str, query: &Query) -> Result<St
                 .as_deref()
                 .and_then(ahi_ip::EmitTarget::parse)
                 .ok_or_else(|| "invalid emit_target".to_owned())?;
-            let emitted = ahi_tools_ip::ip_emit_preview(
+            let emitted = ahi_tools_ip::ip_emit_preview_in_root(
                 &manifest,
                 target,
                 &query.features,
                 query.include_sim,
                 query.include_formal,
+                Some(workspace.root()),
             )
             .map_err(|e| e.to_string())?;
             serde_json::to_value(emitted).map_err(|e| e.to_string())?
