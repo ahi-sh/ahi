@@ -6,10 +6,6 @@ use std::path::Path;
 use serde_json::json;
 
 use crate::error::Result;
-pub use crate::execution::audit::{
-    append_command, append_delegate, append_skill, append_write, CommandEvent, DelegateEvent,
-    SkillEvent, WriteEvent,
-};
 
 pub struct AuditEvent<'a> {
     pub command: &'a str,

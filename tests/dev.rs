@@ -412,14 +412,13 @@ fn run_passes_the_command_through_untouched_and_pulls_first() {
         .filter(|call| !call.trim().is_empty())
         .map(|call| call.lines().collect())
         .collect();
-    // `ensure` checks for the image, then `exec` checks again before running.
-    assert_eq!(calls.len(), 3, "{log}");
+    // `ensure` checks for the image once, then `exec_present` runs without re-inspecting.
+    assert_eq!(calls.len(), 2, "{log}");
     assert_eq!(
         calls[0],
         ["image", "inspect", "example.invalid/ahi-dev:run"]
     );
-    assert_eq!(calls[1], calls[0]);
-    let run = &calls[2];
+    let run = &calls[1];
     assert_eq!(
         &run[run.len() - 6..],
         [

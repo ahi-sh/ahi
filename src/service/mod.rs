@@ -177,7 +177,6 @@ pub(crate) struct Service {
 }
 
 struct Inner {
-    rex: Option<(PathBuf, crate::terminal_host::Target)>,
     state: Directories,
     store: Store,
     clock: Arc<dyn ahi_agent::Clock>,
@@ -339,19 +338,7 @@ impl LiveTurn {
     }
 }
 
-pub(crate) struct ParentAuthority {
-    pub mode: crate::tool_policy::ExecutionMode,
-    pub workspace: PathBuf,
-    pub current: crate::tool_policy::ActionPolicy,
-    pub frozen: crate::tool_policy::ActionPolicy,
-}
 struct OpenTurn {
-    workspace: PathBuf,
-    actions: Option<PathBuf>,
-    authority: (
-        crate::tool_policy::ExecutionMode,
-        crate::tool_policy::ActionPolicy,
-    ),
     run_id: String,
     backend: Arc<Mutex<HttpBackend>>,
 }
@@ -364,18 +351,21 @@ struct PendingAsk {
 }
 
 impl Service {
-    #[cfg(unix)]
-    pub(crate) fn listening(state: &Directories, socket: &Path) -> Self {
-        let rex = std::env::var("AHI_DELEGATE_REX_SERVER").ok().map(|server| {
-            (
-                socket.to_owned(),
-                crate::terminal_host::Target::RexServer { server },
-            )
-        });
-        Self::with_rex(state, rex)
-    }
     pub(crate) fn open(state: &Directories) -> Self {
-        Self::with_rex(state, None)
+        let trace: Arc<dyn ahi_agent::TraceSink> = std::env::var_os("AHI_TRACE_JSONL")
+            .filter(|path| !path.is_empty())
+            .and_then(|path| ahi_agent::JsonlFileTraceSink::open(PathBuf::from(path)).ok())
+            .map(|sink| Arc::new(sink) as Arc<dyn ahi_agent::TraceSink>)
+            .unwrap_or_else(|| Arc::new(ahi_agent::NoopTraceSink));
+        Self {
+            inner: Arc::new(Inner {
+                state: state.clone(),
+                store: crate::session::open_store(state),
+                clock: Arc::new(ahi_agent::SystemClock),
+                trace,
+                lives: Mutex::new(HashMap::new()),
+            }),
+        }
     }
 
     #[cfg(test)]
@@ -386,7 +376,6 @@ impl Service {
     ) -> Self {
         Self {
             inner: Arc::new(Inner {
-                rex: None,
                 state: state.clone(),
                 store: crate::session::open_store(state),
                 clock,
@@ -394,72 +383,6 @@ impl Service {
                 lives: Mutex::new(HashMap::new()),
             }),
         }
-    }
-
-    fn with_rex(state: &Directories, rex: Option<(PathBuf, crate::terminal_host::Target)>) -> Self {
-        let trace: Arc<dyn ahi_agent::TraceSink> = std::env::var_os("AHI_TRACE_JSONL")
-            .filter(|path| !path.is_empty())
-            .and_then(|path| ahi_agent::JsonlFileTraceSink::open(PathBuf::from(path)).ok())
-            .map(|sink| Arc::new(sink) as Arc<dyn ahi_agent::TraceSink>)
-            .unwrap_or_else(|| Arc::new(ahi_agent::NoopTraceSink));
-        Self {
-            inner: Arc::new(Inner {
-                rex,
-                state: state.clone(),
-                store: crate::session::open_store(state),
-                clock: Arc::new(ahi_agent::SystemClock),
-                trace,
-                lives: Mutex::new(HashMap::new()),
-            }),
-        }
-    }
-
-    pub(crate) fn directories(&self) -> &Directories {
-        &self.inner.state
-    }
-
-    pub(crate) fn parent_authority(
-        &self,
-        session: &str,
-        run: &str,
-        gateway: &str,
-        model: &str,
-        target: &crate::terminal_host::Target,
-    ) -> ServiceResult<ParentAuthority> {
-        let live = lock(&self.inner.lives)
-            .get(session)
-            .cloned()
-            .ok_or_else(|| ServiceError::new("conflict", "parent session is not running"))?;
-        let live = lock(&live);
-        let settings = live.session().settings();
-        if settings.gateway != gateway
-            || settings.model != model
-            || !self
-                .inner
-                .rex
-                .as_ref()
-                .is_some_and(|(_, configured)| configured == target)
-        {
-            return Err(ServiceError::new(
-                "policy",
-                "parent route or local Rex profile does not match",
-            ));
-        }
-        let turn = live
-            .turn
-            .open_turn()
-            .filter(|turn| turn.run_id == run && !live.turn.is_cancelled())
-            .ok_or_else(|| ServiceError::new("conflict", "parent turn is not running"))?;
-        let (mode, prior) = turn.authority.clone();
-        let current =
-            crate::tool_policy::resolve_policy(&turn.workspace, turn.actions.as_deref(), &mode)
-                .map_err(|e| ServiceError::new("policy", e.to_string()))?;
-        Ok(ParentAuthority {
-            mode,
-            current,
-            workspace: turn.workspace.clone(),
-            frozen: prior,
-        })
     }
 
     /// Where sessions live, for `health`.
@@ -808,25 +731,10 @@ impl Service {
         let policy =
             crate::tool_policy::resolve_policy(&workdir, request.tools.as_deref(), &request.mode)
                 .map_err(|e| ServiceError::new("policy", e.to_string()))?;
-        let local = self
-            .inner
-            .rex
-            .as_ref()
-            .filter(|_| crate::delegation::local::granted(&request.mode, &policy))
-            .map(|(socket, target)| crate::delegation::local::Profile {
-                dirs: self.inner.state.clone(),
-                socket: socket.clone(),
-                target: target.clone(),
-                session: id.to_string(),
-                run: run_id.clone(),
-                gateway: settings.gateway.clone(),
-                model: settings.model.clone(),
-            });
         let backend = HttpBackend::new(self.inner.state.clone())
-            .with_local_profile(local)
-            .with_frozen_policy(policy.clone())
+            .with_frozen_policy(policy)
             .with_scratch(live.scratch.clone())
-            .in_workspace(workdir.clone())
+            .in_workspace(workdir)
             .with_actions(request.tools.clone())
             .with_caller(Caller {
                 origin: request.origin,
@@ -841,9 +749,6 @@ impl Service {
         };
         let backend = Arc::new(Mutex::new(backend));
         live.turn.start(OpenTurn {
-            workspace: workdir,
-            actions: request.tools.clone(),
-            authority: (request.mode.clone(), policy),
             run_id: run_id.clone(),
             backend: Arc::clone(&backend),
         });
@@ -1501,9 +1406,6 @@ mod tests {
             let mut live = lock(&live);
             live.recorder.begin_turn_as("r1".into(), "hello");
             live.turn.start(OpenTurn {
-                workspace: PathBuf::new(),
-                actions: None,
-                authority: Default::default(),
                 run_id: "r1".into(),
                 backend: Arc::new(Mutex::new(HttpBackend::new(state.clone()))),
             });
@@ -1731,9 +1633,6 @@ mod tests {
                                 let mut live = lock(&live);
                                 live.recorder.begin_turn_as(run_id.clone(), "prompt");
                                 live.turn.start(OpenTurn {
-                                    workspace: root.clone(),
-                                    actions: None,
-                                    authority: Default::default(),
                                     run_id: run_id.clone(),
                                     backend: Arc::new(Mutex::new(HttpBackend::new(state.clone()))),
                                 });

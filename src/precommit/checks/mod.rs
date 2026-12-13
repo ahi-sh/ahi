@@ -12,7 +12,6 @@ mod whitespace;
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::OnceLock;
 
 use content::{
     CaseConflict, CommittedDotenv, JsonCheck, LargeFiles, MergeConflict, PrivateKey, Symlinks,
@@ -228,37 +227,35 @@ pub(crate) fn writes_enabled(check: &dyn Check, args: &[String], cli_fix: bool) 
     cli_fix
 }
 
+const ALL_CHECKS: &[&dyn Check] = &[
+    &TrailingWhitespace,
+    &EndOfFile,
+    &MergeConflict,
+    &LargeFiles,
+    &CaseConflict,
+    &Symlinks,
+    &JsonCheck,
+    &YamlCheck,
+    &TomlCheck,
+    &TrojanSource,
+    &WindowsReserved,
+    &PrivateKey,
+    &LineEndings,
+    &ShebangExecutable,
+    &ExecutableShebang,
+    &NoCommitToBranch,
+    &XmlCheck,
+    &AwsCredentials,
+    &VcsPermalinks,
+    &ByteOrderMarker,
+    &GithubActions,
+    &DockerfileCheck,
+    &ShellStrict,
+    &CommittedDotenv,
+];
+
 pub fn all_checks() -> &'static [&'static dyn Check] {
-    static REG: OnceLock<Vec<&'static dyn Check>> = OnceLock::new();
-    REG.get_or_init(|| {
-        vec![
-            Box::leak(Box::new(TrailingWhitespace)),
-            Box::leak(Box::new(EndOfFile)),
-            Box::leak(Box::new(MergeConflict)),
-            Box::leak(Box::new(LargeFiles)),
-            Box::leak(Box::new(CaseConflict)),
-            Box::leak(Box::new(Symlinks)),
-            Box::leak(Box::new(JsonCheck)),
-            Box::leak(Box::new(YamlCheck)),
-            Box::leak(Box::new(TomlCheck)),
-            Box::leak(Box::new(TrojanSource)),
-            Box::leak(Box::new(WindowsReserved)),
-            Box::leak(Box::new(PrivateKey)),
-            Box::leak(Box::new(LineEndings)),
-            Box::leak(Box::new(ShebangExecutable)),
-            Box::leak(Box::new(ExecutableShebang)),
-            Box::leak(Box::new(NoCommitToBranch)),
-            Box::leak(Box::new(XmlCheck)),
-            Box::leak(Box::new(AwsCredentials)),
-            Box::leak(Box::new(VcsPermalinks)),
-            Box::leak(Box::new(ByteOrderMarker)),
-            Box::leak(Box::new(GithubActions)),
-            Box::leak(Box::new(DockerfileCheck)),
-            Box::leak(Box::new(ShellStrict)),
-            Box::leak(Box::new(CommittedDotenv)),
-        ]
-    })
-    .as_slice()
+    ALL_CHECKS
 }
 
 pub fn builtin_by_id(id: &str) -> Option<&'static dyn Check> {

@@ -8,30 +8,29 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
 pub(crate) mod agent;
-pub mod chat;
+pub(crate) mod chat;
 pub mod cli;
 mod clipboard;
-mod delegation;
-pub mod dev;
+pub(crate) mod dev;
 pub mod directories;
-pub mod error;
-pub mod exec;
+pub(crate) mod error;
+pub(crate) mod exec;
 pub(crate) mod execution;
 pub mod harness;
-pub mod osc7501;
+pub(crate) mod osc7501;
 pub mod precommit;
-pub mod sandbox;
-pub mod serve;
-pub mod service;
-pub mod session;
-pub mod skills;
+pub(crate) mod sandbox;
+pub(crate) mod serve;
+pub(crate) mod service;
+pub(crate) mod session;
+pub(crate) mod skills;
 mod system_prompt;
-pub mod term;
-pub mod terminal_host;
+pub(crate) mod term;
+pub(crate) mod terminal_host;
 mod tool_policy;
 pub(crate) mod tools;
-pub mod tui;
-pub mod update;
+pub(crate) mod tui;
+pub(crate) mod update;
 mod util;
 mod yaml_safe;
 

@@ -1171,72 +1171,24 @@ fn try_open_browser(url: &str) {
 fn random_token(bytes: usize) -> Result<String> {
     let mut buf = vec![0_u8; bytes];
     getrandom::fill(&mut buf).map_err(|err| Error::new(format!("random: {err}")))?;
-    Ok(base64url(&buf))
+    Ok(crate::util::base64::encode_url_safe_no_pad(&buf))
 }
 
-fn base64url(data: &[u8]) -> String {
-    const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    let mut out = String::new();
-    let mut index = 0;
-    while index + 3 <= data.len() {
-        let n =
-            ((data[index] as u32) << 16) | ((data[index + 1] as u32) << 8) | data[index + 2] as u32;
-        out.push(TABLE[((n >> 18) & 63) as usize] as char);
-        out.push(TABLE[((n >> 12) & 63) as usize] as char);
-        out.push(TABLE[((n >> 6) & 63) as usize] as char);
-        out.push(TABLE[(n & 63) as usize] as char);
-        index += 3;
-    }
-    if index < data.len() {
-        let rest = data.len() - index;
-        let mut n = (data[index] as u32) << 16;
-        if rest == 2 {
-            n |= (data[index + 1] as u32) << 8;
-        }
-        out.push(TABLE[((n >> 18) & 63) as usize] as char);
-        out.push(TABLE[((n >> 12) & 63) as usize] as char);
-        if rest == 2 {
-            out.push(TABLE[((n >> 6) & 63) as usize] as char);
-        }
-    }
-    out
-}
+const RFC3986_UNRESERVED: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'.')
+    .remove(b'~');
 
 fn form_escape(value: &str) -> String {
-    let mut out = String::new();
-    for byte in value.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
-            out.push(byte as char);
-        } else {
-            out.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    out
+    percent_encoding::utf8_percent_encode(value, RFC3986_UNRESERVED).to_string()
 }
 
 fn form_unescape(value: &str) -> String {
-    let bytes = value.as_bytes();
-    let mut out = Vec::new();
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'%' && index + 2 < bytes.len() {
-            if let Ok(byte) = u8::from_str_radix(
-                std::str::from_utf8(&bytes[index + 1..index + 3]).unwrap_or(""),
-                16,
-            ) {
-                out.push(byte);
-                index += 3;
-                continue;
-            }
-        }
-        out.push(if bytes[index] == b'+' {
-            b' '
-        } else {
-            bytes[index]
-        });
-        index += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
+    let replaced = value.replace('+', " ");
+    percent_encoding::percent_decode_str(&replaced)
+        .decode_utf8_lossy()
+        .into_owned()
 }
 
 #[derive(Debug, Deserialize)]

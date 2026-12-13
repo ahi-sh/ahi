@@ -44,19 +44,6 @@ pub(crate) fn default_workspace_mode(
     }
 }
 
-/// Resolve the operator's effective execution mode and policy for `root`
-/// given the persisted workspace trust records under `state`.
-pub(crate) fn operator_authority(
-    root: &Path,
-    state: &Path,
-) -> Result<(ExecutionMode, ActionPolicy)> {
-    let installed = crate::tool_policy::load(root, &crate::tool_policy::BUILTIN)?;
-    let trusted = is_workspace_trusted(state, root);
-    let mode = default_workspace_mode(installed.as_ref(), trusted);
-    let policy = crate::tool_policy::from_installed_policy(installed, &mode)?;
-    Ok((mode, policy))
-}
-
 /// Validate an explicit `--tools` policy file before any screen or turn starts,
 /// so a typo fails at startup instead of on every turn.
 pub(crate) fn check_actions_file(path: &Path) -> Result<()> {

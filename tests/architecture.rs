@@ -23,7 +23,6 @@ const KNOWN_MIGRATION_DEBT: &[(&str, &str)] = &[];
 
 const NON_UI_MODULES: &[&str] = &[
     "agent",
-    "delegation",
     "dev",
     "directories",
     "error",
@@ -58,7 +57,6 @@ const LEAF_MODULES: &[&str] = &[
 const HIGH_LEVEL_MODULES: &[&str] = &[
     "chat",
     "cli",
-    "delegation",
     "dev",
     "exec",
     "harness",

@@ -243,14 +243,9 @@ mod tests {
 
     fn reference_meters() -> SessionMeters {
         SessionMeters {
-            input_tokens: Some(139_000),
-            output_tokens: Some(11_000),
-            cached_input_tokens: Some(1_200_000),
             cost_usd: Some(0.502),
-            subscription_sign_in: true,
             context_tokens: Some(77_248),
             context_window: Some(272_000),
-            automatic_compaction: true,
         }
     }
 

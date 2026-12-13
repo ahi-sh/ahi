@@ -10,6 +10,7 @@
 //! process is reported as an outer sandbox and ahi would not nest.
 
 use std::env;
+#[cfg(target_os = "linux")]
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -76,27 +77,42 @@ pub struct Report {
 
 /// Read the host. Every probe is optional; a missing file is `None`.
 pub fn probe() -> Probe {
-    let status = fs::read_to_string("/proc/self/status").unwrap_or_default();
+    #[cfg(target_os = "linux")]
+    let (seccomp_mode, no_new_privs, lsms, max_user_namespaces, unprivileged_userns_clone) = {
+        let status = fs::read_to_string("/proc/self/status").unwrap_or_default();
+        (
+            status_field(&status, "Seccomp").and_then(|v| v.parse().ok()),
+            status_field(&status, "NoNewPrivs").map(|v| v == "1"),
+            fs::read_to_string("/sys/kernel/security/lsm")
+                .map(|text| text.trim().split(',').map(str::to_string).collect())
+                .unwrap_or_default(),
+            fs::read_to_string("/proc/sys/user/max_user_namespaces")
+                .ok()
+                .and_then(|v| v.trim().parse().ok()),
+            fs::read_to_string("/proc/sys/kernel/unprivileged_userns_clone")
+                .ok()
+                .map(|v| v.trim() == "1"),
+        )
+    };
+    #[cfg(not(target_os = "linux"))]
+    let (seccomp_mode, no_new_privs, lsms, max_user_namespaces, unprivileged_userns_clone) =
+        (None, None, Vec::new(), None, None);
+
     Probe {
         os: env::consts::OS.to_string(),
-        seccomp_mode: status_field(&status, "Seccomp").and_then(|v| v.parse().ok()),
-        no_new_privs: status_field(&status, "NoNewPrivs").map(|v| v == "1"),
-        lsms: fs::read_to_string("/sys/kernel/security/lsm")
-            .map(|text| text.trim().split(',').map(str::to_string).collect())
-            .unwrap_or_default(),
+        seccomp_mode,
+        no_new_privs,
+        lsms,
         bwrap: crate::dev::find_executable("bwrap"),
-        max_user_namespaces: fs::read_to_string("/proc/sys/user/max_user_namespaces")
-            .ok()
-            .and_then(|v| v.trim().parse().ok()),
-        unprivileged_userns_clone: fs::read_to_string("/proc/sys/kernel/unprivileged_userns_clone")
-            .ok()
-            .map(|v| v.trim() == "1"),
+        max_user_namespaces,
+        unprivileged_userns_clone,
         container: container_marker(),
         sandbox_exec: Some(PathBuf::from("/usr/bin/sandbox-exec"))
             .filter(|path| env::consts::OS == "macos" && path.is_file()),
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn status_field(status: &str, key: &str) -> Option<String> {
     status
         .lines()

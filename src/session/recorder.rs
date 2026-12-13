@@ -127,23 +127,6 @@ impl AttachedSession {
             Err(err) => self.failure = RecordFailure::Pending(err.to_string()),
         }
     }
-
-    fn flush_assistant(&mut self) {
-        let Some(text) = self
-            .turn
-            .as_mut()
-            .filter(|turn| !turn.segment.is_empty())
-            .map(ActiveRecordTurn::take_segment)
-        else {
-            return;
-        };
-        self.record(Kind::Message(StoredMessage {
-            role: Role::Assistant,
-            text,
-            tool: None,
-            presentation: None,
-        }));
-    }
 }
 
 impl Recorder {
@@ -301,28 +284,6 @@ impl Recorder {
         attached.record(Kind::Message(StoredMessage {
             role: Role::Operator,
             text: prompt.to_string(),
-            tool: None,
-            presentation: None,
-        }));
-    }
-
-    /// An already-admitted follow-up within the same assignment. Keep the
-    /// original run ID open until all its steps reach a terminal disposition.
-    pub(crate) fn next_prompt(&mut self, prompt: &str) {
-        let Some(attached) = self.attached_mut() else {
-            return;
-        };
-        if attached.turn.is_none() {
-            return;
-        }
-        attached.flush_assistant();
-        if let Some(turn) = attached.turn.as_mut() {
-            turn.checkpointed = 0;
-            turn.checkpoint_due = None;
-        }
-        attached.record(Kind::Message(StoredMessage {
-            role: Role::Operator,
-            text: prompt.into(),
             tool: None,
             presentation: None,
         }));

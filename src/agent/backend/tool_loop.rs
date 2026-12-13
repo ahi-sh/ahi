@@ -33,7 +33,6 @@ static NEXT_BATCH: AtomicU64 = AtomicU64::new(1);
 /// What one turn brings to the runtime besides policy: who is asking, how
 /// long the turn may take, and the flag that stops it.
 pub(super) struct TurnContext {
-    pub(super) local: Option<crate::delegation::local::Profile>,
     pub(super) frozen: Option<ActionPolicy>,
     pub(super) scratch: crate::tools::Scratch,
     pub(super) mode: crate::tool_policy::ExecutionMode,
@@ -61,7 +60,6 @@ pub(super) struct ToolRuntime {
     skills: Vec<crate::skills::Skill>,
     /// Manual-only skills are available only after an explicit reference this turn.
     explicit_skills: Vec<String>,
-    mode: crate::tool_policy::ExecutionMode,
     gateway: String,
     destination: String,
     grants: SessionGrants,
@@ -99,10 +97,9 @@ impl ToolRuntime {
         policy_file: Option<&Path>,
         turn: TurnContext,
     ) -> Result<Option<Self>> {
-        let mode = turn.mode.clone();
         let policy = match turn.frozen.clone() {
             Some(policy) => policy,
-            None => crate::tool_policy::resolve_policy(paths.directory, policy_file, &mode)?,
+            None => crate::tool_policy::resolve_policy(paths.directory, policy_file, &turn.mode)?,
         };
         if policy.rules.is_empty() {
             return Ok(None);
@@ -111,7 +108,7 @@ impl ToolRuntime {
         workspace.scratch = turn.scratch.clone();
         // Only the explicitly confirmed built-in mode unlocks host paths;
         // a workspace policy cannot name it and trust never implies it.
-        if mode.host_paths() {
+        if turn.mode.host_paths() {
             workspace.allow_host_paths();
         }
         let catalog = if turn.caller.origin == crate::agent::Origin::Delegate {
@@ -126,7 +123,7 @@ impl ToolRuntime {
             .cloned()
             .collect();
         let mut advertised = policy.advertised_tools();
-        advertised.retain(|tool| mode.allows(tool));
+        advertised.retain(|tool| turn.mode.allows(tool));
         if skills.is_empty() {
             advertised.retain(|tool| tool != tools::LOAD_SKILL);
         }
@@ -148,7 +145,6 @@ impl ToolRuntime {
             catalog,
             skills,
             explicit_skills: Vec::new(),
-            mode,
             gateway: gateway.to_string(),
             destination: destination.to_string(),
             grants,
@@ -187,23 +183,15 @@ impl ToolRuntime {
             })
             .cloned()
             .collect();
-        let mut schemas = tools::schemas(&enabled, &skills, &commands, self.mode.host_paths());
-        if self.turn.local.is_some() {
-            if let Some(s) = schemas.iter_mut().find(|s| s.name == tools::DELEGATE) {
-                let local = crate::delegation::local::Task::schema();
-                let remote = std::mem::replace(&mut s.parameters, local);
-                if tools::delegate::via_template().is_some() {
-                    s.parameters =
-                        serde_json::json!({"type":"object","oneOf":[remote,s.parameters]});
-                }
-                s.description="Delegate a task. For local.profile=rex-scratch the child inherits this model and mode; request plan to narrow it.".into();
-            }
-        }
+        let schemas = tools::schemas(&enabled, &skills, &commands, self.turn.mode.host_paths());
         let advertised: Vec<_> = schemas.iter().map(|schema| schema.name).collect();
         let visible_skills: Vec<_> = skills.iter().map(|skill| skill.id()).collect();
-        let details =
-            self.policy
-                .capability_details(&self.mode, &advertised, &visible_skills, &commands);
+        let details = self.policy.capability_details(
+            &self.turn.mode,
+            &advertised,
+            &visible_skills,
+            &commands,
+        );
         (schemas, details)
     }
 
@@ -277,7 +265,11 @@ impl ToolRuntime {
         let mut plans: Vec<Plan> = calls
             .iter()
             .map(|call| {
-                match tools::prepare_with_targets(call, self.mode.host_paths(), &self.ssh_targets) {
+                match tools::prepare_with_targets(
+                    call,
+                    self.turn.mode.host_paths(),
+                    &self.ssh_targets,
+                ) {
                     Err(message) => Plan::Done(Box::new(error(&call.name, None, message))),
                     Ok(prepared) => self.plan(prepared),
                 }
@@ -362,13 +354,7 @@ impl ToolRuntime {
     }
 
     fn plan(&self, prepared: PreparedCall) -> Plan {
-        if matches!(prepared.arguments, Arguments::LocalDelegate(_)) && self.turn.local.is_none() {
-            return Plan::Done(Box::new(denied(
-                &prepared,
-                "no authorized local Rex profile for this turn",
-            )));
-        }
-        if !self.mode.allows(prepared.tool) {
+        if !self.turn.mode.allows(prepared.tool) {
             return Plan::Done(Box::new(denied(
                 &prepared,
                 "Plan blocks workspace writes, commands and delegation",
@@ -447,7 +433,7 @@ impl ToolRuntime {
         self.grants.lock().is_ok_and(|grants| {
             paths.iter().all(|path| {
                 grants.iter().any(|grant| {
-                    grant.mode == self.mode
+                    grant.mode == self.turn.mode
                         && grant.root == self.workspace.root()
                         && grant.gateway == self.gateway
                         && grant.destination == self.destination
@@ -547,7 +533,7 @@ impl ToolRuntime {
                         if let Ok(mut grants) = self.grants.lock() {
                             grants.push(SessionGrant {
                                 root: self.workspace.root().to_path_buf(),
-                                mode: self.mode.clone(),
+                                mode: self.turn.mode.clone(),
                                 gateway: self.gateway.clone(),
                                 destination: self.destination.clone(),
                                 tool: prepared.tool.to_string(),
@@ -622,21 +608,15 @@ impl ToolRuntime {
         } else {
             std::borrow::Cow::Borrowed(prepared)
         };
-        let executed = if let (Arguments::LocalDelegate(task), Some(profile)) =
-            (&bounded.arguments, &self.turn.local)
-        {
-            profile.execute(task, &self.turn.cancel, self.turn.deadline)
-        } else {
-            tools::execute(
-                auth,
-                &bounded,
-                &self.workspace,
-                &self.catalog,
-                &toolchain_env,
-                &self.turn.cancel,
-                command_update,
-            )
-        };
+        let executed = tools::execute(
+            auth,
+            &bounded,
+            &self.workspace,
+            &self.catalog,
+            &toolchain_env,
+            &self.turn.cancel,
+            command_update,
+        );
         let elapsed = started.elapsed();
         match executed {
             Ok(tools::Executed {

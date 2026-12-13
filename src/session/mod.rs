@@ -13,9 +13,10 @@ mod store;
 
 pub use ahi_durable::{
     valid_id, valid_run_id, Entry, Header, HeldSession, Kind, ReadSession, Role, Settings, Status,
-    Store, StoreError, StoredMessage, StoredNativeReplay, StoredToolCall, StoredToolPayload,
-    Summary, Turn, SCHEMA, SESSION_BUDGET,
+    Store, StoreError, StoredMessage, StoredToolCall, StoredToolPayload, Turn, SCHEMA,
 };
+#[cfg(test)]
+pub use ahi_durable::{Summary, SESSION_BUDGET};
 
 use crate::agent::ChatMessage;
 #[cfg(test)]
@@ -91,37 +92,24 @@ pub(crate) fn active_messages(
 pub fn run_id() -> String {
     let mut bytes = [0u8; 8];
     let _ = getrandom::fill(&mut bytes);
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    crate::util::hex(&bytes)
 }
 
 /// Hex SHA-256 of `bytes`, for `prompt_sha256`.
 pub fn sha256_hex(bytes: &[u8]) -> String {
     use sha2::Digest;
-    sha2::Sha256::digest(bytes)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    crate::util::hex(&sha2::Sha256::digest(bytes))
 }
 
 /// A version 4 UUID from the OS.
 pub(crate) fn uuid() -> String {
     let mut bytes = [0u8; 16];
     let _ = getrandom::fill(&mut bytes);
-    bytes[6] = (bytes[6] & 0x0f) | 0x40;
-    bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    let hex: Vec<String> = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
-    format!(
-        "{}-{}-{}-{}-{}",
-        hex[0..4].concat(),
-        hex[4..6].concat(),
-        hex[6..8].concat(),
-        hex[8..10].concat(),
-        hex[10..16].concat()
-    )
+    crate::util::format_uuid_v4(bytes)
 }
 
-/// The machine's name, for the header: the environment first, then the
-/// `hostname` program, then `unknown`. Never an error.
+/// The machine's name, for the header: the environment first, then the OS
+/// nodename (`uname` on Unix, `hostname` elsewhere), then `unknown`. Never an error.
 fn host() -> String {
     for key in ["HOSTNAME", "COMPUTERNAME"] {
         if let Ok(value) = std::env::var(key) {
@@ -130,14 +118,29 @@ fn host() -> String {
             }
         }
     }
-    std::process::Command::new("hostname")
-        .output()
-        .ok()
-        .filter(|output| output.status.success())
-        .and_then(|output| String::from_utf8(output.stdout).ok())
-        .map(|name| name.trim().to_string())
-        .filter(|name| !name.is_empty())
-        .unwrap_or_else(|| "unknown".to_string())
+    #[cfg(unix)]
+    {
+        let uname = rustix::system::uname();
+        let name = uname.nodename().to_string_lossy();
+        let trimmed = name.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        if let Some(name) = std::process::Command::new("hostname")
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+            .and_then(|output| String::from_utf8(output.stdout).ok())
+            .map(|name| name.trim().to_string())
+            .filter(|name| !name.is_empty())
+        {
+            return name;
+        }
+    }
+    "unknown".to_string()
 }
 
 #[cfg(test)]

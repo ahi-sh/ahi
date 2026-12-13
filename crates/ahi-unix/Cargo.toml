@@ -5,7 +5,7 @@ version = "0.4.1"
 edition = "2021"
 license = "MIT"
 rust-version = "1.88"
-repository = "https://github.com/iancleary/ahi"
+repository = "https://github.com/ahi-sh/ahi"
 # Published under the same account as ahi, before each ahi release that bumps it.
 
 # No dependencies, by design: this crate and ahi-win32 hold the workspace's
