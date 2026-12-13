@@ -282,24 +282,49 @@ fn run_read_symbol(
         let start = decl.start_line;
         let end = decl.end_line.max(start);
         let span_lines = end.saturating_sub(start).saturating_add(1);
-        let limit = span_lines.min(super::read_file::MAX_LIMIT);
-        let (content, _) =
+        let mut limit = span_lines.min(super::read_file::MAX_LIMIT);
+        let (mut content, mut shown) =
             super::read_file::run(workspace, &outline.path, Some(start), Some(limit))?;
-        let entry = json!({
-            "kind": decl.kind,
-            "name": decl.name,
-            "parent": decl.parent,
-            "start_line": start,
-            "end_line": end,
-            "content": content,
-        });
-        let entry_len = entry.to_string().len();
-        if approx_bytes + entry_len + 64 > CAP {
-            if matches.is_empty() {
-                return Err("matched symbol exceeds 64 KiB; use read_file with offset/limit");
+        let mut symbol_truncated = shown < span_lines;
+        let mut entry = build_symbol_entry(decl, start, end, &content, shown, symbol_truncated);
+        let mut entry_len = entry.to_string().len();
+
+        // If the very first matched symbol exceeds 64 KiB after JSON escaping,
+        // shrink the line window so the model still receives the opening slice
+        // plus exact `start_line`, `end_line`, and `next_offset` for `read_file`.
+        if matches.is_empty() && approx_bytes + entry_len + 64 > CAP {
+            while limit > 1 && approx_bytes + entry_len + 64 > CAP {
+                limit = (limit / 2).max(1);
+                let (smaller, smaller_shown) =
+                    super::read_file::run(workspace, &outline.path, Some(start), Some(limit))?;
+                content = smaller;
+                shown = smaller_shown;
+                symbol_truncated = shown < span_lines;
+                entry = build_symbol_entry(decl, start, end, &content, shown, symbol_truncated);
+                entry_len = entry.to_string().len();
+            }
+            if approx_bytes + entry_len + 64 > CAP {
+                entry = json!({
+                    "kind": decl.kind,
+                    "name": decl.name,
+                    "parent": decl.parent,
+                    "start_line": start,
+                    "end_line": end,
+                    "truncated": true,
+                    "next_offset": start,
+                    "content": "",
+                });
             }
             truncated = true;
+            matches.push(entry);
             break;
+        }
+        if approx_bytes + entry_len + 64 > CAP {
+            truncated = true;
+            break;
+        }
+        if symbol_truncated {
+            truncated = true;
         }
         approx_bytes += entry_len + 2;
         matches.push(entry);
@@ -324,6 +349,29 @@ fn run_read_symbol(
         return Err("read_symbol response exceeds 64 KiB; use read_file with offset/limit");
     }
     Ok(text)
+}
+
+fn build_symbol_entry(
+    decl: &OutlineDeclaration,
+    start: usize,
+    end: usize,
+    content: &str,
+    shown: usize,
+    symbol_truncated: bool,
+) -> Value {
+    let mut entry = json!({
+        "kind": decl.kind,
+        "name": decl.name,
+        "parent": decl.parent,
+        "start_line": start,
+        "end_line": end,
+        "content": content,
+    });
+    if symbol_truncated {
+        entry["truncated"] = json!(true);
+        entry["next_offset"] = json!(start.saturating_add(shown));
+    }
+    entry
 }
 
 fn page_outline(report: &mut OutlineReport, offset: usize) -> Result<(), &'static str> {

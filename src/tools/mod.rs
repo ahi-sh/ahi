@@ -5006,4 +5006,45 @@ mod timing {
             vec!["captures/golden.csv", "secret/cand.csv"]
         );
     }
+
+    #[test]
+    fn read_symbol_over_64kib_returns_bounded_slice_with_coordinates_and_next_offset() {
+        let dir = crate::fixture_directory::create_unique_fixture_directory("big-symbol");
+        let mut src = String::from("fn huge_fn() {\n");
+        for i in 0..1200 {
+            src.push_str(&format!("    let line_{i:04} = \"{}\";\n", "x".repeat(64)));
+        }
+        src.push_str("}\n");
+        std::fs::write(dir.join("big.rs"), &src).unwrap();
+        let state = crate::directories::Directories::single_root(dir.join("state"));
+        let workspace = Workspace::open(&dir, &state).unwrap();
+        let call = ToolCall {
+            id: "1".into(),
+            name: INSPECT_SOURCE.into(),
+            arguments: serde_json::from_value(json!({
+                "operation": "read_symbol",
+                "language": "rust",
+                "source": "big.rs",
+                "symbol": "huge_fn"
+            }))
+            .unwrap(),
+        };
+        let prepared = prepare(&call).unwrap();
+        let Arguments::SourceNavigation(query) = &prepared.arguments else {
+            panic!("expected SourceNavigation");
+        };
+        let out = source_navigation::run(&workspace, "", query, &AtomicBool::new(false)).unwrap();
+        assert!(out.len() <= search_files::MAX_OUTPUT_BYTES);
+        let parsed: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed["truncated"], json!(true));
+        let m = &parsed["matches"][0];
+        assert_eq!(m["name"], json!("huge_fn"));
+        assert_eq!(m["start_line"], json!(1));
+        assert_eq!(m["end_line"], json!(1202));
+        assert_eq!(m["truncated"], json!(true));
+        let next_offset = m["next_offset"].as_u64().unwrap();
+        assert!(next_offset > 1 && next_offset < 1202, "{next_offset}");
+        assert!(!m["content"].as_str().unwrap().is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
