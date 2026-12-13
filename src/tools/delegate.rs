@@ -73,6 +73,52 @@ pub(crate) fn via_command(worker: &str) -> Result<Vec<String>, String> {
         .collect())
 }
 
+/// In-process sub-agent launcher injected by `Service` when running a turn.
+/// Allows `delegate` to spawn detached local worker sessions backed by
+/// `ahi-durable` without importing `service` from `tools`.
+pub(crate) trait LocalDelegator: Send + Sync {
+    fn spawn(
+        &self,
+        worker: &str,
+        prompt: &str,
+        task: Option<&str>,
+        timeout_secs: u64,
+    ) -> Result<Outcome, &'static str>;
+}
+
+/// Format the immediate tool result returned to the parent model when a local
+/// detached worker starts running.
+pub(crate) fn format_local_started(
+    task_id: &str,
+    worker: &str,
+    session: &str,
+    run_id: &str,
+) -> String {
+    format!(
+        "status: running\ntask_id: {task_id}\nworker: {worker}\nsession: {session}\nrun_id: {run_id}\neffects: unknown\nresume: ahi tui --session {session}\n\nDetached local worker started in its own durable session. You can continue answering the operator now; progress and completion appear in the parent chat. Pass task: \"{session}\" in a later delegate call to send a follow-up turn to this worker."
+    )
+}
+
+/// Route `delegate`: explicit `AHI_DELEGATE_VIA` remote connector takes
+/// precedence; otherwise fall back to the injected in-process `Service`
+/// sub-agent runner when available.
+pub(super) fn run_with_local(
+    local: Option<&dyn LocalDelegator>,
+    worker: &str,
+    prompt: &str,
+    task: Option<&str>,
+    timeout_secs: u64,
+    cancel: &AtomicBool,
+) -> Result<Outcome, &'static str> {
+    if via_template().is_some() {
+        return run(worker, prompt, task, timeout_secs, cancel);
+    }
+    if let Some(local) = local {
+        return local.spawn(worker, prompt, task, timeout_secs);
+    }
+    run(worker, prompt, task, timeout_secs, cancel)
+}
+
 pub(super) fn run(
     worker: &str,
     prompt: &str,

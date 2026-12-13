@@ -11,6 +11,7 @@
 //! arrive as `ask` events and go back as `ask.answer` when the operator
 //! decides in the dialog the screen already has.
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -59,10 +60,125 @@ pub(crate) struct ServiceBackend {
     subscribed_session: Option<String>,
     /// Shared with the `follow` thread; cleared if the subscription lags or closes.
     subscription_alive: Arc<AtomicBool>,
+    /// Shared with `ServiceHooks` so the parent screen knows the active session
+    /// id and can poll child-task updates while idle or cancel workers.
+    shared_session: Arc<Mutex<Option<String>>>,
+    turn_active: Arc<AtomicBool>,
+    task_updates: Arc<Mutex<VecDeque<crate::session::ChildTask>>>,
     /// How to reach the service again after the connection died: for the
     /// local socket, start a server if none answers and open a new client.
     /// `None` for a bridge, whose command the operator restarts.
     reconnect: Option<Reconnect>,
+}
+
+/// Parent-screen handle into `ServiceBackend` for live child-task updates
+/// (both during a turn and while idle) and explicit operator worker commands.
+#[derive(Clone)]
+pub(crate) struct ServiceHooks {
+    client: Arc<Mutex<Client>>,
+    events: crate::service::client::Events,
+    session: Arc<Mutex<Option<String>>>,
+    turn_active: Arc<AtomicBool>,
+    task_updates: Arc<Mutex<VecDeque<crate::session::ChildTask>>>,
+}
+
+impl ServiceHooks {
+    /// Drain any `ChildTask` updates observed since the last frame.
+    /// When no parent turn is active, also drains idle session events
+    /// non-blockingly so background worker completions appear immediately
+    /// without starting a parent turn.
+    pub(crate) fn drain_task_updates(&self) -> Vec<crate::session::ChildTask> {
+        let mut updates = Vec::new();
+        if let Ok(mut queue) = self.task_updates.lock() {
+            updates.extend(queue.drain(..));
+        }
+        if !self.turn_active.load(Ordering::Acquire) {
+            let session_id = self.session.lock().ok().and_then(|s| s.clone());
+            if let Some(session_id) = session_id {
+                loop {
+                    match crate::service::client::next_event(&self.events, Duration::ZERO) {
+                        Ok(Event::Entry { session, entry }) if session == session_id => {
+                            if let Ok(parsed) = crate::session::Entry::from_json(&entry) {
+                                if let Kind::ChildTask(task) = parsed.kind {
+                                    updates.push(task);
+                                }
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(_) => break,
+                    }
+                }
+            }
+        }
+        updates
+    }
+
+    /// Query the service for the current parent session's folded worker tasks.
+    pub(crate) fn list_tasks(&self) -> Result<Vec<crate::session::ChildTask>, String> {
+        let Some(session) = self.session.lock().ok().and_then(|s| s.clone()) else {
+            return Ok(Vec::new());
+        };
+        let mut client = self
+            .client
+            .lock()
+            .map_err(|_| "client poisoned".to_string())?;
+        let value = client
+            .call_within("session.tasks", json!({"session": session}), QUICK_CALL)
+            .map_err(|err| err.message)?;
+        let Some(rows) = value.as_array() else {
+            return Ok(Vec::new());
+        };
+        let mut tasks = Vec::new();
+        for row in rows {
+            let synthetic = json!({
+                "seq": 1,
+                "parent": null,
+                "time": "",
+                "type": "child_task",
+                "task_id": row["task_id"],
+                "label": row["label"],
+                "summary": row["summary"],
+                "child_session": row["child_session"],
+                "child_run": row["child_run"],
+                "connector": row["connector"],
+                "status": row["status"],
+                "effects": row["effects"],
+                "detail": row["detail"],
+            });
+            if let Ok(entry) = crate::session::Entry::from_json(&synthetic) {
+                if let Kind::ChildTask(task) = entry.kind {
+                    tasks.push(task);
+                }
+            }
+        }
+        Ok(tasks)
+    }
+
+    /// Request explicit cancellation of one worker task (`task_id`, `child_session`, or `label`).
+    pub(crate) fn cancel_task(&self, selector: &str) -> Result<Value, String> {
+        let Some(session) = self.session.lock().ok().and_then(|s| s.clone()) else {
+            return Err("no active session yet".to_string());
+        };
+        let mut client = self
+            .client
+            .lock()
+            .map_err(|_| "client poisoned".to_string())?;
+        client
+            .call_within(
+                "task.cancel",
+                json!({"session": session, "selector": selector}),
+                QUICK_CALL,
+            )
+            .map_err(|err| err.message)
+    }
+}
+
+struct ActiveTurnGuard(Arc<AtomicBool>);
+
+impl Drop for ActiveTurnGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 /// A way to a fresh client. The session id is kept, so the server reopens
@@ -106,6 +222,7 @@ impl ServiceBackend {
         workdir: PathBuf,
         actions: Option<PathBuf>,
     ) -> Self {
+        let shared_session = Arc::new(Mutex::new(session.clone()));
         Self {
             client: Arc::new(Mutex::new(client)),
             session,
@@ -117,7 +234,25 @@ impl ServiceBackend {
             batches: 0,
             subscribed_session: None,
             subscription_alive: Arc::new(AtomicBool::new(false)),
+            shared_session,
+            turn_active: Arc::new(AtomicBool::new(false)),
+            task_updates: Arc::new(Mutex::new(VecDeque::new())),
             reconnect: None,
+        }
+    }
+
+    pub(crate) fn hooks(&self) -> ServiceHooks {
+        let events = self
+            .client
+            .lock()
+            .map(|client| client.events())
+            .unwrap_or_default();
+        ServiceHooks {
+            client: Arc::clone(&self.client),
+            events,
+            session: Arc::clone(&self.shared_session),
+            turn_active: Arc::clone(&self.turn_active),
+            task_updates: Arc::clone(&self.task_updates),
         }
     }
 
@@ -163,8 +298,12 @@ impl ServiceBackend {
         let batch_base = self.batches;
         self.batches += 64;
         let subscription_alive = Arc::clone(&self.subscription_alive);
+        let turn_active = Arc::clone(&self.turn_active);
+        turn_active.store(true, Ordering::Release);
+        let task_updates = Arc::clone(&self.task_updates);
         let run_id = run_id.to_string();
         thread::spawn(move || {
+            let _guard = ActiveTurnGuard(turn_active);
             follow(
                 client,
                 events,
@@ -173,6 +312,7 @@ impl ServiceBackend {
                 snapshot_tip,
                 batch_base,
                 subscription_alive,
+                task_updates,
                 sender,
             )
         });
@@ -272,6 +412,9 @@ impl ServiceBackend {
                     .ok_or("the service returned no session id")?
                     .to_string();
                 self.session = Some(id.clone());
+                if let Ok(mut slot) = self.shared_session.lock() {
+                    *slot = Some(id.clone());
+                }
                 self.settings = Some(wanted.clone());
                 self.subscribed_session = None;
                 self.subscription_alive.store(false, Ordering::Release);
@@ -465,7 +608,11 @@ impl CompletionBackend for ServiceBackend {
         let batch_base = self.batches;
         self.batches += 64;
         let subscription_alive = Arc::clone(&self.subscription_alive);
+        let turn_active = Arc::clone(&self.turn_active);
+        turn_active.store(true, Ordering::Release);
+        let task_updates = Arc::clone(&self.task_updates);
         thread::spawn(move || {
+            let _guard = ActiveTurnGuard(turn_active);
             follow(
                 client,
                 events,
@@ -474,6 +621,7 @@ impl CompletionBackend for ServiceBackend {
                 0,
                 batch_base,
                 subscription_alive,
+                task_updates,
                 sender,
             )
         });
@@ -559,6 +707,9 @@ impl CompletionBackend for ServiceBackend {
 
     fn reset(&mut self) {
         self.session = None;
+        if let Ok(mut slot) = self.shared_session.lock() {
+            *slot = None;
+        }
         self.settings = None;
         self.running = None;
         self.attached_run = false;
@@ -577,6 +728,7 @@ fn follow(
     initial_last_seq: u64,
     mut batch: u64,
     subscription_alive: Arc<AtomicBool>,
+    task_updates: Arc<Mutex<VecDeque<crate::session::ChildTask>>>,
     sender: Sender<ResponseEvent>,
 ) {
     let mut last_seq = initial_last_seq;
@@ -611,23 +763,28 @@ fn follow(
                 ..
             } if *id == run_id => sender.send(ResponseEvent::TextDelta(delta)).is_err(),
             Event::Entry { entry, .. } => {
-                if let Some(seq) = entry["seq"].as_u64() {
-                    if seq <= last_seq {
-                        false
-                    } else {
+                let fresh = match entry["seq"].as_u64() {
+                    Some(seq) if seq <= last_seq => false,
+                    Some(seq) => {
                         last_seq = seq;
-                        match entry_event(&entry) {
-                            Some(events) => {
-                                events.into_iter().any(|event| sender.send(event).is_err())
+                        true
+                    }
+                    None => true,
+                };
+                if fresh {
+                    if let Ok(parsed) = crate::session::Entry::from_json(&entry) {
+                        if let Kind::ChildTask(task) = parsed.kind {
+                            if let Ok(mut queue) = task_updates.lock() {
+                                queue.push_back(task);
                             }
-                            None => false,
                         }
                     }
-                } else {
                     match entry_event(&entry) {
                         Some(events) => events.into_iter().any(|event| sender.send(event).is_err()),
                         None => false,
                     }
+                } else {
+                    false
                 }
             }
             // Fell behind: pick the stream up again from the last entry seen,
@@ -1351,6 +1508,291 @@ mod tests {
         server.join().unwrap();
         gw.join().unwrap();
         let _ = fs::remove_file(&socket);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn detached_local_subagent_allows_second_parent_turn_updates_idle_parent_and_supports_followup_and_cancel(
+    ) {
+        let dir = crate::fixture_directory::create_unique_fixture_directory("local-subagent");
+        let state_dir = dir.join("state");
+        let work_dir = dir.join("work");
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::create_dir_all(&work_dir).unwrap();
+        // Policy permits delegating to `reviewer` and reading files.
+        fs::write(
+            work_dir.join("ahi.tools.yaml"),
+            "version: 1\nrules:\n- {id: del, action: delegate, match: {worker: reviewer}, effect: approve}\n- {id: rd, action: tool_call, match: {tool: read_file}, effect: approve}\n",
+        )
+        .unwrap();
+        let state = Directories::single_root(state_dir);
+
+        // Request-routed mock SSE server so parent and child requests can
+        // interleave concurrently without ordering assumptions!
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let (worker1_started_tx, worker1_started_rx) = mpsc::channel::<()>();
+        let (worker1_release_tx, worker1_release_rx) = mpsc::channel::<()>();
+        let (worker2_started_tx, worker2_started_rx) = mpsc::channel::<()>();
+        let (worker2_release_tx, worker2_release_rx) = mpsc::channel::<()>();
+        let worker1_release = Arc::new(Mutex::new(worker1_release_rx));
+        let worker2_release = Arc::new(Mutex::new(worker2_release_rx));
+        let child_saw_delegate_tool = Arc::new(AtomicBool::new(false));
+        let child_saw_delegate_clone = Arc::clone(&child_saw_delegate_tool);
+        let stop_gw = Arc::new(AtomicBool::new(false));
+        let stop_gw_clone = Arc::clone(&stop_gw);
+
+        let gw = thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            let mut handlers = Vec::new();
+            while !stop_gw_clone.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        stream.set_nonblocking(false).unwrap();
+                        let w1_started = worker1_started_tx.clone();
+                        let w1_release = Arc::clone(&worker1_release);
+                        let w2_started = worker2_started_tx.clone();
+                        let w2_release = Arc::clone(&worker2_release);
+                        let saw_delegate = Arc::clone(&child_saw_delegate_clone);
+                        handlers.push(thread::spawn(move || {
+                            let mut reader = BufReader::new(stream.try_clone().unwrap());
+                            let mut length = 0usize;
+                            loop {
+                                let mut line = String::new();
+                                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                                    return;
+                                }
+                                if let Some((name, value)) = line.split_once(':') {
+                                    if name.eq_ignore_ascii_case("content-length") {
+                                        length = value.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                                if line == "\r\n" {
+                                    break;
+                                }
+                            }
+                            let mut body_bytes = vec![0; length];
+                            reader.read_exact(&mut body_bytes).unwrap();
+                            let body = String::from_utf8_lossy(&body_bytes);
+
+                            let write_sse = |stream: &mut std::net::TcpStream, payload: &str| {
+                                let _ = stream.write_all(
+                                    format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                                        payload.len()
+                                    )
+                                    .as_bytes(),
+                                );
+                            };
+
+                            if body.contains("\"content\":\"audit module two\"")
+                                && !body.contains("follow up worker:")
+                            {
+                                // Worker follow-up run 2: hold open until cancelled.
+                                let _ = w2_started.send(());
+                                let _ = w2_release.lock().unwrap().recv();
+                                write_sse(&mut stream, &text_stream("should be cancelled"));
+                            } else if body.contains("\"content\":\"audit module one\"")
+                                && !body.contains("start first worker")
+                            {
+                                // Worker run 1: verify `delegate` is NOT advertised to child!
+                                if body.contains("\"name\":\"delegate\"") {
+                                    saw_delegate.store(true, Ordering::Relaxed);
+                                }
+                                let _ = w1_started.send(());
+                                let _ = w1_release.lock().unwrap().recv();
+                                write_sse(&mut stream, &text_stream("audit clean"));
+                            } else if body.contains("follow up worker:") {
+                                if body.matches("Detached local worker started").count() >= 2 {
+                                    write_sse(&mut stream, &text_stream("parent ack 2"));
+                                } else {
+                                    let session_id = body
+                                        .split("follow up worker:")
+                                        .nth(1)
+                                        .unwrap()
+                                        .chars()
+                                        .take(36)
+                                        .collect::<String>();
+                                    write_sse(
+                                        &mut stream,
+                                        &calls_stream(
+                                            "delegate",
+                                            json!({
+                                                "worker": "reviewer",
+                                                "prompt": "audit module two",
+                                                "task": session_id
+                                            }),
+                                        ),
+                                    );
+                                }
+                            } else if body.contains("second parent turn") {
+                                write_sse(
+                                    &mut stream,
+                                    &text_stream("parent answered while worker ran"),
+                                );
+                            } else if body.contains("Detached local worker started")
+                                && body.contains("start first worker")
+                            {
+                                write_sse(&mut stream, &text_stream("parent ack 1"));
+                            } else if body.contains("start first worker") {
+                                write_sse(
+                                    &mut stream,
+                                    &calls_stream(
+                                        "delegate",
+                                        json!({"worker": "reviewer", "prompt": "audit module one"}),
+                                    ),
+                                );
+                            } else {
+                                write_sse(&mut stream, &text_stream("fallback"));
+                            }
+                        }));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+            for h in handlers {
+                let _ = h.join();
+            }
+        });
+
+        let config = serde_json::json!({
+            "providers": {
+                "local": {
+                    "api": "openai-completions",
+                    "baseUrl": url,
+                    "apiKey": "gateway",
+                    "models": [{"id": "vendor/model"}]
+                }
+            }
+        });
+        fs::write(
+            state.config.join("models.json"),
+            serde_json::to_string(&config).unwrap(),
+        )
+        .unwrap();
+
+        let client = Client::open(&state, None, true).unwrap();
+        let mut backend = ServiceBackend::new(client, None, work_dir.clone(), None);
+        let hooks = backend.hooks();
+
+        // Turn 1: parent delegates to local `reviewer`; returns immediately while worker is held open.
+        let rx1 = backend.submit(request("start first worker"));
+        worker1_started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        let seen1 = collect(&rx1, |_| {});
+        assert!(
+            seen1.iter().any(|s| s == "text parent ack 1")
+                && seen1.iter().any(|s| s == "Completed"),
+            "parent Turn 1 must finish while worker is still running: {seen1:?}"
+        );
+        let parent_id = backend.session_id().unwrap().to_string();
+
+        // Confirm child did NOT receive `delegate` tool (no recursive delegation).
+        assert!(
+            !child_saw_delegate_tool.load(Ordering::Relaxed),
+            "child worker must never inherit recursive delegate authority"
+        );
+
+        // Turn 2: complete a SECOND parent turn while worker 1 is STILL running!
+        let rx2 = backend.submit(request("second parent turn"));
+        assert_eq!(
+            collect(&rx2, |_| {}),
+            ["text parent answered while worker ran", "Completed"]
+        );
+
+        // Verify worker 1 is still Running in `session.tasks`.
+        let tasks = hooks.list_tasks().unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].label, "reviewer");
+        assert_eq!(tasks[0].status, crate::session::ChildTaskStatus::Running);
+        let child_session = tasks[0].child_session.clone();
+        let first_child_run = tasks[0].child_run.clone().unwrap();
+
+        // Release worker 1 while parent is IDLE; confirm idle parent receives Ok
+        // update without starting a new parent turn.
+        worker1_release_tx.send(()).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut saw_ok = false;
+        while std::time::Instant::now() < deadline {
+            for update in hooks.drain_task_updates() {
+                if update.task_id == tasks[0].task_id
+                    && update.status == crate::session::ChildTaskStatus::Ok
+                {
+                    assert_eq!(update.effects.as_deref(), Some("none"));
+                    assert_eq!(update.detail.as_deref(), Some("audit clean"));
+                    saw_ok = true;
+                }
+            }
+            if saw_ok {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(saw_ok, "idle parent must observe worker completion live");
+
+        // Parent still has exactly 2 turns (no automatic parent turn on completion),
+        // and child durable session has full transcript + ChildLineage!
+        let store = crate::session::open_store(&state);
+        assert_eq!(store.open(&parent_id).unwrap().summary().turns, 2);
+        let stored_child = store.open(&child_session).unwrap();
+        assert_eq!(
+            stored_child
+                .header()
+                .lineage
+                .as_ref()
+                .map(|l| l.parent_session.as_str()),
+            Some(parent_id.as_str())
+        );
+        assert_eq!(stored_child.summary().turns, 1);
+
+        // Turn 3: send a follow-up to the SAME child session (new run ID) and
+        // explicitly cancel it via `hooks.cancel_task`.
+        let rx3 = backend.submit(request(&format!("follow up worker:{child_session}")));
+        worker2_started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        let seen3 = collect(&rx3, |_| {});
+        assert!(seen3.iter().any(|s| s == "Completed"), "{seen3:?}");
+
+        let tasks_after = hooks.list_tasks().unwrap();
+        assert_eq!(tasks_after.len(), 2);
+        assert_eq!(tasks_after[1].child_session, child_session);
+        assert_ne!(
+            tasks_after[1].child_run.as_deref(),
+            Some(first_child_run.as_str())
+        );
+        let second_task_id = tasks_after[1].task_id.clone();
+
+        let cancel_reply = hooks.cancel_task(&second_task_id).unwrap();
+        assert_eq!(cancel_reply["status"], json!("cancel_requested"));
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut saw_cancelled = false;
+        while std::time::Instant::now() < deadline {
+            for update in hooks.drain_task_updates() {
+                if update.task_id == second_task_id
+                    && update.status == crate::session::ChildTaskStatus::Cancelled
+                {
+                    saw_cancelled = true;
+                }
+            }
+            if saw_cancelled {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            saw_cancelled,
+            "explicit cancel_task must settle child as cancelled"
+        );
+
+        let _ = worker2_release_tx.send(());
+        stop_gw.store(true, Ordering::Relaxed);
+        gw.join().unwrap();
         let _ = fs::remove_dir_all(dir);
     }
 }

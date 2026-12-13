@@ -58,6 +58,7 @@ pub(crate) struct HttpBackend {
     frozen: Option<crate::tool_policy::ActionPolicy>,
     grants: SessionGrants,
     scratch: crate::tools::Scratch,
+    local_delegator: Option<Arc<dyn crate::tools::delegate::LocalDelegator>>,
     #[cfg(test)]
     agent_timeout: Option<Duration>,
     /// Per-read poll of the interactive agent; tests shrink it to exercise
@@ -80,6 +81,7 @@ impl HttpBackend {
             frozen: None,
             grants: SessionGrants::default(),
             scratch: Default::default(),
+            local_delegator: None,
             read_poll: READ_POLL,
             #[cfg(test)]
             agent_timeout: None,
@@ -112,6 +114,14 @@ impl HttpBackend {
 
     pub(crate) fn with_scratch(mut self, scratch: crate::tools::Scratch) -> Self {
         self.scratch = scratch;
+        self
+    }
+
+    pub(crate) fn with_local_delegator(
+        mut self,
+        delegator: Arc<dyn crate::tools::delegate::LocalDelegator>,
+    ) -> Self {
+        self.local_delegator = Some(delegator);
         self
     }
 
@@ -175,6 +185,7 @@ impl CompletionBackend for HttpBackend {
         let actions = self.actions.clone();
         let grants = self.grants.clone();
         let scratch = self.scratch.clone();
+        let local_delegator = self.local_delegator.clone();
         let cancel = Arc::new(AtomicBool::new(false));
         // Pool across tool rounds; never attach a new turn to an old cancel flag.
         let agent = model_agent(self.deadline, self.read_poll, cancel.clone());
@@ -199,6 +210,7 @@ impl CompletionBackend for HttpBackend {
                     actions: actions.as_deref(),
                     caller,
                     scratch,
+                    local_delegator,
                     deadline,
                 },
                 grants,
@@ -279,6 +291,7 @@ fn cancelled(cancel: &AtomicBool) -> Result<()> {
 struct ToolSource<'a> {
     frozen: Option<crate::tool_policy::ActionPolicy>,
     scratch: crate::tools::Scratch,
+    local_delegator: Option<Arc<dyn crate::tools::delegate::LocalDelegator>>,
     /// Tool root; `None` disables tools for the turn.
     workspace: Option<&'a Path>,
     actions: Option<&'a Path>,
@@ -307,6 +320,7 @@ fn complete(
     let ToolSource {
         frozen,
         scratch,
+        local_delegator,
         workspace,
         actions,
         caller,
@@ -336,6 +350,7 @@ fn complete(
         TurnContext {
             frozen,
             scratch,
+            local_delegator,
             mode: request.mode,
             caller,
             deadline,

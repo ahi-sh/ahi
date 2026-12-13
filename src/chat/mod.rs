@@ -144,6 +144,10 @@ struct ChatScreen {
     /// `--tools <file>`, when given, for showing skill policy; otherwise the
     /// working directory's `ahi.tools.yaml`.
     actions_file: Option<std::path::PathBuf>,
+    /// Handle into `ServiceBackend` for live child-task updates and `/worker` commands.
+    service_hooks: Option<backend::service::ServiceHooks>,
+    /// Row index of each durable `ChildTask` card currently shown in `messages`, by `task_id`.
+    task_rows: std::collections::HashMap<String, usize>,
 }
 
 /// Clipboard write statechart: replaces 4 flat fields (`copy_receiver`,
@@ -634,7 +638,9 @@ impl ChatScreen {
         if let Some(partial) = stored.partial_notice() {
             messages.push(ChatMessage::new(TranscriptRole::Notice, partial));
         }
-        Self::resumed_from(screen, &settings, messages, stored.id())
+        let mut screen = Self::resumed_from(screen, &settings, messages, stored.id());
+        screen.index_resumed_tasks(stored, u64::MAX);
+        screen
     }
 
     /// `ahi tui --session <id>` attaching to an active turn on `ahi serve`.
@@ -737,6 +743,7 @@ impl ChatScreen {
             .filter(|m| !m.role.is_notice())
             .count();
         screen.messages.extend(completed_messages);
+        screen.index_resumed_tasks(stored, snapshot_tip);
         screen.dirty = transcript::render::Dirty::From(0);
         screen.push_notice(format!(
             "resumed session {}: {count} message{} on its active path; attached to running turn {run_id}",
@@ -793,6 +800,56 @@ impl ChatScreen {
             phase,
         }));
         self.report_status(crate::osc7501::State::Working, "attached");
+    }
+
+    /// Record row positions of folded `ChildTask` notices loaded on resume so
+    /// subsequent live updates replace the same row in place.
+    fn index_resumed_tasks(&mut self, stored: &session::ReadSession, max_seq: u64) {
+        let mut latest_seq: std::collections::HashMap<&str, u64> = std::collections::HashMap::new();
+        for entry in stored.entries().iter().filter(|e| e.seq <= max_seq) {
+            if let session::Kind::ChildTask(task) = &entry.kind {
+                latest_seq.insert(task.task_id.as_str(), entry.seq);
+            }
+        }
+        for entry in stored.entries().iter().filter(|e| e.seq <= max_seq) {
+            if let session::Kind::ChildTask(task) = &entry.kind {
+                if latest_seq.get(task.task_id.as_str()) == Some(&entry.seq) {
+                    let expected = session::format_child_task(task);
+                    if let Some(idx) = self
+                        .messages
+                        .iter()
+                        .rposition(|m| m.role == TranscriptRole::Notice && m.text == expected)
+                    {
+                        self.task_rows.insert(task.task_id.clone(), idx);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Upsert one compact durable worker-task notice row in place.
+    fn upsert_child_task(&mut self, task: &session::ChildTask) {
+        let mut text = session::format_child_task(task);
+        if !task.status.is_terminal() {
+            text.push_str(&format!(
+                " · open: ahi tui --session {} · cancel: /worker cancel {}",
+                task.child_session, task.task_id
+            ));
+        }
+        if let Some(&row) = self.task_rows.get(&task.task_id) {
+            if self
+                .messages
+                .get(row)
+                .is_some_and(|m| m.role == TranscriptRole::Notice)
+            {
+                self.messages[row].text = text;
+                self.mark_dirty(row);
+                return;
+            }
+        }
+        let row = self.messages.len();
+        self.push_notice(text);
+        self.task_rows.insert(task.task_id.clone(), row);
     }
 
     fn resumed_from(
@@ -862,6 +919,8 @@ impl ChatScreen {
             prompt_queue_held: false,
             queue_view: None,
             next_queue_id: 0,
+            service_hooks: None,
+            task_rows: std::collections::HashMap::new(),
         };
         screen.refresh_location();
         if let Some(notice) = notice {
@@ -1732,6 +1791,12 @@ impl ChatScreen {
                 }
             }
         }
+        if let Some(hooks) = self.service_hooks.clone() {
+            for task in hooks.drain_task_updates() {
+                self.upsert_child_task(&task);
+                changed = true;
+            }
+        }
         changed | self.poll_location()
     }
 
@@ -2035,7 +2100,11 @@ impl ChatScreen {
     }
 
     fn submit_input(&mut self, backend: &mut dyn CompletionBackend) -> Result<ScreenAction> {
-        if matches!(self.input.contents().trim(), "/mode" | "/mode revoke") {
+        let trimmed = self.input.contents();
+        let trimmed = trimmed.trim();
+        if matches!(trimmed, "/mode" | "/mode revoke" | "/workers" | "/tasks")
+            || trimmed.starts_with("/worker ")
+        {
             let text = self.input.contents();
             self.remember_input();
             return self.dispatch_command(text.trim(), backend);
@@ -2216,6 +2285,7 @@ impl ChatScreen {
                 self.input.clear();
                 backend.reset();
                 self.messages.clear();
+                self.task_rows.clear();
                 self.dirty = transcript::render::Dirty::From(0);
                 self.text_selection.clear();
                 self.meters.clear_counts();
@@ -2307,6 +2377,58 @@ impl ChatScreen {
             }
             ParsedCommand::UnknownThinkingLevel { level } => {
                 self.push_notice(format!("unknown thinking level {level}"));
+                Ok(ScreenAction::Continue)
+            }
+            ParsedCommand::ListWorkers => {
+                let Some(hooks) = &self.service_hooks else {
+                    self.push_notice(
+                        "worker tasks require the session service (`ahi serve`)".into(),
+                    );
+                    return Ok(ScreenAction::Continue);
+                };
+                match hooks.list_tasks() {
+                    Ok(tasks) if tasks.is_empty() => {
+                        self.push_notice("no worker tasks in this session".into());
+                    }
+                    Ok(tasks) => {
+                        let lines: Vec<String> = tasks
+                            .iter()
+                            .map(|t| {
+                                format!(
+                                    "• {} ({}) — ahi tui --session {}",
+                                    session::format_child_task(t),
+                                    t.task_id,
+                                    t.child_session
+                                )
+                            })
+                            .collect();
+                        self.push_notice(format!("Worker tasks:\n{}", lines.join("\n")));
+                    }
+                    Err(err) => self.push_alert(err),
+                }
+                Ok(ScreenAction::Continue)
+            }
+            ParsedCommand::CancelWorker(selector) => {
+                let Some(hooks) = &self.service_hooks else {
+                    self.push_notice(
+                        "worker tasks require the session service (`ahi serve`)".into(),
+                    );
+                    return Ok(ScreenAction::Continue);
+                };
+                match hooks.cancel_task(&selector) {
+                    Ok(reply) => {
+                        let status = reply["status"].as_str().unwrap_or("cancel_requested");
+                        let task_id = reply["task_id"].as_str().unwrap_or(&selector);
+                        if reply["already_terminal"] == true {
+                            self.push_notice(format!("worker task {task_id} is already {status}"));
+                        } else {
+                            self.push_notice(format!(
+                                "cancel requested for worker task {task_id}; waiting for terminal status"
+                            ));
+                        }
+                    }
+                    Err(err) => self.push_alert(err),
+                }
                 Ok(ScreenAction::Continue)
             }
             ParsedCommand::Unknown { name } => {
@@ -2786,7 +2908,8 @@ pub(crate) fn interact(
     );
     screen.actions_file = actions.map(Path::to_path_buf);
     let resume = program_resume::Reporter::new(state_dir, &engine, actions);
-    let backend = backend_for(state_dir, engine, &screen, None, actions);
+    let (backend, hooks) = backend_for(state_dir, engine, &screen, None, actions);
+    screen.service_hooks = hooks;
     interact_screen(
         state_dir,
         screen,
@@ -2841,6 +2964,7 @@ pub(crate) fn interact_resumed(
             if let Some(socket) = socket {
                 service_backend = service_backend.with_local_reconnect(state_dir.clone(), socket);
             }
+            let hooks = service_backend.hooks();
             if let Some(open) = open_run {
                 service_backend.seed_settings(open.settings);
                 match service_backend.attach_open_turn(&open.run_id) {
@@ -2848,13 +2972,14 @@ pub(crate) fn interact_resumed(
                         let stored = store
                             .open(session_id)
                             .map_err(|err| Error::new(err.to_string()))?;
-                        let (screen, in_flight) = ChatScreen::load_resumed_attaching(
+                        let (mut screen, in_flight) = ChatScreen::load_resumed_attaching(
                             state_dir,
                             &stored,
                             &open.run_id,
                             attached.snapshot_tip,
                             attached.active_parent,
                         );
+                        screen.service_hooks = Some(hooks);
                         (
                             screen,
                             Box::new(service_backend),
@@ -2868,22 +2993,18 @@ pub(crate) fn interact_resumed(
                         let stored = store
                             .open(session_id)
                             .map_err(|err| Error::new(err.to_string()))?;
-                        (
-                            ChatScreen::load_resumed_reading(state_dir, &stored),
-                            Box::new(service_backend),
-                            None,
-                        )
+                        let mut screen = ChatScreen::load_resumed_reading(state_dir, &stored);
+                        screen.service_hooks = Some(hooks);
+                        (screen, Box::new(service_backend), None)
                     }
                 }
             } else {
                 let stored = store
                     .open(session_id)
                     .map_err(|err| Error::new(err.to_string()))?;
-                (
-                    ChatScreen::load_resumed_reading(state_dir, &stored),
-                    Box::new(service_backend),
-                    None,
-                )
+                let mut screen = ChatScreen::load_resumed_reading(state_dir, &stored);
+                screen.service_hooks = Some(hooks);
+                (screen, Box::new(service_backend), None)
             }
         }
         // This chat writes the session, so it holds the file.
@@ -2892,7 +3013,7 @@ pub(crate) fn interact_resumed(
                 .hold(session_id)
                 .map_err(|err| Error::new(err.to_string()))?;
             let screen = ChatScreen::load_resumed(state_dir, stored);
-            let backend = backend_for(
+            let (backend, _) = backend_for(
                 state_dir,
                 engine,
                 &screen,
@@ -2920,25 +3041,32 @@ fn backend_for(
     screen: &ChatScreen,
     session: Option<String>,
     actions: Option<&Path>,
-) -> Box<dyn CompletionBackend> {
+) -> (
+    Box<dyn CompletionBackend>,
+    Option<backend::service::ServiceHooks>,
+) {
     match engine {
-        Engine::Standalone { .. } => Box::new(
-            HttpBackend::new(state_dir.clone()).with_actions(actions.map(Path::to_path_buf)),
+        Engine::Standalone { .. } => (
+            Box::new(
+                HttpBackend::new(state_dir.clone()).with_actions(actions.map(Path::to_path_buf)),
+            ),
+            None,
         ),
         Engine::Service(client) => {
             // A local socket can be reached again after the server dies; a
             // bridge cannot, its command is the operator's to restart.
             let socket = client.socket().map(Path::to_path_buf);
-            let backend = backend::service::ServiceBackend::new(
+            let mut backend = backend::service::ServiceBackend::new(
                 client,
                 session,
                 screen.workspace_root.clone(),
                 actions.map(Path::to_path_buf),
             );
-            Box::new(match socket {
-                Some(socket) => backend.with_local_reconnect(state_dir.clone(), socket),
-                None => backend,
-            })
+            if let Some(socket) = socket {
+                backend = backend.with_local_reconnect(state_dir.clone(), socket);
+            }
+            let hooks = backend.hooks();
+            (Box::new(backend), Some(hooks))
         }
     }
 }
@@ -6827,6 +6955,62 @@ mod tests {
             answer2_count, 1,
             "post-snapshot reply must appear exactly once"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn upsert_child_task_updates_single_notice_row_in_place_and_parses_worker_commands() {
+        assert_eq!(command::parse("/workers"), ParsedCommand::ListWorkers);
+        assert_eq!(command::parse("/tasks"), ParsedCommand::ListWorkers);
+        assert_eq!(
+            command::parse("/worker cancel t1"),
+            ParsedCommand::CancelWorker("t1".into())
+        );
+
+        let dir = crate::fixture_directory::create_unique_fixture_directory("chat-upsert-task");
+        let state = Directories::single_root(dir.clone());
+        let mut screen = ChatScreen::load_recording(
+            &state,
+            "lab/m1",
+            session::recorder::Recorder::new(false, crate::agent::Origin::Tui),
+        );
+        let mut task = session::ChildTask {
+            task_id: "t1".into(),
+            label: "reviewer".into(),
+            summary: "audit diff".into(),
+            child_session: "11111111-1111-4111-8111-111111111111".into(),
+            child_run: Some("r1".into()),
+            connector: None,
+            status: session::ChildTaskStatus::Running,
+            effects: None,
+            detail: None,
+        };
+        screen.upsert_child_task(&task);
+        let rows_after_running = screen.messages.len();
+        assert!(screen.messages.last().unwrap().text.contains("running"));
+        assert!(screen
+            .messages
+            .last()
+            .unwrap()
+            .text
+            .contains("/worker cancel t1"));
+
+        task.status = session::ChildTaskStatus::Ok;
+        task.effects = Some("none".into());
+        screen.upsert_child_task(&task);
+        assert_eq!(
+            screen.messages.len(),
+            rows_after_running,
+            "subsequent updates must replace the existing task row in place"
+        );
+        assert!(screen.messages.last().unwrap().text.contains("ok"));
+        assert!(!screen
+            .messages
+            .last()
+            .unwrap()
+            .text
+            .contains("/worker cancel t1"));
 
         let _ = fs::remove_dir_all(&dir);
     }

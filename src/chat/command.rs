@@ -32,6 +32,10 @@ pub(crate) enum ParsedCommand {
     Editor(Option<String>),
     /// `/plain` and `/markdown`.
     Markdown(bool),
+    /// `/workers` (or `/tasks`): list delegated child worker tasks.
+    ListWorkers,
+    /// `/worker cancel <task_id|session|label>`: explicitly cancel a worker task.
+    CancelWorker(String),
     Unknown {
         name: String,
     },
@@ -75,6 +79,10 @@ pub(crate) fn parse(text: &str) -> ParsedCommand {
         )),
         ("/plain", []) => ParsedCommand::Markdown(false),
         ("/markdown", []) => ParsedCommand::Markdown(true),
+        ("/workers" | "/tasks", []) => ParsedCommand::ListWorkers,
+        ("/worker", ["cancel", target]) if !target.is_empty() => {
+            ParsedCommand::CancelWorker((*target).to_string())
+        }
         ("/thinking", []) => ParsedCommand::ShowThinking,
         ("/thinking", [level]) => match ThinkingLevel::parse(level) {
             Some(level) => ParsedCommand::SetThinking(level),

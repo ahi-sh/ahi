@@ -11,7 +11,6 @@ pub(crate) mod recorder;
 #[cfg(test)]
 mod store;
 
-#[allow(unused_imports)]
 pub use ahi_durable::{
     valid_id, valid_run_id, ChildLineage, ChildTask, ChildTaskStatus, Entry, Header, HeldSession,
     Kind, ReadSession, Role, Settings, Status, Store, StoreError, StoredMessage, StoredToolCall,
@@ -44,7 +43,6 @@ pub fn new_header(cwd: &str, gateway: &str, model: &str, thinking: &str) -> Head
 }
 
 /// Construct a child sub-agent session header linked back to its parent session.
-#[allow(dead_code)]
 pub fn new_child_header(
     cwd: &str,
     gateway: &str,

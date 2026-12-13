@@ -515,7 +515,6 @@ impl Recorder {
 
     /// Durable child-task lifecycle update attached to this parent session
     /// without altering the active turn's conversation branch.
-    #[allow(dead_code)]
     pub(crate) fn child_task(&mut self, task: super::ChildTask) {
         if let Some(attached) = self.attached_mut() {
             attached.record_detached(Kind::ChildTask(task));

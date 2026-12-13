@@ -2598,6 +2598,7 @@ fn measure_parallel_read_batch() {
         TurnContext {
             frozen: None,
             scratch: Default::default(),
+            local_delegator: None,
             mode: crate::tool_policy::ExecutionMode::Policy,
             caller: Default::default(),
             deadline: None,

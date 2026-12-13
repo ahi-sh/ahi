@@ -264,6 +264,14 @@ pub(crate) fn dispatch(
             Ok(header.to_json())
         }
         "session.get" => service.session_info(session_param(params)?),
+        "session.tasks" => Ok(Value::Array(service.session_tasks(session_param(params)?)?)),
+        "task.cancel" => {
+            let selector = params["task_id"]
+                .as_str()
+                .or_else(|| params["selector"].as_str())
+                .ok_or_else(|| usage("task.cancel needs a task_id or selector"))?;
+            service.cancel_task(session_param(params)?, selector)
+        }
         "session.entries" => Ok(Value::Array(service.entries(
             session_param(params)?,
             params["after"].as_u64().unwrap_or(0),
