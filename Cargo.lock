@@ -52,7 +52,7 @@ dependencies = [
 
 [[package]]
 name = "ahi-agent"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "ahi-durable",
  "ahi-policy",
@@ -62,7 +62,7 @@ dependencies = [
 
 [[package]]
 name = "ahi-durable"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "ahi-unix",
  "serde",
@@ -71,7 +71,7 @@ dependencies = [
 
 [[package]]
 name = "ahi-ip"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ahi-tools-hdl",
  "proptest",
@@ -92,7 +92,7 @@ dependencies = [
 
 [[package]]
 name = "ahi-tools-hdl"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "proptest",
  "quick-xml",
@@ -103,7 +103,7 @@ dependencies = [
 
 [[package]]
 name = "ahi-tools-ip"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ahi-ip",
  "serde",
@@ -122,7 +122,7 @@ dependencies = [
 
 [[package]]
 name = "ahi-unix"
-version = "0.4.0"
+version = "0.4.1"
 
 [[package]]
 name = "ahi-widgets"

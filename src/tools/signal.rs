@@ -56,6 +56,14 @@ pub(crate) struct Query {
 
 impl Eq for Query {}
 
+impl Query {
+    /// Additional workspace-relative path read by this signal operation beyond
+    /// the primary `path` (e.g. `compare_golden`'s `candidate_path`).
+    pub(super) fn extra_policy_path(&self) -> Option<&str> {
+        self.candidate_path.as_deref()
+    }
+}
+
 pub(super) fn schema() -> ToolSchema {
     ToolSchema {
         name: INSPECT_SIGNAL,

@@ -176,6 +176,7 @@ pub(crate) fn outline_markdown_str(path: &str, text: &str) -> OutlineReport {
         declarations: decls,
         offset: None,
         next_offset: None,
+        available_symbols: Vec::new(),
     }
 }
 
@@ -271,6 +272,7 @@ pub(crate) fn outline_toml_str(path: &str, text: &str) -> OutlineReport {
         declarations: decls,
         offset: None,
         next_offset: None,
+        available_symbols: Vec::new(),
     }
 }
 
@@ -349,6 +351,7 @@ pub(crate) fn outline_yaml_str(path: &str, text: &str) -> OutlineReport {
         declarations: decls,
         offset: None,
         next_offset: None,
+        available_symbols: Vec::new(),
     }
 }
 

@@ -33,8 +33,8 @@ impl std::error::Error for IpError {}
 
 pub use emit::{emit_target, EmitOptions, EmitTarget, EmittedOutput};
 pub use lockfile::{
-    compute_file_sha256, generate_lockfile, verify_lockfile, IpLockfile, LockDrift,
-    LockVerifyReport, LockedCore, LOCKFILE_NAME,
+    compute_file_sha256, compute_file_sha256_bounded, generate_lockfile, verify_lockfile,
+    IpLockfile, LockDrift, LockVerifyReport, LockedCore, DEFAULT_MAX_FILE_BYTES, LOCKFILE_NAME,
 };
 pub use manifest::{
     starter_manifest, ConstraintsSection, DepSpec, FeatureSpec, HdlStandard, IpManifest,

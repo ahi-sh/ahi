@@ -25,6 +25,7 @@ pub(super) fn outline_file(
         declarations,
         offset: None,
         next_offset: None,
+        available_symbols: Vec::new(),
     })
 }
 

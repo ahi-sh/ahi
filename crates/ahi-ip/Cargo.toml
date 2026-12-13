@@ -1,6 +1,6 @@
 [package]
 name = "ahi-ip"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 rust-version = "1.88"
 license = "MIT"
@@ -9,7 +9,7 @@ description = "Deterministic, offline-first Verilog and SystemVerilog IP core ma
 readme = "README.md"
 
 [dependencies]
-ahi-tools-hdl = { path = "../ahi-tools-hdl", version = "=0.1.0" }
+ahi-tools-hdl = { path = "../ahi-tools-hdl", version = "=0.1.1" }
 serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = { version = "=1.0.157", features = ["preserve_order"] }
 sha2 = "=0.11.3"

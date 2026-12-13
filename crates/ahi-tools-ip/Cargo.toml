@@ -1,6 +1,6 @@
 [package]
 name = "ahi-tools-ip"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 rust-version = "1.88"
 license = "MIT"
@@ -9,7 +9,7 @@ description = "Bounded read-only LLM harness-tool wrapper over ahi-ip for ahi"
 readme = "README.md"
 
 [dependencies]
-ahi-ip = { path = "../ahi-ip", version = "=0.1.0" }
+ahi-ip = { path = "../ahi-ip", version = "=0.1.1" }
 serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = { version = "=1.0.157", features = ["preserve_order"] }
 

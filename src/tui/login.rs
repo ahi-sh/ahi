@@ -46,30 +46,33 @@ fn login_loop(terminal: &mut crate::term::DefaultTerminal, state: &Directories) 
                 Err(TryRecvError::Empty) => {}
             }
         }
-        terminal
-            .draw(|frame| {
-                let areas = Layout::vertical([Constraint::Length(2), Constraint::Min(1), Constraint::Length(7)])
-                    .split(frame.area());
-                frame.render_widget(Paragraph::new("OpenAI login").style(ratatui_core::style::Style::default().add_modifier(ratatui_core::style::Modifier::BOLD)), areas[0]);
-                frame.render_widget(
-                    Paragraph::new(format!(
-                        "Open this URL to sign in with ChatGPT:\n\n{}\n\nThe browser redirects to http://127.0.0.1:1455/auth/callback.\nLogin does not refresh catalogs or enable OpenAI inference.",
-                        login.authorization_url()
-                    ))
-                    .wrap(Wrap { trim: false })
-                    .scroll((scroll, 0)),
-                    areas[1],
-                );
-                frame.render_widget(
-                    Paragraph::new(format!(
-                        "{status}\nCallback: {} characters (hidden)\nCtrl+Y copy URL  Enter submit  Ctrl+U clear\nUp/Down scroll URL  Esc/Ctrl+C cancel",
-                        callback.chars().count()
-                    ))
-                    .wrap(Wrap { trim: false }),
-                    areas[2],
-                );
-            })
-            .map_err(|error| Error::new(error.to_string()))?;
+        {
+            let _stdout = std::io::stdout().lock();
+            terminal
+                .draw(|frame| {
+                    let areas = Layout::vertical([Constraint::Length(2), Constraint::Min(1), Constraint::Length(7)])
+                        .split(frame.area());
+                    frame.render_widget(Paragraph::new("OpenAI login").style(ratatui_core::style::Style::default().add_modifier(ratatui_core::style::Modifier::BOLD)), areas[0]);
+                    frame.render_widget(
+                        Paragraph::new(format!(
+                            "Open this URL to sign in with ChatGPT:\n\n{}\n\nThe browser redirects to http://127.0.0.1:1455/auth/callback.\nLogin does not refresh catalogs or enable OpenAI inference.",
+                            login.authorization_url()
+                        ))
+                        .wrap(Wrap { trim: false })
+                        .scroll((scroll, 0)),
+                        areas[1],
+                    );
+                    frame.render_widget(
+                        Paragraph::new(format!(
+                            "{status}\nCallback: {} characters (hidden)\nCtrl+Y copy URL  Enter submit  Ctrl+U clear\nUp/Down scroll URL  Esc/Ctrl+C cancel",
+                            callback.chars().count()
+                        ))
+                        .wrap(Wrap { trim: false }),
+                        areas[2],
+                    );
+                })
+                .map_err(|error| Error::new(error.to_string()))?;
+        }
         if !browser_opened {
             login.open_browser();
             browser_opened = true;

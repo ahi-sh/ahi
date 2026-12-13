@@ -519,6 +519,7 @@ fn push_text(runs: &mut Vec<Run>, style: &Style, text: &str) {
 fn inline_into(s: &str, style: &Style, runs: &mut Vec<Run>) {
     let bytes = s.as_bytes();
     let mut literal = String::new();
+    let mut emphasis_memo = EmphasisMemo::default();
     let mut i = 0;
     while i < bytes.len() {
         match bytes[i] {
@@ -545,7 +546,7 @@ fn inline_into(s: &str, style: &Style, runs: &mut Vec<Run>) {
                     }
                 }
             }
-            mark @ (b'*' | b'_' | b'~') => match emphasis(s, i, mark) {
+            mark @ (b'*' | b'_' | b'~') => match emphasis(s, i, mark, &mut emphasis_memo) {
                 Some((n, close)) => {
                     push_text(runs, style, &literal);
                     literal.clear();
@@ -683,10 +684,30 @@ fn opener_lengths(mark: u8, r: usize) -> &'static [usize] {
     }
 }
 
+/// Lazily-allocated memo table for [`find_closer`], keyed by `(mark, from, n)`.
+/// Prevents exponential backtracking on runs of unmatched nested openers while
+/// allocating nothing on lines without emphasis marks.
+#[derive(Default)]
+struct EmphasisMemo {
+    cache: Option<std::collections::HashMap<(u8, usize, usize), Option<usize>>>,
+}
+
+impl EmphasisMemo {
+    fn get(&self, key: (u8, usize, usize)) -> Option<Option<usize>> {
+        self.cache.as_ref()?.get(&key).copied()
+    }
+
+    fn insert(&mut self, key: (u8, usize, usize), value: Option<usize>) {
+        self.cache
+            .get_or_insert_with(Default::default)
+            .insert(key, value);
+    }
+}
+
 /// Opener length and closer start for an emphasis run at `i`, when it opens
 /// a span that closes. The whole opener run is skipped before scanning, so
 /// its leftover marks belong to the inner text.
-fn emphasis(s: &str, i: usize, mark: u8) -> Option<(usize, usize)> {
+fn emphasis(s: &str, i: usize, mark: u8, memo: &mut EmphasisMemo) -> Option<(usize, usize)> {
     let bytes = s.as_bytes();
     let r = run_len(bytes, i, mark);
     if is_blank(char_at(s, i + r)) {
@@ -697,15 +718,20 @@ fn emphasis(s: &str, i: usize, mark: u8) -> Option<(usize, usize)> {
     }
     opener_lengths(mark, r)
         .iter()
-        .find_map(|&n| find_closer(s, i + r, mark, n).map(|close| (n, close)))
+        .find_map(|&n| find_closer(s, i + r, mark, n, memo).map(|close| (n, close)))
 }
 
 /// Start of the closing run of `n` marks for an opener whose text begins at
 /// `from`. Escapes, code spans, and nested openers of the same mark are
 /// skipped. A longer closing run matches on its last `n` marks.
-fn find_closer(s: &str, from: usize, mark: u8, n: usize) -> Option<usize> {
+fn find_closer(s: &str, from: usize, mark: u8, n: usize, memo: &mut EmphasisMemo) -> Option<usize> {
+    let key = (mark, from, n);
+    if let Some(cached) = memo.get(key) {
+        return cached;
+    }
     let bytes = s.as_bytes();
     let mut j = from;
+    let mut result = None;
     while j < bytes.len() {
         match bytes[j] {
             b'\\' => j += 2,
@@ -722,23 +748,44 @@ fn find_closer(s: &str, from: usize, mark: u8, n: usize) -> Option<usize> {
                     && !is_blank(char_before(s, j))
                     && (mark != b'_' || !is_word(char_at(s, j + r)));
                 if can_close && r >= n {
-                    return Some(j + r - n);
+                    result = Some(j + r - n);
+                    break;
                 }
                 let can_open =
                     !is_blank(char_at(s, j + r)) && (mark != b'_' || !is_word(char_before(s, j)));
-                let nested = if can_open {
-                    opener_lengths(mark, r)
-                        .iter()
-                        .find_map(|&m| find_closer(s, j + r, mark, m).map(|close| close + m))
+                if can_open {
+                    let candidates = opener_lengths(mark, r);
+                    let mut nested = None;
+                    let mut exhausted_tail_for_n = false;
+                    for &m in candidates {
+                        if let Some(close) = find_closer(s, j + r, mark, m, memo) {
+                            nested = Some(close + m);
+                            break;
+                        }
+                        // `find_closer(j + r, m)` scanned the entire tail with
+                        // the exact same skipping rules and found no closing
+                        // run of length >= m. If m <= n, no closing run of
+                        // length >= n exists anywhere after `j + r` either.
+                        if m <= n {
+                            exhausted_tail_for_n = true;
+                        }
+                    }
+                    if let Some(after) = nested {
+                        j = after;
+                    } else if exhausted_tail_for_n {
+                        break;
+                    } else {
+                        j += r;
+                    }
                 } else {
-                    None
-                };
-                j = nested.unwrap_or(j + r);
+                    j += r;
+                }
             }
             _ => j += 1,
         }
     }
-    None
+    memo.insert(key, result);
+    result
 }
 
 /// `]` and `)` positions of a `[text](url)` link opening at `i`. The
@@ -1360,5 +1407,27 @@ mod tests {
             blocks("    not code"),
             vec![paragraph(vec![plain("not code")])]
         );
+    }
+
+    #[test]
+    fn unmatched_emphasis_runs_parse_in_linear_time() {
+        // Without memoization + tail exhaustion, 30+ unmatched openers cause
+        // O(2^k)/O(3^k) backtracking and freeze the UI thread.
+        let single = "*a ".repeat(100);
+        assert_eq!(
+            blocks(&single),
+            vec![paragraph(vec![plain(single.trim_end())])]
+        );
+
+        let triple = "***a ".repeat(80);
+        assert_eq!(
+            blocks(&triple),
+            vec![paragraph(vec![plain(triple.trim_end())])]
+        );
+
+        // Mixed-length openers ending in a shorter closing mark (`m > n` path).
+        let mixed = format!("*a {}z*", "**b ".repeat(80));
+        let parsed = blocks(&mixed);
+        assert_eq!(parsed.len(), 1);
     }
 }

@@ -52,6 +52,11 @@ pub(super) struct OutlineReport {
     pub(super) offset: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) next_offset: Option<usize>,
+    /// Populated by server-side filtered analyzers (e.g. Python `read_symbol`)
+    /// so missing-symbol diagnostics still list available declarations without
+    /// hitting the 64 KiB outline page cap.
+    #[serde(default, skip_serializing)]
+    pub(super) available_symbols: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -164,10 +169,11 @@ fn collect_outline(
     workspace: &Workspace,
     scope: &str,
     query: &Query,
+    filter_symbol: Option<&str>,
     cancel: &AtomicBool,
 ) -> Result<OutlineReport, &'static str> {
     match query.language {
-        SourceLanguage::Python => python::outline(workspace, scope, query, cancel),
+        SourceLanguage::Python => python::outline(workspace, scope, query, filter_symbol, cancel),
         SourceLanguage::Rust => rust::outline_file(workspace, scope, query),
         SourceLanguage::C | SourceLanguage::Cpp => {
             native::outline_file(workspace, scope, query, cancel)
@@ -190,7 +196,7 @@ pub(super) fn run(
     match query.operation {
         Operation::ReadSymbol => run_read_symbol(workspace, scope, query, cancel),
         Operation::Outline => {
-            let mut report = collect_outline(workspace, scope, query, cancel)?;
+            let mut report = collect_outline(workspace, scope, query, None, cancel)?;
             if report.offset.is_none() {
                 page_outline(&mut report, query.offset.map_or(1, |n| n.get()))?;
             }
@@ -238,10 +244,10 @@ fn run_read_symbol(
     let mut outline_query = query.clone();
     outline_query.operation = Operation::Outline;
     outline_query.offset = None;
-    let outline = collect_outline(workspace, scope, &outline_query, cancel)?;
+    let outline = collect_outline(workspace, scope, &outline_query, Some(target), cancel)?;
 
     let mut matches = Vec::new();
-    let mut available = Vec::new();
+    let mut available = outline.available_symbols.clone();
     let mut truncated = false;
     let mut approx_bytes = 256usize;
     const CAP: usize = super::search_files::MAX_OUTPUT_BYTES;
@@ -276,24 +282,49 @@ fn run_read_symbol(
         let start = decl.start_line;
         let end = decl.end_line.max(start);
         let span_lines = end.saturating_sub(start).saturating_add(1);
-        let limit = span_lines.min(super::read_file::MAX_LIMIT);
-        let (content, _) =
+        let mut limit = span_lines.min(super::read_file::MAX_LIMIT);
+        let (mut content, mut shown) =
             super::read_file::run(workspace, &outline.path, Some(start), Some(limit))?;
-        let entry = json!({
-            "kind": decl.kind,
-            "name": decl.name,
-            "parent": decl.parent,
-            "start_line": start,
-            "end_line": end,
-            "content": content,
-        });
-        let entry_len = entry.to_string().len();
-        if approx_bytes + entry_len + 64 > CAP {
-            if matches.is_empty() {
-                return Err("matched symbol exceeds 64 KiB; use read_file with offset/limit");
+        let mut symbol_truncated = shown < span_lines;
+        let mut entry = build_symbol_entry(decl, start, end, &content, shown, symbol_truncated);
+        let mut entry_len = entry.to_string().len();
+
+        // If the very first matched symbol exceeds 64 KiB after JSON escaping,
+        // shrink the line window so the model still receives the opening slice
+        // plus exact `start_line`, `end_line`, and `next_offset` for `read_file`.
+        if matches.is_empty() && approx_bytes + entry_len + 64 > CAP {
+            while limit > 1 && approx_bytes + entry_len + 64 > CAP {
+                limit = (limit / 2).max(1);
+                let (smaller, smaller_shown) =
+                    super::read_file::run(workspace, &outline.path, Some(start), Some(limit))?;
+                content = smaller;
+                shown = smaller_shown;
+                symbol_truncated = shown < span_lines;
+                entry = build_symbol_entry(decl, start, end, &content, shown, symbol_truncated);
+                entry_len = entry.to_string().len();
+            }
+            if approx_bytes + entry_len + 64 > CAP {
+                entry = json!({
+                    "kind": decl.kind,
+                    "name": decl.name,
+                    "parent": decl.parent,
+                    "start_line": start,
+                    "end_line": end,
+                    "truncated": true,
+                    "next_offset": start,
+                    "content": "",
+                });
             }
             truncated = true;
+            matches.push(entry);
             break;
+        }
+        if approx_bytes + entry_len + 64 > CAP {
+            truncated = true;
+            break;
+        }
+        if symbol_truncated {
+            truncated = true;
         }
         approx_bytes += entry_len + 2;
         matches.push(entry);
@@ -318,6 +349,29 @@ fn run_read_symbol(
         return Err("read_symbol response exceeds 64 KiB; use read_file with offset/limit");
     }
     Ok(text)
+}
+
+fn build_symbol_entry(
+    decl: &OutlineDeclaration,
+    start: usize,
+    end: usize,
+    content: &str,
+    shown: usize,
+    symbol_truncated: bool,
+) -> Value {
+    let mut entry = json!({
+        "kind": decl.kind,
+        "name": decl.name,
+        "parent": decl.parent,
+        "start_line": start,
+        "end_line": end,
+        "content": content,
+    });
+    if symbol_truncated {
+        entry["truncated"] = json!(true);
+        entry["next_offset"] = json!(start.saturating_add(shown));
+    }
+    entry
 }
 
 fn page_outline(report: &mut OutlineReport, offset: usize) -> Result<(), &'static str> {

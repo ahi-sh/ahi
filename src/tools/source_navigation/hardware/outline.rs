@@ -129,5 +129,6 @@ pub(super) fn outline(path: &str, text: &str) -> Result<OutlineReport, &'static 
         declarations: rows,
         offset: None,
         next_offset: None,
+        available_symbols: Vec::new(),
     })
 }

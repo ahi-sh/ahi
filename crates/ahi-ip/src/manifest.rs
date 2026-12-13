@@ -1,7 +1,6 @@
 //! Typed `ahi.ip.toml` manifest schema, validation, and starter template.
 
 use std::collections::BTreeMap;
-use std::fs;
 use std::path::{Component, Path};
 
 use serde::{Deserialize, Serialize};
@@ -176,11 +175,15 @@ impl IpManifest {
         Ok(manifest)
     }
 
-    /// Load, parse, and validate an `ahi.ip.toml` file from disk.
-    pub fn load(path: &Path) -> Result<Self, IpError> {
-        let text = fs::read_to_string(path)
-            .map_err(|e| IpError::new(format!("cannot read manifest `{}`: {e}", path.display())))?;
+    /// Load, parse, and validate an `ahi.ip.toml` file from disk, enforcing `max_bytes`.
+    pub fn load_bounded(path: &Path, max_bytes: u64) -> Result<Self, IpError> {
+        let text = crate::lockfile::read_bounded_string(path, max_bytes, "manifest")?;
         Self::parse_str(&text)
+    }
+
+    /// Load, parse, and validate an `ahi.ip.toml` file from disk (bounded at `DEFAULT_MAX_FILE_BYTES`).
+    pub fn load(path: &Path) -> Result<Self, IpError> {
+        Self::load_bounded(path, crate::lockfile::DEFAULT_MAX_FILE_BYTES)
     }
 
     /// Validate naming, pinned dependency invariants, and relative source path hygiene.
@@ -240,6 +243,13 @@ impl IpManifest {
                 return Err(IpError::new(format!(
                     "dependency `{dep_name}` must specify exactly one of `path`, `git`, or `url`"
                 )));
+            }
+            if let Some(path) = &dep.path {
+                if path.trim().is_empty() || path.contains('\0') {
+                    return Err(IpError::new(format!(
+                        "dependency `{dep_name}` path must be non-empty and must not contain NUL bytes"
+                    )));
+                }
             }
             if dep.git.is_some()
                 && dep

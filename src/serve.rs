@@ -398,11 +398,34 @@ mod unix {
         Ok(0)
     }
 
+    fn connect_verified(path: &Path) -> Option<UnixStream> {
+        let Some(stream) = try_connect(path) else {
+            eprintln!("no server answers on {}", path.display());
+            return None;
+        };
+        match ahi_unix::peer_uid(&stream) {
+            Ok(uid) if uid == ahi_unix::current_uid() => Some(stream),
+            Ok(_) => {
+                eprintln!(
+                    "refused server on {}: peer belongs to another user",
+                    path.display()
+                );
+                None
+            }
+            Err(_) => {
+                eprintln!(
+                    "refused server on {}: peer credentials cannot be verified",
+                    path.display()
+                );
+                None
+            }
+        }
+    }
+
     /// `ahi serve stop`: ask the server on the socket to exit.
     pub fn stop(state: &Directories, socket: Option<&Path>) -> Result<u8> {
         let path = socket_path(state, socket);
-        let Some(stream) = try_connect(&path) else {
-            eprintln!("no server answers on {}", path.display());
+        let Some(stream) = connect_verified(&path) else {
             return Ok(1);
         };
         let mut writer = stream.try_clone().map_err(io_error)?;
@@ -424,8 +447,7 @@ mod unix {
     /// coordinator reads which side ended.
     pub fn connect(state: &Directories, socket: Option<&Path>) -> Result<u8> {
         let path = socket_path(state, socket);
-        let Some(stream) = try_connect(&path) else {
-            eprintln!("no server answers on {}", path.display());
+        let Some(stream) = connect_verified(&path) else {
             return Ok(1);
         };
         let mut to_socket = stream.try_clone().map_err(io_error)?;
