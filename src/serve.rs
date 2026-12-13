@@ -18,6 +18,7 @@ use crate::error::{Error, Result};
 
 /// Where the socket lives: `--socket`, else `$XDG_RUNTIME_DIR/ahi/serve.sock`
 /// when that variable names an absolute path, else `<state>/run/serve.sock`.
+#[cfg(unix)]
 pub fn socket_path(state: &Directories, explicit: Option<&Path>) -> PathBuf {
     if let Some(path) = explicit {
         return path.to_path_buf();

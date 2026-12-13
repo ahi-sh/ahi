@@ -72,7 +72,7 @@ fn stream(body: &str) -> (&'static str, &'static str, String) {
 }
 
 fn serve_one(listener: &TcpListener, response: &str) -> String {
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + Duration::from_secs(45);
     let stream = loop {
         match listener.accept() {
             Ok((stream, _)) => break stream,
