@@ -345,18 +345,28 @@ fn lines(bytes: &[u8]) -> Vec<(u32, &[u8])> {
 }
 
 fn line_has_trailing(line: &[u8], markdown: bool, chars: Option<&[u8]>) -> bool {
-    process_line(line, markdown, chars).as_slice() != line
+    let (body, _) = split_eol(line);
+    if markdown && !body.iter().all(|byte| is_ascii_ws(*byte)) && body.ends_with(b"  ") {
+        let trimmed = rstrip_slice(&body[..body.len() - 2], chars);
+        trimmed.len() != body.len() - 2
+    } else {
+        rstrip_slice(body, chars).len() != body.len()
+    }
 }
 
 fn process_line(line: &[u8], markdown: bool, chars: Option<&[u8]>) -> Vec<u8> {
     let (body, eol) = split_eol(line);
     if markdown && !body.iter().all(|byte| is_ascii_ws(*byte)) && body.ends_with(b"  ") {
-        let mut trimmed = rstrip(&body[..body.len() - 2], chars);
+        let head = rstrip_slice(&body[..body.len() - 2], chars);
+        let mut trimmed = Vec::with_capacity(head.len() + 2 + eol.len());
+        trimmed.extend_from_slice(head);
         trimmed.extend_from_slice(b"  ");
         trimmed.extend_from_slice(eol);
         trimmed
     } else {
-        let mut trimmed = rstrip(body, chars);
+        let head = rstrip_slice(body, chars);
+        let mut trimmed = Vec::with_capacity(head.len() + eol.len());
+        trimmed.extend_from_slice(head);
         trimmed.extend_from_slice(eol);
         trimmed
     }
@@ -388,12 +398,12 @@ fn split_eol(line: &[u8]) -> (&[u8], &[u8]) {
     }
 }
 
-fn rstrip(bytes: &[u8], chars: Option<&[u8]>) -> Vec<u8> {
+fn rstrip_slice<'a>(bytes: &'a [u8], chars: Option<&[u8]>) -> &'a [u8] {
     let mut end = bytes.len();
     while end > 0 && should_strip(bytes[end - 1], chars) {
         end -= 1;
     }
-    bytes[..end].to_vec()
+    &bytes[..end]
 }
 
 fn should_strip(byte: u8, chars: Option<&[u8]>) -> bool {
@@ -408,15 +418,18 @@ fn is_ascii_ws(byte: u8) -> bool {
 }
 
 /// Same cases as pre-commit-hooks `end_of_file_fixer.fix_file`.
+/// Checks cleanly on `&[u8]` without allocating when the file already has a
+/// single valid trailing newline.
 fn fixed_end_of_file(bytes: &[u8]) -> Option<Vec<u8>> {
     if bytes.is_empty() {
         return None;
     }
-    let mut data = bytes.to_vec();
-    let mut pos = data.len() - 1;
-    let mut last = data[pos];
+    let mut pos = bytes.len() - 1;
+    let mut last = bytes[pos];
     pos += 1;
     if last != b'\n' && last != b'\r' {
+        let mut data = Vec::with_capacity(bytes.len() + 1);
+        data.extend_from_slice(bytes);
         data.push(b'\n');
         return Some(data);
     }
@@ -425,17 +438,16 @@ fn fixed_end_of_file(bytes: &[u8]) -> Option<Vec<u8>> {
             return Some(Vec::new());
         }
         pos -= 2;
-        last = data[pos];
+        last = bytes[pos];
         pos += 1;
     }
     let position = pos;
-    let remaining = &data[position..];
+    let remaining = &bytes[position..];
     for sequence in [b"\n".as_slice(), b"\r\n".as_slice(), b"\r".as_slice()] {
         if remaining == sequence {
             return None;
         } else if remaining.starts_with(sequence) {
-            data.truncate(position + sequence.len());
-            return Some(data);
+            return Some(bytes[..position + sequence.len()].to_vec());
         }
     }
     None

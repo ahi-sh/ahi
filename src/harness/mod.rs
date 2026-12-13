@@ -641,6 +641,7 @@ fn fetch_standard_models(
         max_tokens: Option<std::num::NonZeroU64>,
     }
     const MAX_PAGES: usize = 8;
+    let agent = http_agent(tls);
     let mut models = Vec::new();
     let mut metadata = BTreeMap::new();
     let mut after: Option<String> = None;
@@ -653,7 +654,7 @@ fn fetch_standard_models(
             url.push_str("&after_id=");
             url.push_str(after);
         }
-        let bytes = http_get_with_headers(&url, headers, tls)?;
+        let bytes = http_get_with_agent(&agent, &url, headers)?;
         // Never propagate serde errors: a body can contain anything.
         let page: Page = serde_json::from_slice(&bytes)
             .map_err(|_| Error::protocol("invalid model catalog: expected a data array"))?;
@@ -737,16 +738,16 @@ fn fetch_gateway_catalog(
         entry.insert("id".into(), Value::String(id.clone()));
         document = Value::Object(entry);
     }
-    if let Some(models) = document.get("models").and_then(Value::as_array) {
-        for model in models {
-            metadata::parse_metadata(model).map_err(|error| {
-                Error::new(format!(
-                    "invalid gateway catalog schema or model metadata: {error}"
-                ))
-            })?;
+    let catalog: Catalog = serde_json::from_value(document).map_err(|err| {
+        let detail = err.to_string();
+        if detail.contains("model") {
+            Error::new(format!(
+                "invalid gateway catalog schema or model metadata: {detail}"
+            ))
+        } else {
+            Error::new("invalid gateway catalog schema or provider compat (expected openai-completions, apiKey, model objects and supported compatibility fields)")
         }
-    }
-    let catalog: Catalog = serde_json::from_value(document).map_err(|_| Error::new("invalid gateway catalog schema or provider compat (expected openai-completions, apiKey, model objects and supported compatibility fields)"))?;
+    })?;
     let inference_url = catalog.base_url.as_deref().unwrap_or(base_url);
     validate_inference_url(inference_url)?;
     parse_http_url(base_url).map_err(|_| Error::new("invalid gateway URL"))?;
@@ -794,13 +795,7 @@ fn fetch_gateway_catalog(
     })
 }
 
-/// Bounded JSON GET. With headers, the response is authenticated and its
-/// error text can carry upstream content, so transport errors are generic.
-fn http_get_with_headers(
-    url: &str,
-    headers: &BTreeMap<String, SecretString>,
-    tls: Option<&ureq::tls::TlsConfig>,
-) -> Result<Vec<u8>> {
+fn http_agent(tls: Option<&ureq::tls::TlsConfig>) -> ureq::Agent {
     let mut config = ureq::Agent::config_builder()
         .max_redirects(0)
         .timeout_connect(Some(FETCH_TIMEOUT))
@@ -810,7 +805,24 @@ fn http_get_with_headers(
     if let Some(tls) = tls {
         config = config.tls_config(tls.clone()).proxy(None);
     }
-    let agent = config.build().new_agent();
+    config.build().new_agent()
+}
+
+/// Bounded JSON GET. With headers, the response is authenticated and its
+/// error text can carry upstream content, so transport errors are generic.
+fn http_get_with_headers(
+    url: &str,
+    headers: &BTreeMap<String, SecretString>,
+    tls: Option<&ureq::tls::TlsConfig>,
+) -> Result<Vec<u8>> {
+    http_get_with_agent(&http_agent(tls), url, headers)
+}
+
+fn http_get_with_agent(
+    agent: &ureq::Agent,
+    url: &str,
+    headers: &BTreeMap<String, SecretString>,
+) -> Result<Vec<u8>> {
     let mut request = agent.get(url).header("Accept", "application/json");
     for (name, value) in headers {
         request = request.header(name, value.expose());
@@ -939,12 +951,14 @@ fn read_last_good(state: &Directories, id: &str) -> Result<Option<CatalogSnapsho
             metadata: BTreeMap::new(),
         },
     };
+    let model_set: std::collections::HashSet<&str> =
+        catalog.models.iter().map(String::as_str).collect();
     if catalog.provider != id
         || catalog.models.iter().any(|id| !valid_model_id(id))
         || catalog
             .metadata
             .keys()
-            .any(|id| !catalog.models.contains(id))
+            .any(|id| !model_set.contains(id.as_str()))
     {
         return Err(Error::new(format!(
             "{}: invalid provider or model id",
@@ -952,9 +966,7 @@ fn read_last_good(state: &Directories, id: &str) -> Result<Option<CatalogSnapsho
         )));
     }
     for metadata in catalog.metadata.values() {
-        metadata::parse_metadata(
-            &serde_json::to_value(metadata).map_err(|_| Error::new("invalid catalog metadata"))?,
-        )?;
+        metadata::validate_metadata(metadata)?;
     }
     if let Some(stamp) = &catalog.retrieved_at {
         crate::util::rfc3339::parse(stamp).ok_or_else(|| {

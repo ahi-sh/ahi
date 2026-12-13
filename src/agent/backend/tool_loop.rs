@@ -288,21 +288,7 @@ impl ToolRuntime {
         let mut reads = Vec::new();
         for (call, plan) in calls.iter().zip(plans) {
             let plan = match plan {
-                Plan::Run(prepared, rule)
-                    if !cancelled
-                        && matches!(
-                            prepared.tool,
-                            tools::READ_FILE
-                                | tools::READ_FILES
-                                | tools::READ_PDF
-                                | tools::LIST_DIR
-                                | tools::FIND_FILES
-                                | tools::SEARCH_FILES
-                                | tools::INSPECT_REPO
-                                | tools::INSPECT_SOURCE
-                                | tools::GIT_INSPECT
-                        ) =>
-                {
+                Plan::Run(prepared, rule) if !cancelled && is_parallel_read_tool(prepared.tool) => {
                     reads.push((call, prepared, rule));
                     continue;
                 }
@@ -609,8 +595,8 @@ impl ToolRuntime {
         // The turn's deadline bounds every call: nothing starts past it, and a
         // program gets at most the time that remains, so a timeout means what
         // it says even for a command that asked for ten minutes.
-        let mut bounded = prepared.clone();
-        if let Some(deadline) = self.turn.deadline {
+        let bounded: std::borrow::Cow<'_, PreparedCall> = if let Some(deadline) = self.turn.deadline
+        {
             let remaining = deadline.saturating_duration_since(started);
             if remaining.is_zero() {
                 return error(
@@ -619,12 +605,23 @@ impl ToolRuntime {
                     "deadline reached: the turn's time ran out before this call started",
                 );
             }
-            if let Arguments::Command { timeout_secs, .. }
-            | Arguments::SkillCommand { timeout_secs, .. } = &mut bounded.arguments
-            {
-                *timeout_secs = (*timeout_secs).min(remaining.as_secs().max(1));
+            if matches!(
+                prepared.arguments,
+                Arguments::Command { .. } | Arguments::SkillCommand { .. }
+            ) {
+                let mut cloned = prepared.clone();
+                if let Arguments::Command { timeout_secs, .. }
+                | Arguments::SkillCommand { timeout_secs, .. } = &mut cloned.arguments
+                {
+                    *timeout_secs = (*timeout_secs).min(remaining.as_secs().max(1));
+                }
+                std::borrow::Cow::Owned(cloned)
+            } else {
+                std::borrow::Cow::Borrowed(prepared)
             }
-        }
+        } else {
+            std::borrow::Cow::Borrowed(prepared)
+        };
         let executed = if let (Arguments::LocalDelegate(task), Some(profile)) =
             (&bounded.arguments, &self.turn.local)
         {
@@ -1025,6 +1022,28 @@ fn preview(content: &str, detail: Option<&ToolDetail>) -> String {
         lines.push("(empty)".to_string());
     }
     lines.join("\n")
+}
+
+fn is_parallel_read_tool(tool: &str) -> bool {
+    match tool {
+        tools::READ_FILE
+        | tools::READ_FILES
+        | tools::READ_PDF
+        | tools::LIST_DIR
+        | tools::FIND_FILES
+        | tools::SEARCH_FILES
+        | tools::SEARCH_CODE
+        | tools::LOOKUP_SYMBOL
+        | tools::PREVIEW_REPLACEMENT
+        | tools::INSPECT_REPO
+        | tools::INSPECT_SOURCE
+        | tools::GIT_INSPECT => true,
+        #[cfg(feature = "tools-signal")]
+        tools::INSPECT_SIGNAL => true,
+        #[cfg(feature = "tools-hdl")]
+        tools::INSPECT_HARDWARE => true,
+        _ => false,
+    }
 }
 
 fn emit(sender: &Sender<ResponseEvent>, event: ResponseEvent) -> Result<()> {

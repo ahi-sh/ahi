@@ -85,18 +85,18 @@ impl IgnoreFile {
 
     /// `Some(true)` ignored, `Some(false)` explicitly re-included, `None`
     /// when no rule mentions the path. `relative` is `/`-separated and
-    /// relative to this file's directory.
+    /// relative to this file's directory. Last matching rule wins, so scanning
+    /// in reverse short-circuits immediately.
     fn decide(&self, relative: &str, is_dir: bool) -> Option<bool> {
-        let mut verdict = None;
-        for rule in &self.rules {
+        for rule in self.rules.iter().rev() {
             if rule.directory_only && !is_dir {
                 continue;
             }
             if rule.glob.matches(relative) {
-                verdict = Some(!rule.negated);
+                return Some(!rule.negated);
             }
         }
-        verdict
+        None
     }
 }
 
@@ -118,7 +118,11 @@ impl IgnoreStack {
 
     pub(super) fn pop_to(&mut self, directory: &str) {
         self.files.retain(|(dir, _)| {
-            dir.is_empty() || directory == dir || directory.starts_with(&format!("{dir}/"))
+            dir.is_empty()
+                || directory == dir
+                || directory
+                    .strip_prefix(dir.as_str())
+                    .is_some_and(|rest| rest.starts_with('/'))
         });
     }
 

@@ -625,6 +625,7 @@ struct PdfDocument<'a> {
     pages: Vec<PageEntry>,
     page_id_to_number: HashMap<u32, usize>,
     objstm_cache: HashMap<u32, HashMap<u32, PdfObj>>,
+    font_cache: HashMap<(u32, u16), FontDecoder>,
 }
 
 impl<'a> PdfDocument<'a> {
@@ -653,6 +654,7 @@ impl<'a> PdfDocument<'a> {
             pages: Vec::new(),
             page_id_to_number: HashMap::new(),
             objstm_cache: HashMap::new(),
+            font_cache: HashMap::new(),
         };
 
         doc.load_xref()?;
@@ -1434,9 +1436,19 @@ impl<'a> PdfDocument<'a> {
             return fonts;
         };
         for (name, fref) in font_dict {
+            if let PdfObj::Ref(id, gen) = fref {
+                if let Some(cached) = self.font_cache.get(&(id, gen)) {
+                    fonts.insert(name, cached.clone());
+                    continue;
+                }
+            }
             if let Some(resolved) = self.resolve(&fref, 0) {
                 if let Some(fd) = resolved.as_dict().cloned() {
-                    fonts.insert(name, self.build_font_decoder(&fd));
+                    let decoder = self.build_font_decoder(&fd);
+                    if let PdfObj::Ref(id, gen) = fref {
+                        self.font_cache.insert((id, gen), decoder.clone());
+                    }
+                    fonts.insert(name, decoder);
                 }
             }
         }
@@ -1944,7 +1956,7 @@ impl BaseEncoding {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct FontDecoder {
     base_encoding: BaseEncoding,
     differences: HashMap<u8, String>,

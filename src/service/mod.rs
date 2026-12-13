@@ -551,31 +551,58 @@ impl Service {
     }
 
     /// Header, tip, active parent, settings, and the open turn's run id.
+    /// Reads from an active live handle when already loaded, or falls back to
+    /// an unlocked read-only `ReadSession` so read queries never flock/pin.
     pub(crate) fn session_info(&self, id: &str) -> ServiceResult<Value> {
-        let live = self.live(id)?;
-        let live = lock(&live);
-        let session = live.session();
+        if let Some(live) = self.existing_live(id) {
+            let live = lock(&live);
+            let session = live.session();
+            let settings = session.settings();
+            return Ok(json!({
+                "header": session.header().to_json(),
+                "tip": session.tip(),
+                "active_parent": session.active_parent(),
+                "settings": {"gateway": settings.gateway, "model": settings.model, "thinking": settings.thinking},
+                "open_run_id": live.turn.open_run_id(),
+            }));
+        }
+        let session = self.inner.store.open(id)?;
         let settings = session.settings();
         Ok(json!({
             "header": session.header().to_json(),
             "tip": session.tip(),
             "active_parent": session.active_parent(),
             "settings": {"gateway": settings.gateway, "model": settings.model, "thinking": settings.thinking},
-            "open_run_id": live.turn.open_run_id(),
+            "open_run_id": Value::Null,
         }))
     }
 
     /// Entries after `after` in write order, or the branch ending at
-    /// `branch` back to the root.
+    /// `branch` back to the root. Uses an unlocked read when the session is
+    /// not currently live.
     pub(crate) fn entries(
         &self,
         id: &str,
         after: u64,
         branch: Option<u64>,
     ) -> ServiceResult<Vec<Value>> {
-        let live = self.live(id)?;
-        let live = lock(&live);
-        let session = live.session();
+        if let Some(live) = self.existing_live(id) {
+            let live = lock(&live);
+            let session = live.session();
+            return Ok(match branch {
+                Some(seq) => session
+                    .path_to_root(Some(seq))
+                    .into_iter()
+                    .map(|entry| entry.to_json())
+                    .collect(),
+                None => session
+                    .entries_after(after)
+                    .iter()
+                    .map(|entry| entry.to_json())
+                    .collect(),
+            });
+        }
+        let session = self.inner.store.open(id)?;
         Ok(match branch {
             Some(seq) => session
                 .path_to_root(Some(seq))
@@ -945,6 +972,10 @@ impl Service {
         {
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    fn existing_live(&self, id: &str) -> Option<Arc<Mutex<Live>>> {
+        lock(&self.inner.lives).get(id).cloned()
     }
 
     fn live(&self, id: &str) -> ServiceResult<Arc<Mutex<Live>>> {

@@ -182,40 +182,7 @@ impl ModelMetadata {
     }
 }
 
-pub(super) fn parse_metadata(value: &Value) -> Result<ModelMetadata> {
-    let object = value
-        .as_object()
-        .ok_or_else(|| Error::new("model must be an object"))?;
-    let mut metadata = serde_json::Map::new();
-    for (field, value) in object {
-        if field == "id" {
-            continue;
-        }
-        if ![
-            "name",
-            "contextWindow",
-            "maxTokens",
-            "input",
-            "reasoning",
-            "inputLimits",
-            "cost",
-            "compat",
-        ]
-        .contains(&field.as_str())
-        {
-            return Err(Error::new("unsupported model metadata field"));
-        }
-        let mut single = serde_json::Map::new();
-        single.insert(field.clone(), value.clone());
-        serde_json::from_value::<ModelMetadata>(Value::Object(single)).map_err(|_| {
-            Error::new(format!(
-                "invalid model {field}: expected supported typed metadata"
-            ))
-        })?;
-        metadata.insert(field.clone(), value.clone());
-    }
-    let metadata: ModelMetadata = serde_json::from_value(Value::Object(metadata))
-        .map_err(|_| Error::new("invalid model metadata"))?;
+pub(super) fn validate_metadata(metadata: &ModelMetadata) -> Result<()> {
     if metadata
         .name
         .as_ref()
@@ -225,5 +192,50 @@ pub(super) fn parse_metadata(value: &Value) -> Result<ModelMetadata> {
             "invalid model name: expected nonempty display text without control characters",
         ));
     }
-    Ok(metadata)
+    Ok(())
+}
+
+pub(super) fn parse_metadata(value: &Value) -> Result<ModelMetadata> {
+    let object = value
+        .as_object()
+        .ok_or_else(|| Error::new("model must be an object"))?;
+    let mut metadata = serde_json::Map::with_capacity(object.len());
+    for (field, value) in object {
+        if field == "id" {
+            continue;
+        }
+        if !matches!(
+            field.as_str(),
+            "name"
+                | "contextWindow"
+                | "maxTokens"
+                | "input"
+                | "reasoning"
+                | "inputLimits"
+                | "cost"
+                | "compat"
+        ) {
+            return Err(Error::new("unsupported model metadata field"));
+        }
+        metadata.insert(field.clone(), value.clone());
+    }
+    let parsed: ModelMetadata = match serde_json::from_value(Value::Object(metadata.clone())) {
+        Ok(parsed) => parsed,
+        Err(_) => {
+            // Only probe individual fields on the error path so valid catalogs
+            // deserialize once instead of up to 9 times per model.
+            for (field, value) in metadata {
+                let mut single = serde_json::Map::new();
+                single.insert(field.clone(), value);
+                serde_json::from_value::<ModelMetadata>(Value::Object(single)).map_err(|_| {
+                    Error::new(format!(
+                        "invalid model {field}: expected supported typed metadata"
+                    ))
+                })?;
+            }
+            return Err(Error::new("invalid model metadata"));
+        }
+    };
+    validate_metadata(&parsed)?;
+    Ok(parsed)
 }

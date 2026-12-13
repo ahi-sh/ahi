@@ -126,6 +126,18 @@ pub(in crate::tools) fn walk(
     directory: &Path,
     relative: &str,
 ) -> Result<Tree, &'static str> {
+    walk_depth(workspace, directory, relative, None)
+}
+
+/// Like [`walk`], stopping recursion once `max_depth` directory levels below
+/// `directory` have been read (`Some(1)` reads only immediate children;
+/// `Some(2)` reads immediate children and one level inside subdirectories).
+pub(in crate::tools) fn walk_depth(
+    workspace: &Workspace,
+    directory: &Path,
+    relative: &str,
+    max_depth: Option<usize>,
+) -> Result<Tree, &'static str> {
     let scanned = AtomicUsize::new(0);
     let root_rules = IgnoreFile::load(directory);
     let mut ignore = IgnoreStack::default();
@@ -137,18 +149,19 @@ pub(in crate::tools) fn walk(
     let mut children = Vec::new();
     read_children(directory, "", &ignore, workspace, &scanned, &mut children)?;
     let mut subdirectories: Vec<(String, PathBuf)> = Vec::new();
+    let descend_top = max_depth.is_none_or(|d| d > 1);
     for child in children.drain(..) {
         tree.push(&join(relative, &child.rel), child.is_dir, child.is_symlink)?;
-        if child.is_dir && !child.is_symlink {
+        if descend_top && child.is_dir && !child.is_symlink {
             subdirectories.push((child.rel, child.abs));
         }
     }
 
     let threads = workspace.parallelism.min(16);
     if subdirectories.len() < PARALLEL_FROM * 2 || threads == 1 {
-        let mut walker = Walker::new(workspace, relative, &root_rules, &scanned);
+        let mut walker = Walker::new(workspace, relative, &root_rules, &scanned, max_depth);
         for (rel, abs) in subdirectories {
-            walker.descend(rel, abs)?;
+            walker.descend(rel, abs, 2)?;
         }
         tree.append(walker.tree);
     } else {
@@ -163,9 +176,10 @@ pub(in crate::tools) fn walk(
                     let root_rules = &root_rules;
                     let scanned = &scanned;
                     scope.spawn(move || -> Result<Tree, &'static str> {
-                        let mut walker = Walker::new(workspace, relative, root_rules, scanned);
+                        let mut walker =
+                            Walker::new(workspace, relative, root_rules, scanned, max_depth);
                         for (rel, abs) in chunk {
-                            walker.descend(rel.clone(), abs.clone())?;
+                            walker.descend(rel.clone(), abs.clone(), 2)?;
                         }
                         Ok(walker.tree)
                     })
@@ -207,10 +221,11 @@ struct Walker<'a> {
     workspace: &'a Workspace,
     relative: &'a str,
     scanned: &'a AtomicUsize,
+    max_depth: Option<usize>,
     ignore: IgnoreStack,
     tree: Tree,
     children: Vec<Child>,
-    stack: Vec<(String, PathBuf)>,
+    stack: Vec<(String, PathBuf, usize)>,
 }
 
 impl<'a> Walker<'a> {
@@ -219,6 +234,7 @@ impl<'a> Walker<'a> {
         relative: &'a str,
         root_rules: &IgnoreFile,
         scanned: &'a AtomicUsize,
+        max_depth: Option<usize>,
     ) -> Self {
         let mut ignore = IgnoreStack::default();
         ignore.push("", root_rules.clone());
@@ -226,6 +242,7 @@ impl<'a> Walker<'a> {
             workspace,
             relative,
             scanned,
+            max_depth,
             ignore,
             tree: Tree::default(),
             children: Vec::new(),
@@ -233,9 +250,9 @@ impl<'a> Walker<'a> {
         }
     }
 
-    fn descend(&mut self, rel: String, abs: PathBuf) -> Result<(), &'static str> {
-        self.stack.push((rel, abs));
-        while let Some((rel_dir, abs_dir)) = self.stack.pop() {
+    fn descend(&mut self, rel: String, abs: PathBuf, depth: usize) -> Result<(), &'static str> {
+        self.stack.push((rel, abs, depth));
+        while let Some((rel_dir, abs_dir, cur_depth)) = self.stack.pop() {
             self.ignore.pop_to(&rel_dir);
             self.ignore.push(&rel_dir, IgnoreFile::load(&abs_dir));
             read_children(
@@ -246,14 +263,15 @@ impl<'a> Walker<'a> {
                 self.scanned,
                 &mut self.children,
             )?;
+            let can_descend = self.max_depth.is_none_or(|max| cur_depth < max);
             for child in self.children.drain(..) {
                 self.tree.push(
                     &join(self.relative, &child.rel),
                     child.is_dir,
                     child.is_symlink,
                 )?;
-                if child.is_dir && !child.is_symlink {
-                    self.stack.push((child.rel, child.abs));
+                if can_descend && child.is_dir && !child.is_symlink {
+                    self.stack.push((child.rel, child.abs, cur_depth + 1));
                 }
             }
         }

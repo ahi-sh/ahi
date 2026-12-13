@@ -96,7 +96,8 @@ fn input(messages: &[ChatMessage]) -> Vec<Value> {
                                 "type": "function_call",
                                 "call_id": call.id,
                                 "name": call.name,
-                                "arguments": Value::Object(call.arguments.clone()).to_string()
+                                "arguments": serde_json::to_string(&call.arguments)
+                                    .unwrap_or_else(|_| "{}".to_string())
                             }));
                         }
                     }
@@ -474,8 +475,7 @@ pub(super) fn read_stream(
                 output_index,
                 item: raw,
             } => {
-                let final_item: Item =
-                    serde_json::from_value(raw.clone()).map_err(|_| invalid())?;
+                let final_item: Item = Item::deserialize(&raw).map_err(|_| invalid())?;
                 let Some(Slot::Pending {
                     item,
                     text,
@@ -589,13 +589,13 @@ pub(super) fn read_stream(
                 let mut call_index = 0;
                 let mut native_bytes = 0;
                 for (index, raw) in output.iter().enumerate() {
-                    let item: Item = serde_json::from_value(raw.clone()).map_err(|_| invalid())?;
+                    let item: Item = Item::deserialize(raw).map_err(|_| invalid())?;
                     if slots.finished(index) != Some(&item) {
                         return Err(Error::protocol(
                             "OpenAI completed with unfinished or conflicting output items",
                         ));
                     }
-                    native_bytes += raw.to_string().len();
+                    native_bytes += json_byte_len(raw);
                     if let Item::Function {
                         call_id,
                         name,
@@ -641,7 +641,9 @@ pub(super) fn read_stream(
                         }),
                     }
                 };
-                sse.drain();
+                if matches!(outcome, StreamOutcome::ToolCalls { .. }) {
+                    sse.drain();
+                }
                 return Ok(outcome);
             }
             Event::Incomplete { response } => {
@@ -663,6 +665,23 @@ pub(super) fn read_stream(
             Event::Other => {}
         }
     }
+}
+
+/// Count serialized JSON byte length without allocating an intermediate `String`.
+fn json_byte_len(value: &Value) -> usize {
+    struct ByteCounter(usize);
+    impl std::io::Write for ByteCounter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 += buf.len();
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counter = ByteCounter(0);
+    let _ = serde_json::to_writer(&mut counter, value);
+    counter.0
 }
 
 #[cfg(test)]

@@ -256,7 +256,8 @@ fn read_text_bounded(workspace: &Workspace, rel_path: &str) -> Result<String, St
 }
 
 pub(super) fn run(workspace: &Workspace, path: &str, query: &Query) -> Result<String, String> {
-    let value: Value = match query.operation {
+    const HINT: &str = "narrow signals or limit";
+    match query.operation {
         Operation::WaveformSignals => {
             let vcd = read_text_bounded(workspace, path)?;
             let report = waveform_signals(
@@ -265,7 +266,7 @@ pub(super) fn run(workspace: &Workspace, path: &str, query: &Query) -> Result<St
                 query.limit.unwrap_or(100),
             )
             .map_err(|e| e.to_string())?;
-            serde_json::to_value(report).map_err(|e| e.to_string())?
+            serialize_bounded_json(&report, INSPECT_HARDWARE, HINT)
         }
         Operation::WaveformSample => {
             let vcd = read_text_bounded(workspace, path)?;
@@ -279,7 +280,7 @@ pub(super) fn run(workspace: &Workspace, path: &str, query: &Query) -> Result<St
                 query.limit.unwrap_or(64),
             )
             .map_err(|e| e.to_string())?;
-            serde_json::to_value(report).map_err(|e| e.to_string())?
+            serialize_bounded_json(&report, INSPECT_HARDWARE, HINT)
         }
         Operation::WaveformFind => {
             let vcd = read_text_bounded(workspace, path)?;
@@ -299,7 +300,7 @@ pub(super) fn run(workspace: &Workspace, path: &str, query: &Query) -> Result<St
                 query.limit.unwrap_or(32),
             )
             .map_err(|e| e.to_string())?;
-            serde_json::to_value(report).map_err(|e| e.to_string())?
+            serialize_bounded_json(&report, INSPECT_HARDWARE, HINT)
         }
         Operation::WaveformDiff => {
             let golden = read_text_bounded(workspace, path)?;
@@ -316,7 +317,7 @@ pub(super) fn run(workspace: &Workspace, path: &str, query: &Query) -> Result<St
                 query.start_time.unwrap_or(0),
             )
             .map_err(|e| e.to_string())?;
-            serde_json::to_value(report).map_err(|e| e.to_string())?
+            serialize_bounded_json(&report, INSPECT_HARDWARE, HINT)
         }
         Operation::NetlistTrace => {
             let json_text = read_text_bounded(workspace, path)?;
@@ -332,19 +333,19 @@ pub(super) fn run(workspace: &Workspace, path: &str, query: &Query) -> Result<St
                 query.max_depth.unwrap_or(4),
             )
             .map_err(|e| e.to_string())?;
-            serde_json::to_value(report).map_err(|e| e.to_string())?
+            serialize_bounded_json(&report, INSPECT_HARDWARE, HINT)
         }
         Operation::ClockDomains => {
             let json_text = read_text_bounded(workspace, path)?;
             let report =
                 clock_domains(&json_text, query.module.as_deref()).map_err(|e| e.to_string())?;
-            serde_json::to_value(report).map_err(|e| e.to_string())?
+            serialize_bounded_json(&report, INSPECT_HARDWARE, HINT)
         }
         Operation::ParamMatrix => {
             let json_text = read_text_bounded(workspace, path)?;
             let report =
                 param_matrix(&json_text, query.module.as_deref()).map_err(|e| e.to_string())?;
-            serde_json::to_value(report).map_err(|e| e.to_string())?
+            serialize_bounded_json(&report, INSPECT_HARDWARE, HINT)
         }
         Operation::RegmapLookup => {
             let text = read_text_bounded(workspace, path)?;
@@ -354,7 +355,7 @@ pub(super) fn run(workspace: &Workspace, path: &str, query: &Query) -> Result<St
                 query.limit.unwrap_or(20),
             )
             .map_err(|e| e.to_string())?;
-            serde_json::to_value(report).map_err(|e| e.to_string())?
+            serialize_bounded_json(&report, INSPECT_HARDWARE, HINT)
         }
         Operation::RegmapDecode => {
             let text = read_text_bounded(workspace, path)?;
@@ -367,17 +368,17 @@ pub(super) fn run(workspace: &Workspace, path: &str, query: &Query) -> Result<St
                 .as_deref()
                 .ok_or_else(|| "missing raw_value".to_owned())?;
             let report = regmap_decode(&text, reg, raw).map_err(|e| e.to_string())?;
-            serde_json::to_value(report).map_err(|e| e.to_string())?
+            serialize_bounded_json(&report, INSPECT_HARDWARE, HINT)
         }
         Operation::ParseReport => {
             let text = read_text_bounded(workspace, path)?;
             let report = parse_report(&text, query.tool).map_err(|e| e.to_string())?;
-            serde_json::to_value(report).map_err(|e| e.to_string())?
+            serialize_bounded_json(&report, INSPECT_HARDWARE, HINT)
         }
         Operation::SvUnits => {
             let text = read_text_bounded(workspace, path)?;
             let report = scan_sv_source(&text);
-            serde_json::to_value(report).map_err(|e| e.to_string())?
+            serialize_bounded_json(&report, INSPECT_HARDWARE, HINT)
         }
         #[cfg(feature = "tools-ip")]
         Operation::IpGraph => {
@@ -390,7 +391,7 @@ pub(super) fn run(workspace: &Workspace, path: &str, query: &Query) -> Result<St
                 Some(workspace.root()),
             )
             .map_err(|e| e.to_string())?;
-            serde_json::to_value(summary).map_err(|e| e.to_string())?
+            serialize_bounded_json(&summary, INSPECT_HARDWARE, HINT)
         }
         #[cfg(feature = "tools-ip")]
         Operation::IpCheck => {
@@ -406,7 +407,7 @@ pub(super) fn run(workspace: &Workspace, path: &str, query: &Query) -> Result<St
                 Some(workspace.root()),
             )
             .map_err(|e| e.to_string())?;
-            serde_json::to_value(report).map_err(|e| e.to_string())?
+            serialize_bounded_json(&report, INSPECT_HARDWARE, HINT)
         }
         #[cfg(feature = "tools-ip")]
         Operation::IpEmitPreview => {
@@ -425,9 +426,7 @@ pub(super) fn run(workspace: &Workspace, path: &str, query: &Query) -> Result<St
                 Some(workspace.root()),
             )
             .map_err(|e| e.to_string())?;
-            serde_json::to_value(emitted).map_err(|e| e.to_string())?
+            serialize_bounded_json(&emitted, INSPECT_HARDWARE, HINT)
         }
-    };
-
-    serialize_bounded_json(&value, INSPECT_HARDWARE, "narrow signals or limit")
+    }
 }

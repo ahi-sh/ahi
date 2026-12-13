@@ -243,15 +243,18 @@ fn execute(state: &Directories, options: &Options) -> Outcome<Exit> {
         }
     }
 
-    let mut client = match &options.via {
+    let (mut client, initial_health) = match &options.via {
         Some(command) => {
             if options.standalone || options.socket.is_some() {
                 return Err(usage("--via contradicts --standalone and --socket"));
             }
             let argv = crate::service::via::split(command).map_err(usage)?;
-            Client::via(&argv).map_err(|err| (Exit::for_kind(err.kind), err.message))?
+            let client =
+                Client::via(&argv).map_err(|err| (Exit::for_kind(err.kind), err.message))?;
+            (client, None)
         }
         None => {
+            let mut initial_health = None;
             let mut client = Client::open(state, options.socket.as_deref(), options.standalone)
                 .map_err(|err| (Exit::for_kind(err.kind), err.message))?;
             if let Some(path) = client.socket().map(Path::to_path_buf) {
@@ -260,13 +263,17 @@ fn execute(state: &Directories, options: &Options) -> Outcome<Exit> {
                     .map_err(|err| (Exit::for_kind(err.kind), err.message))?;
                 crate::serve::check_protocol(&health, &path)
                     .map_err(|err| (Exit::Config, err.to_string()))?;
+                initial_health = Some(health);
             }
-            client
+            (client, initial_health)
         }
     };
     if !options.skills.is_empty() {
-        client
-            .call("health", json!({}))
+        let health = match initial_health {
+            Some(health) => Ok(health),
+            None => client.call("health", json!({})),
+        };
+        health
             .and_then(|health| wire::require_skill_selection(&health))
             .map_err(|err| (Exit::for_kind(err.kind), err.message))?;
     }
@@ -287,10 +294,10 @@ fn execute(state: &Directories, options: &Options) -> Outcome<Exit> {
             (Exit::for_kind(err.kind), message)
         })
     };
-    let session = match &options.session {
+    let (session, tip) = match &options.session {
         Some(id) => {
-            call("session.get", json!({"session": id}))?;
-            id.clone()
+            let info = call("session.get", json!({"session": id}))?;
+            (id.clone(), info["tip"].as_u64().unwrap_or(0))
         }
         None => {
             let header = call(
@@ -302,10 +309,11 @@ fn execute(state: &Directories, options: &Options) -> Outcome<Exit> {
                     "thinking": options.thinking.clone().unwrap_or_else(|| "off".into()),
                 }),
             )?;
-            header["id"]
+            let id = header["id"]
                 .as_str()
                 .ok_or_else(|| (Exit::Session, "the service returned no session id".into()))?
-                .to_string()
+                .to_string();
+            (id, 0)
         }
     };
     let attended =
@@ -327,9 +335,6 @@ fn execute(state: &Directories, options: &Options) -> Outcome<Exit> {
         client: "ahi exec".to_string(),
     };
     // Subscribe before submitting so no event is missed.
-    let tip = call("session.get", json!({"session": session}))?["tip"]
-        .as_u64()
-        .unwrap_or(0);
     call(
         "session.subscribe",
         json!({"session": session, "after": tip}),
