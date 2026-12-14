@@ -256,6 +256,22 @@ mod tests {
     }
 
     #[test]
+    fn tool_started_entries_round_trip_through_json() {
+        let entry = Entry {
+            seq: 1,
+            parent: None,
+            timestamp: "2026-11-12T10:00:00Z".into(),
+            kind: Kind::ToolStarted {
+                call_id: "c1".into(),
+                name: "read_file".into(),
+            },
+        };
+        let parsed = Entry::from_json(&entry.to_json()).expect("tool_started entry parses");
+        assert_eq!(parsed, entry);
+        assert_eq!(entry.to_json()["type"], json!("tool_started"));
+    }
+
+    #[test]
     fn submission_entries_round_trip_through_json() {
         let entry = Entry {
             seq: 1,

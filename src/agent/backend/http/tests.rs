@@ -1854,6 +1854,10 @@ fn an_approve_rule_runs_the_call_and_resubmits_the_exchange() {
                 )],
                 native: None,
             },
+            ResponseEvent::ToolStarted {
+                call_id: "call_a".into(),
+                tool: "read_file".into(),
+            },
             ResponseEvent::ToolResult {
                 call_id: "call_a".into(),
                 tool: "read_file".into(),

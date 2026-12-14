@@ -931,6 +931,12 @@ fn entry_event(entry: &Value) -> Option<Vec<ResponseEvent>> {
     if let Kind::CommandStarted { call_id } = entry.kind {
         return Some(vec![ResponseEvent::CommandStarted { call_id }]);
     }
+    if let Kind::ToolStarted { call_id, name } = entry.kind {
+        return Some(vec![ResponseEvent::ToolStarted {
+            call_id,
+            tool: name,
+        }]);
+    }
     let Kind::Message(message) = entry.kind else {
         return None;
     };
@@ -1156,6 +1162,7 @@ mod tests {
             [
                 "calls read_file",
                 "ask src/a.rs",
+                "ToolStarted",
                 "result 0",
                 "ToolCallReturned",
                 "text read it",
@@ -1167,11 +1174,16 @@ mod tests {
         let stored = store.open(&session).unwrap();
         assert_eq!(
             stored.entries().len(),
-            5,
-            "operator, calls, result, answer, turn"
+            6,
+            "operator, calls, tool_started, result, answer, turn"
         );
         assert_eq!(stored.summary().last_turn.unwrap().1, Status::Ok);
-        let Kind::Message(tool) = &stored.entries()[2].kind else {
+        assert!(matches!(
+            &stored.entries()[2].kind,
+            Kind::ToolStarted { call_id, name }
+                if call_id == "c1" && name == "read_file"
+        ));
+        let Kind::Message(tool) = &stored.entries()[3].kind else {
             panic!("expected tool result")
         };
         assert_eq!(

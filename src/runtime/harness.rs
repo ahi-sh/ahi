@@ -15,6 +15,7 @@ use ahi_durable::{Entry, HeldSession, Kind, Role, Status, Store, StoreError, Sto
 use serde_json::json;
 
 use crate::runtime::view::{transcript_item, ConversationView};
+use crate::tools;
 
 /// A submission accepted by [`Runtime::submit`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,10 +36,15 @@ pub enum UnfinishedTurn {
     /// run id closed it. The prompt text comes from the intent's prompt
     /// message.
     InterruptedSubmission { run_id: String, prompt: String },
-    /// A command was spawned but no tool result was recorded. Rerunning is a
-    /// per-tool authorization decision; the default is to report the
-    /// interruption to the model.
-    InterruptedToolCall { call_id: String },
+    /// A tool call started but no tool result was recorded. `rerunnable`
+    /// comes from the tool's replay-safety declaration (`tools::replay_safe`):
+    /// pure reads may rerun after they re-pass tool policy; every effectful
+    /// tool is reported interrupted to the model instead, never repeated.
+    InterruptedToolCall {
+        call_id: String,
+        name: String,
+        rerunnable: bool,
+    },
     /// Assistant text was still streaming. Checkpoints are recovery data,
     /// never replay.
     PartialAnswer,
@@ -310,7 +316,7 @@ fn unfinished_from(entries: &[Entry]) -> Vec<UnfinishedTurn> {
         .iter()
         .rposition(|entry| matches!(entry.kind, Kind::Turn(_)))
         .map_or(0, |index| index + 1);
-    let mut pending_calls: Vec<String> = Vec::new();
+    let mut pending_calls: Vec<(String, String, bool)> = Vec::new();
     let mut partial = false;
     for entry in &entries[start..] {
         match &entry.kind {
@@ -321,11 +327,20 @@ fn unfinished_from(entries: &[Entry]) -> Vec<UnfinishedTurn> {
                     if let Some(ahi_durable::StoredToolPayload::Result { call_id, .. }) =
                         &message.tool
                     {
-                        pending_calls.retain(|pending| pending != call_id);
+                        pending_calls.retain(|(pending, _, _)| pending != call_id);
                     }
                 }
             },
-            Kind::CommandStarted { call_id } => pending_calls.push(call_id.clone()),
+            Kind::ToolStarted { call_id, name } => pending_calls.push((
+                call_id.clone(),
+                name.clone(),
+                crate::tools::replay_safe(name),
+            )),
+            // A spawned command is an OS effect: never rerun, always
+            // reported interrupted.
+            Kind::CommandStarted { call_id } => {
+                pending_calls.push((call_id.clone(), tools::RUN_COMMAND.to_string(), false))
+            }
             Kind::TextCheckpoint { .. } => partial = true,
             _ => {}
         }
@@ -333,7 +348,13 @@ fn unfinished_from(entries: &[Entry]) -> Vec<UnfinishedTurn> {
     unfinished.extend(
         pending_calls
             .into_iter()
-            .map(|call_id| UnfinishedTurn::InterruptedToolCall { call_id }),
+            .map(
+                |(call_id, name, rerunnable)| UnfinishedTurn::InterruptedToolCall {
+                    call_id,
+                    name,
+                    rerunnable,
+                },
+            ),
     );
     if partial {
         unfinished.push(UnfinishedTurn::PartialAnswer);
@@ -438,8 +459,66 @@ mod tests {
                 },
                 UnfinishedTurn::InterruptedToolCall {
                     call_id: "c1".into(),
+                    name: tools::RUN_COMMAND.to_string(),
+                    rerunnable: false,
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn replay_safety_decides_rerun_versus_report_interrupted() {
+        let dir = crate::fixture_directory::create_unique_fixture_directory("runtime-replay");
+        let mut runtime = Runtime::open(dir.clone()).expect("open");
+        runtime.submit("inspect", "job-5").expect("submit");
+        let prompt_seq = runtime.view().tip.expect("prompt is committed");
+        crate::session::append_now(
+            &mut runtime.root,
+            Some(prompt_seq),
+            vec![
+                Kind::ToolStarted {
+                    call_id: "read-1".into(),
+                    name: tools::READ_FILE.to_string(),
+                },
+                Kind::ToolStarted {
+                    call_id: "edit-1".into(),
+                    name: tools::EDIT_FILE.to_string(),
+                },
+            ],
+        )
+        .expect("append tool-start markers");
+        drop(runtime); // crash while both calls run
+        let reopened = Runtime::open(dir).expect("reopen");
+        let unfinished = reopened.resume();
+        let read = unfinished
+            .iter()
+            .find_map(|item| match item {
+                UnfinishedTurn::InterruptedToolCall {
+                    call_id,
+                    rerunnable,
+                    ..
+                } if call_id == "read-1" => Some(*rerunnable),
+                _ => None,
+            })
+            .expect("the interrupted read is classified");
+        assert!(
+            read,
+            "a pure read is safe to rerun after it re-passes policy"
+        );
+        let edit = unfinished
+            .iter()
+            .find_map(|item| match item {
+                UnfinishedTurn::InterruptedToolCall {
+                    call_id,
+                    rerunnable,
+                    ..
+                } if call_id == "edit-1" => Some(*rerunnable),
+                _ => None,
+            })
+            .expect("the interrupted edit is classified");
+        assert!(
+            !edit,
+            "an edit is never rerun; the model is told it was interrupted"
         );
     }
 

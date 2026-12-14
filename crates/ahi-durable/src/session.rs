@@ -162,6 +162,15 @@ pub enum Kind {
     CommandStarted {
         call_id: String,
     },
+    /// Recorded immediately before one tool call runs, for every tool. The
+    /// per-call counterpart of a batch's `calls` message: an entry of this
+    /// kind with no matching tool result means the call was cut off. Whether
+    /// a rerun is safe is the tool's replay-safety declaration, not recorded
+    /// here; the model-visible `name` is.
+    ToolStarted {
+        call_id: String,
+        name: String,
+    },
     /// A submission's durable intent, recorded in the same atomic append as
     /// its operator prompt and before any work runs. Exactly-once submissions
     /// key on `run_id`; a `turn` entry carrying the same id closes it.
@@ -447,6 +456,11 @@ impl Entry {
                 object.insert("type".into(), json!("command_started"));
                 object.insert("call_id".into(), json!(call_id));
             }
+            Kind::ToolStarted { call_id, name } => {
+                object.insert("type".into(), json!("tool_started"));
+                object.insert("call_id".into(), json!(call_id));
+                object.insert("name".into(), json!(name));
+            }
             Kind::Submission {
                 run_id,
                 prompt_sha256,
@@ -604,6 +618,10 @@ impl Entry {
             },
             Some("command_started") => Kind::CommandStarted {
                 call_id: text("call_id").ok_or_else(|| corrupt("call_id"))?,
+            },
+            Some("tool_started") => Kind::ToolStarted {
+                call_id: text("call_id").ok_or_else(|| corrupt("call_id"))?,
+                name: text("name").ok_or_else(|| corrupt("name"))?,
             },
             Some("submission") => Kind::Submission {
                 run_id: text("run_id").ok_or_else(|| corrupt("run_id"))?,

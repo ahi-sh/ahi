@@ -105,6 +105,25 @@ pub(crate) const LOAD_SKILL: &str = crate::tool_policy::SKILL_TOOL;
 
 pub(crate) use crate::tool_policy::{BUILTIN, PROTECTED};
 
+/// Whether rerunning a cut-off call of this tool after a crash is safe, the
+/// ahi encoding of Pi Durable's `replay: "safe"`. Only pure reads and
+/// inspections are listed; every effectful tool defaults to never-rerun, so
+/// an unlisted tool is reported interrupted rather than repeated. Rerunning
+/// is still an effect: it re-passes tool policy and any required operator
+/// approval before it runs.
+pub(crate) fn replay_safe(tool: &str) -> bool {
+    match tool {
+        READ_FILE | READ_FILES | READ_PDF | LIST_DIR | FIND_FILES | SEARCH_FILES | SEARCH_CODE
+        | LOOKUP_SYMBOL | PREVIEW_REPLACEMENT | INSPECT_REPO | INSPECT_SOURCE | GIT_INSPECT
+        | LOAD_SKILL => true,
+        #[cfg(feature = "tools-signal")]
+        INSPECT_SIGNAL => true,
+        #[cfg(feature = "tools-hdl")]
+        INSPECT_HARDWARE => true,
+        _ => false,
+    }
+}
+
 /// The file tools that accept an absolute host path under Full Access.
 /// Commands keep a workspace working directory; Git inspection and the
 /// scratch draft take no host path at all.
@@ -1857,6 +1876,36 @@ mod tests {
     use super::*;
     use std::fs;
     use std::path::PathBuf;
+
+    #[test]
+    fn replay_safety_declares_reads_safe_and_effects_never() {
+        for read in [
+            READ_FILE,
+            READ_FILES,
+            LIST_DIR,
+            FIND_FILES,
+            SEARCH_FILES,
+            SEARCH_CODE,
+            LOOKUP_SYMBOL,
+            LOAD_SKILL,
+        ] {
+            assert!(replay_safe(read), "{read} is a pure read");
+        }
+        for effect in [
+            WRITE_FILE,
+            EDIT_FILE,
+            EDIT_LINES,
+            RUN_COMMAND,
+            DELEGATE,
+            APPLY_REPLACEMENT,
+        ] {
+            assert!(!replay_safe(effect), "{effect} is never rerun");
+        }
+        assert!(
+            !replay_safe("unlisted_tool"),
+            "unlisted tools default to never"
+        );
+    }
 
     #[test]
     fn preparation_is_strict_and_lexical() {

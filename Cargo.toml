@@ -45,9 +45,9 @@ path = "src/main.rs"
 [dependencies]
 git2 = { version = "=0.21.0", default-features = false }
 tempfile = "=3.27.0"
-ahi-durable = { path = "crates/ahi-durable", version = "=0.2.3" }
+ahi-durable = { path = "crates/ahi-durable", version = "=0.2.4" }
 ahi-policy = { path = "crates/ahi-policy", version = "=0.3.0" }
-ahi-agent = { path = "crates/ahi-agent", version = "=0.3.3" }
+ahi-agent = { path = "crates/ahi-agent", version = "=0.3.4" }
 ahi-tools-signal = { path = "crates/ahi-tools-signal", version = "=0.1.1", optional = true }
 ahi-tools-hdl = { path = "crates/ahi-tools-hdl", version = "=0.1.1", optional = true }
 ahi-ip = { path = "crates/ahi-ip", version = "=0.1.1", optional = true }

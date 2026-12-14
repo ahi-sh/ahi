@@ -30,6 +30,12 @@ pub enum ResponseEvent {
     CommandStarted {
         call_id: String,
     },
+    /// Emitted immediately before one tool call runs, for every tool: the
+    /// per-call durable-intent marker front ends record before effects.
+    ToolStarted {
+        call_id: String,
+        tool: String,
+    },
     /// Validated requests only. This event never grants execution authority.
     ToolCallsRequested {
         calls: Vec<ToolCall>,

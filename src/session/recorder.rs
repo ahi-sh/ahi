@@ -365,6 +365,14 @@ impl Recorder {
         }
     }
 
+    /// One tool call is about to run: the per-call durable intent, on disk
+    /// before any effect.
+    pub(crate) fn tool_started(&mut self, call_id: String, name: String) {
+        if let Some(attached) = self.attached_mut().filter(|a| a.turn.is_some()) {
+            attached.record(Kind::ToolStarted { call_id, name });
+        }
+    }
+
     /// The assistant asked for tools: its message is on disk before any runs.
     pub(crate) fn calls(&mut self, calls: &[ToolCall], native: Option<&NativeReplay>) {
         let Some(attached) = self.attached_mut() else {
@@ -559,6 +567,7 @@ mod tests {
                 }
                 Kind::TextCheckpoint { delta } => format!("checkpoint:{delta}"),
                 Kind::Submission { run_id, .. } => format!("submission:{run_id}"),
+                Kind::ToolStarted { call_id, name } => format!("tool_started:{call_id}:{name}"),
                 Kind::CommandStarted { call_id } => format!("started:{call_id}"),
                 Kind::Unknown(value) => format!("unknown:{}", value["type"]),
             })

@@ -183,9 +183,84 @@ Verification at close: `cargo clippy --workspace --all-targets --all-features
 `RUSTDOCFLAGS="-D warnings" cargo doc` clean; doc-links clean; architecture
 boundary tests pass; published-member script informational only.
 
-Remaining for later slices: replay-safety declaration on tools (slice 3
-adjacent, belongs in `src/tools` + `ahi-policy`), tool-loop step checkpoints
-(slice 3), TUI default flip (slice 4), multiplayer wire (slice 5).
+Remaining for later slices: tool-loop step checkpoints (slice 3), TUI
+default flip (slice 4), multiplayer wire (slice 5).
+
+### Slice 3 — per-call durable intent and replay safety
+
+Scope: every tool call records intent on disk before it runs, and recovery
+classifies a cut-off call as rerunnable or report-interrupted from a
+per-tool declaration.
+
+Schema change (`ahi-durable` 0.2.3 → 0.2.4):
+
+- New `Kind::ToolStarted { call_id, name }`: recorded immediately before one
+  tool call runs, for every tool — the per-call counterpart of the batch's
+  `calls` message. `CommandStarted` keeps its narrower meaning (after OS
+  spawn, commands only); a command now produces both. No `SCHEMA` bump:
+  older readers keep the kind whole via `Kind::Unknown`.
+
+Contract change (`ahi-agent` 0.3.3 → 0.3.4):
+
+- New `ResponseEvent::ToolStarted { call_id, tool }`, emitted immediately
+  before every call runs (sequential and parallel-read paths both). Front
+  ends record it; the service wire relays it; the service backend replays it
+  on attach.
+
+Declaration and wiring (main crate):
+
+- `tools::replay_safe(tool)` — the ahi encoding of Pi Durable's
+  `replay: "safe"`, next to the tool definitions. Pure reads and inspections
+  are listed; every effectful tool defaults to never-rerun. Unlisted tools
+  are never rerun: the safe default is report-interrupted.
+- `tool_loop::run_round`/`finish_reads` emit `ToolStarted` before each call.
+- TUI and service front ends record `Kind::ToolStarted`; the TUI shows
+  "Running {tool} …" in the same live row a result later replaces.
+- `runtime::resume` now classifies `ToolStarted`-without-result as
+  `InterruptedToolCall { call_id, name, rerunnable }`, `rerunnable` from the
+  declaration; a spawned command is never rerunnable.
+
+Comparison with Pi Durable's model for the same feature set:
+
+- **Intent before effect — same invariant, different granularity.** Pi
+  Durable stores each tool call's intent as its own durable task before it
+  runs; ahi stores the batch (`calls` message, since slice 0) and now the
+  per-call start marker. ahi's entries are append-only facts rather than
+  task state machines, so recovery derives the task state instead of
+  reloading it.
+- **Replay safety — declared, but derived where it can be.** Pi Durable asks
+  each tool author to declare `replay: "safe"` free-form. ahi declares it
+  once per builtin in `tools::replay_safe`, with a deny-by-default fallback.
+  The overlap with the existing read-only/parallel classification is real
+  but kept separate: concurrency safety and rerun safety are different
+  concerns that happen to coincide for reads.
+- **Rerun authorization — structural in ahi, memoized in Pi Durable.** Pi
+  Durable reruns a safe tool after a crash and uses a durable `memo` so
+  `beforeTool` hooks don't re-ask. ahi never re-runs anything without
+  re-passing `tool_policy`: persisted session grants cover the case a hook
+  memo covers, and approval-before-effect is re-verified, not remembered.
+  This is why slice 3 needed no `ahi-policy` change, contrary to the earlier
+  projection: the authorization question is answered by re-evaluation plus
+  existing grants, not by a new declaration in the policy crate.
+- **Model requests and compaction — covered and open.** The model-request
+  boundary was already checkpointed (`TextCheckpoint` recovery data, partial
+  answers never replay — Pi Durable's "partial answer stays marked as
+  aborted"). Compaction-as-a-task has no ahi counterpart yet; ahi has no
+  compaction at all. Deferred until a compaction slice exists to checkpoint.
+
+New tests: `replay_safety_declares_reads_safe_and_effects_never`,
+`tool_started_entries_round_trip_through_json`,
+`replay_safety_decides_rerun_versus_report_interrupted`; the http and
+service screen-backend behavior tests now expect the `ToolStarted` event and
+the durable intent entry (6 entries per simple tool turn).
+
+Verification at close: clippy `--workspace --all-targets --all-features
+--locked -D warnings` clean; fmt clean; workspace tests 40/40 suites (603
+lib tests, 10 runtime tests); rustdoc `-D warnings` clean; doc-links clean;
+architecture boundary tests pass; published-member script informational.
+
+Remaining for later slices: TUI default flip (slice 4), multiplayer wire
+(slice 5), fork/compaction/handoff (slice 6, evidence-gated).
 
 ## Invariants this does not touch
 

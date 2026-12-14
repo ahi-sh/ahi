@@ -1350,6 +1350,10 @@ impl Turn {
                 live.recorder.command_started(call_id);
                 live.fan_out_fresh(&self.session);
             }
+            ResponseEvent::ToolStarted { call_id, tool } => {
+                live.recorder.tool_started(call_id, tool);
+                live.fan_out_fresh(&self.session);
+            }
             ResponseEvent::ToolCallsRequested { calls, native } => {
                 ledger.requested(calls.len());
                 live.recorder.calls(&calls, native.as_ref());

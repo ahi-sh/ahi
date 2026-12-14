@@ -781,6 +781,15 @@ impl ChatScreen {
                         prefix: Vec::new(),
                     };
                 }
+                session::Kind::ToolStarted { call_id, name } => {
+                    let row = self.messages.len();
+                    self.push_notice(format!("Running {name} …"));
+                    phase = TurnPhase::RunningCommand {
+                        call_id,
+                        row,
+                        prefix: Vec::new(),
+                    };
+                }
                 session::Kind::Message(stored) => {
                     let replace = match (&phase, &stored.tool) {
                         (
@@ -2666,6 +2675,18 @@ impl ChatScreen {
                 };
                 self.recorder.command_started(call_id);
                 self.report_status(crate::osc7501::State::Working, "running command");
+                false
+            }
+            ResponseEvent::ToolStarted { call_id, tool } => {
+                let index = self.messages.len();
+                self.push_notice(format!("Running {tool} …"));
+                self.turn.ensure_active().phase = TurnPhase::RunningCommand {
+                    call_id: call_id.clone(),
+                    row: index,
+                    prefix: Vec::new(),
+                };
+                self.recorder.tool_started(call_id, tool);
+                self.report_status(crate::osc7501::State::Working, "running tool");
                 false
             }
             ResponseEvent::CommandStdout { call_id, bytes } => {

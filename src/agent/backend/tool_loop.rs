@@ -297,15 +297,27 @@ impl ToolRuntime {
                     denied(&prepared, "approval cancelled")
                 }
                 Plan::Ask(prepared, _) => denied(&prepared, "approval cancelled"),
-                Plan::Run(prepared, rule) => self.run(&prepared, &rule, |update| {
-                    let call_id = call.id.clone();
-                    let _ = sender.send(match update {
-                        tools::CommandUpdate::Started => ResponseEvent::CommandStarted { call_id },
-                        tools::CommandUpdate::Stdout(bytes) => {
-                            ResponseEvent::CommandStdout { call_id, bytes }
-                        }
-                    });
-                }),
+                Plan::Run(prepared, rule) => {
+                    // The per-call durable intent: on disk before any effect.
+                    emit(
+                        sender,
+                        ResponseEvent::ToolStarted {
+                            call_id: call.id.clone(),
+                            tool: prepared.tool.to_string(),
+                        },
+                    )?;
+                    self.run(&prepared, &rule, |update| {
+                        let call_id = call.id.clone();
+                        let _ = sender.send(match update {
+                            tools::CommandUpdate::Started => {
+                                ResponseEvent::CommandStarted { call_id }
+                            }
+                            tools::CommandUpdate::Stdout(bytes) => {
+                                ResponseEvent::CommandStdout { call_id, bytes }
+                            }
+                        });
+                    })
+                }
             };
             messages.push(deliver(call, outcome, sender)?);
         }
@@ -328,6 +340,24 @@ impl ToolRuntime {
         for group in reads.chunks(width) {
             self.workspace.parallelism = width / group.len();
             let ((first, prepared, rule), remaining) = group.split_first().expect("nonempty chunk");
+            // The per-call durable intent for every read in the group: on
+            // disk before any of them runs.
+            emit(
+                sender,
+                ResponseEvent::ToolStarted {
+                    call_id: first.id.clone(),
+                    tool: prepared.tool.to_string(),
+                },
+            )?;
+            for (call, prepared, _) in remaining {
+                emit(
+                    sender,
+                    ResponseEvent::ToolStarted {
+                        call_id: call.id.clone(),
+                        tool: prepared.tool.to_string(),
+                    },
+                )?;
+            }
             let delivered = thread::scope(|scope| {
                 let workers: Vec<_> = remaining
                     .iter()
