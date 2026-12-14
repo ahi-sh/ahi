@@ -558,6 +558,7 @@ mod tests {
                     format!("child_task:{}:{}", task.task_id, task.status.as_str())
                 }
                 Kind::TextCheckpoint { delta } => format!("checkpoint:{delta}"),
+                Kind::Submission { run_id, .. } => format!("submission:{run_id}"),
                 Kind::CommandStarted { call_id } => format!("started:{call_id}"),
                 Kind::Unknown(value) => format!("unknown:{}", value["type"]),
             })

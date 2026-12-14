@@ -256,6 +256,24 @@ mod tests {
     }
 
     #[test]
+    fn submission_entries_round_trip_through_json() {
+        let entry = Entry {
+            seq: 1,
+            parent: None,
+            timestamp: "2026-11-12T10:00:00Z".into(),
+            kind: Kind::Submission {
+                run_id: "00112233aabbccdd".into(),
+                prompt_sha256: "abc123".into(),
+            },
+        };
+        let parsed = Entry::from_json(&entry.to_json()).expect("submission entry parses");
+        assert_eq!(parsed, entry);
+        let value = entry.to_json();
+        assert_eq!(value["type"], json!("submission"));
+        assert_eq!(value["run_id"], json!("00112233aabbccdd"));
+    }
+
+    #[test]
     fn entries_round_trip_through_json_and_bad_lines_are_refused() {
         let mut arguments = Map::new();
         arguments.insert("path".into(), json!("src/a.rs"));

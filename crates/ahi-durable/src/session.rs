@@ -162,6 +162,13 @@ pub enum Kind {
     CommandStarted {
         call_id: String,
     },
+    /// A submission's durable intent, recorded in the same atomic append as
+    /// its operator prompt and before any work runs. Exactly-once submissions
+    /// key on `run_id`; a `turn` entry carrying the same id closes it.
+    Submission {
+        run_id: String,
+        prompt_sha256: String,
+    },
     Message(StoredMessage),
     Turn(Turn),
     ModelChange {
@@ -440,6 +447,14 @@ impl Entry {
                 object.insert("type".into(), json!("command_started"));
                 object.insert("call_id".into(), json!(call_id));
             }
+            Kind::Submission {
+                run_id,
+                prompt_sha256,
+            } => {
+                object.insert("type".into(), json!("submission"));
+                object.insert("run_id".into(), json!(run_id));
+                object.insert("prompt_sha256".into(), json!(prompt_sha256));
+            }
             Kind::Turn(turn) => {
                 object.insert("type".into(), json!("turn"));
                 object.insert("run_id".into(), json!(turn.run_id));
@@ -589,6 +604,10 @@ impl Entry {
             },
             Some("command_started") => Kind::CommandStarted {
                 call_id: text("call_id").ok_or_else(|| corrupt("call_id"))?,
+            },
+            Some("submission") => Kind::Submission {
+                run_id: text("run_id").ok_or_else(|| corrupt("run_id"))?,
+                prompt_sha256: text("prompt_sha256").unwrap_or_default(),
             },
             Some("turn") => Kind::Turn(Turn {
                 run_id: text("run_id").ok_or_else(|| corrupt("run_id"))?,

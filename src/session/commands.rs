@@ -199,6 +199,7 @@ fn render(entry: &Entry) -> String {
             size(*bytes)
         ),
         Kind::TextCheckpoint { .. } => String::new(),
+        Kind::Submission { .. } => String::new(),
         Kind::CommandStarted { call_id } => format!("  [command started {call_id}]\n"),
         Kind::ChildTask(task) => format!("— {}\n", super::format_child_task(task)),
         Kind::Unknown(value) => format!(

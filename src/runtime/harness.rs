@@ -31,8 +31,10 @@ pub struct Submission {
 /// Work a crash left unfinished, classified from the committed record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UnfinishedTurn {
-    /// An operator prompt was recorded but no `turn` entry closed it.
-    InterruptedSubmission { prompt: String },
+    /// A submission's intent was recorded but no `turn` entry carrying its
+    /// run id closed it. The prompt text comes from the intent's prompt
+    /// message.
+    InterruptedSubmission { run_id: String, prompt: String },
     /// A command was spawned but no tool result was recorded. Rerunning is a
     /// per-tool authorization decision; the default is to report the
     /// interruption to the model.
@@ -88,8 +90,9 @@ impl Runtime {
     ///
     /// `request_id` keys the turn: a retried submission that already settled
     /// returns the recorded answer and writes nothing; a retried submission
-    /// that a crash interrupted adopts the stored prompt instead of
-    /// duplicating it. Otherwise the prompt is committed before any work runs.
+    /// that a crash interrupted adopts its stored intent entry instead of
+    /// duplicating it. Otherwise the submission intent and the prompt commit
+    /// as one atomic append before any work runs.
     pub fn submit(&mut self, prompt: &str, request_id: &str) -> Result<Submission, StoreError> {
         if let Some(turn_entry) = self.root.find_turn(request_id) {
             let seq = turn_entry.seq;
@@ -110,7 +113,7 @@ impl Runtime {
         }
 
         let prompt_sha256 = crate::session::sha256_hex(prompt.as_bytes());
-        if let Some(prompt_seq) = unclosed_prompt(&self.root, prompt) {
+        if let Some(prompt_seq) = submitted_prompt(&self.root, request_id) {
             self.pending = Some(Pending {
                 run_id: request_id.to_string(),
                 prompt_sha256,
@@ -127,16 +130,22 @@ impl Runtime {
         let appended = crate::session::append_now(
             &mut self.root,
             parent,
-            vec![Kind::Message(StoredMessage {
-                role: Role::Operator,
-                text: prompt.to_string(),
-                tool: None,
-                presentation: None,
-            })],
+            vec![
+                Kind::Submission {
+                    run_id: request_id.to_string(),
+                    prompt_sha256: prompt_sha256.clone(),
+                },
+                Kind::Message(StoredMessage {
+                    role: Role::Operator,
+                    text: prompt.to_string(),
+                    tool: None,
+                    presentation: None,
+                }),
+            ],
         )?
         .to_vec();
         let prompt_seq = appended
-            .first()
+            .last()
             .map(|entry| entry.seq)
             .expect("append_at returns one entry per kind");
         self.notify(&appended);
@@ -244,42 +253,69 @@ fn open_root(store: &Store) -> Result<HeldSession, StoreError> {
     }
 }
 
-/// The committed prompt entry after the last closed turn whose text equals
-/// `prompt`, if any: the same submission interrupted mid-run.
-fn unclosed_prompt(session: &HeldSession, prompt: &str) -> Option<u64> {
+/// The prompt message committed as the child of the submission intent for
+/// `run_id`, if that intent exists without a closing turn: the same
+/// submission interrupted mid-run.
+fn submitted_prompt(session: &HeldSession, run_id: &str) -> Option<u64> {
     let entries = session.entries();
-    let start = entries
+    let intent = entries
         .iter()
-        .rposition(|entry| matches!(entry.kind, Kind::Turn(_)))
-        .map_or(0, |index| index + 1);
-    entries[start..]
+        .find(|entry| matches!(&entry.kind, Kind::Submission { run_id: id, .. } if id == run_id))?;
+    entries
         .iter()
         .find(|entry| {
-            matches!(&entry.kind, Kind::Message(message)
-                if message.role == Role::Operator && message.text == prompt)
+            entry.parent == Some(intent.seq)
+                && matches!(&entry.kind, Kind::Message(message) if message.role == Role::Operator)
         })
         .map(|entry| entry.seq)
 }
 
-/// Classify the entries after the last closed turn. Order: the interrupted
-/// submission, then interrupted tool calls in commit order, then partial
-/// answer state.
+/// Classify the committed record. Order: interrupted submissions in commit
+/// order (a submission intent with no closing `turn`), then interrupted tool
+/// calls after the last closed turn in commit order, then partial answer
+/// state.
 fn unfinished_from(entries: &[Entry]) -> Vec<UnfinishedTurn> {
+    let closed: std::collections::HashSet<&str> = entries
+        .iter()
+        .filter_map(|entry| match &entry.kind {
+            Kind::Turn(turn) => Some(turn.run_id.as_str()),
+            _ => None,
+        })
+        .collect();
+    let mut unfinished: Vec<UnfinishedTurn> = Vec::new();
+    for entry in entries {
+        let Kind::Submission { run_id, .. } = &entry.kind else {
+            continue;
+        };
+        if closed.contains(run_id.as_str()) {
+            continue;
+        }
+        let prompt = entries
+            .iter()
+            .find(|child| {
+                child.parent == Some(entry.seq)
+                    && matches!(&child.kind, Kind::Message(message) if message.role == Role::Operator)
+            })
+            .and_then(|child| match &child.kind {
+                Kind::Message(message) => Some(message.text.clone()),
+                _ => None,
+            })
+            .unwrap_or_default();
+        unfinished.push(UnfinishedTurn::InterruptedSubmission {
+            run_id: run_id.clone(),
+            prompt,
+        });
+    }
     let start = entries
         .iter()
         .rposition(|entry| matches!(entry.kind, Kind::Turn(_)))
         .map_or(0, |index| index + 1);
-    let mut interrupted_prompt: Option<String> = None;
     let mut pending_calls: Vec<String> = Vec::new();
     let mut partial = false;
     for entry in &entries[start..] {
         match &entry.kind {
             Kind::Message(message) => match message.role {
-                Role::Operator => {
-                    if interrupted_prompt.is_none() {
-                        interrupted_prompt = Some(message.text.clone());
-                    }
-                }
+                Role::Operator => {}
                 Role::Assistant => {}
                 Role::Tool { .. } => {
                     if let Some(ahi_durable::StoredToolPayload::Result { call_id, .. }) =
@@ -293,10 +329,6 @@ fn unfinished_from(entries: &[Entry]) -> Vec<UnfinishedTurn> {
             Kind::TextCheckpoint { .. } => partial = true,
             _ => {}
         }
-    }
-    let mut unfinished = Vec::new();
-    if let Some(prompt) = interrupted_prompt {
-        unfinished.push(UnfinishedTurn::InterruptedSubmission { prompt });
     }
     unfinished.extend(
         pending_calls
@@ -362,7 +394,8 @@ mod tests {
         assert_eq!(
             reopened.resume(),
             vec![UnfinishedTurn::InterruptedSubmission {
-                prompt: "same prompt".into()
+                run_id: "job-1".into(),
+                prompt: "same prompt".into(),
             }]
         );
         let retried = reopened.submit("same prompt", "job-1").expect("resubmit");
@@ -400,13 +433,33 @@ mod tests {
             reopened.resume(),
             vec![
                 UnfinishedTurn::InterruptedSubmission {
-                    prompt: "run it".into()
+                    run_id: "job-2".into(),
+                    prompt: "run it".into(),
                 },
                 UnfinishedTurn::InterruptedToolCall {
-                    call_id: "c1".into()
+                    call_id: "c1".into(),
                 },
             ]
         );
+    }
+
+    #[test]
+    fn a_distinct_retried_submission_is_a_new_submission() {
+        let mut runtime = open_runtime("runtime-distinct");
+        runtime.submit("first", "job-a").expect("submit a");
+        runtime.settle(Status::Ok, "one").expect("settle a");
+        let second = runtime.submit("first", "job-b").expect("submit b");
+        assert!(
+            !second.adopted,
+            "a new run id is a new submission, even for the same prompt"
+        );
+        let prompts = runtime
+            .view()
+            .transcript
+            .iter()
+            .filter(|item| matches!(item, TranscriptItem::Operator { .. }))
+            .count();
+        assert_eq!(prompts, 2);
     }
 
     #[test]
