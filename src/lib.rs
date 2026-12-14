@@ -19,6 +19,7 @@ pub(crate) mod execution;
 pub mod harness;
 pub(crate) mod osc7501;
 pub mod precommit;
+pub mod runtime;
 pub(crate) mod sandbox;
 pub(crate) mod serve;
 pub(crate) mod service;
