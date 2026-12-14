@@ -41,6 +41,8 @@ use ahi_durable::Ledger;
 
 /// Events a subscriber keeps for a session.
 const SUBSCRIBER_CAPACITY: usize = 256;
+/// Maximum concurrent non-terminal local child workers per parent session.
+const MAX_CONCURRENT_CHILDREN: usize = 4;
 /// How long `shutdown` waits for cancelled turns to close.
 pub(crate) const GRACE: Duration = Duration::from_secs(5);
 /// After a cancel, how long a turn waits for the engine's last word before
@@ -347,6 +349,7 @@ struct OpenTurn {
 struct PendingAsk {
     reply: ApprovalReply,
     calls: usize,
+    calls_json: Vec<Value>,
     since: Instant,
 }
 
@@ -454,6 +457,117 @@ impl Service {
                 })),
         );
         Ok(header)
+    }
+
+    fn create_child_session(
+        &self,
+        cwd: &Path,
+        selection: &Selection,
+        thinking: &str,
+        lineage: crate::session::ChildLineage,
+    ) -> ServiceResult<Header> {
+        let header = crate::session::new_child_header(
+            &cwd.display().to_string(),
+            &selection.gateway,
+            &selection.model,
+            thinking,
+            lineage,
+        );
+        let session = self.inner.store.create(header.clone())?;
+        lock(&self.inner.lives).insert(
+            header.id.clone(),
+            Arc::new(Mutex::new(Live::new(Recorder::resumed(
+                session,
+                crate::agent::Origin::Serve,
+            )))),
+        );
+        Ok(header)
+    }
+
+    /// Folded child-task records for `id` in first-seen order.
+    pub(crate) fn session_tasks(&self, id: &str) -> ServiceResult<Vec<Value>> {
+        if let Some(live) = self.existing_live(id) {
+            let live = lock(&live);
+            return Ok(live
+                .session()
+                .child_tasks()
+                .into_iter()
+                .map(child_task_json)
+                .collect());
+        }
+        let session = self.inner.store.open(id)?;
+        Ok(session
+            .child_tasks()
+            .into_iter()
+            .map(child_task_json)
+            .collect())
+    }
+
+    /// Explicitly cancel a delegated child task on `parent_id`, matching by
+    /// `task_id`, `child_session`, or newest active `label`. Records
+    /// `cancel_requested` durably before requesting child turn cancellation.
+    pub(crate) fn cancel_task(&self, parent_id: &str, selector: &str) -> ServiceResult<Value> {
+        let live_arc = self.live(parent_id)?;
+        let target = {
+            let live = lock(&live_arc);
+            let tasks = live.session().child_tasks();
+            tasks
+                .iter()
+                .copied()
+                .find(|t| t.task_id == selector || t.child_session == selector)
+                .or_else(|| {
+                    tasks
+                        .iter()
+                        .rev()
+                        .copied()
+                        .find(|t| !t.status.is_terminal() && t.label == selector)
+                })
+                .or_else(|| tasks.iter().rev().copied().find(|t| t.label == selector))
+                .cloned()
+        }
+        .ok_or_else(|| {
+            ServiceError::new(
+                "not_found",
+                format!("no worker task `{selector}` on session {parent_id}"),
+            )
+        })?;
+        if target.status.is_terminal() {
+            return Ok(json!({
+                "task_id": target.task_id,
+                "child_session": target.child_session,
+                "status": target.status.as_str(),
+                "already_terminal": true,
+            }));
+        }
+        let Some(child_run) = target.child_run.clone() else {
+            return Err(ServiceError::new(
+                "conflict",
+                format!(
+                    "worker task `{}` has no acknowledged run id to cancel",
+                    target.task_id
+                ),
+            ));
+        };
+        let mut cancel_req = target.clone();
+        cancel_req.status = crate::session::ChildTaskStatus::CancelRequested;
+        {
+            let mut live = lock(&live_arc);
+            live.recorder.child_task(cancel_req);
+            live.fan_out_fresh(parent_id);
+        }
+        match self.cancel(&target.child_session, &child_run) {
+            Ok(()) => {}
+            Err(err) if err.kind == "not_found" => {
+                // Child completion raced with cancel; watcher settles terminal status.
+            }
+            Err(err) => return Err(err),
+        }
+        Ok(json!({
+            "task_id": target.task_id,
+            "child_session": target.child_session,
+            "child_run": child_run,
+            "status": "cancel_requested",
+        }))
     }
 
     pub(crate) fn list_sessions(&self) -> ServiceResult<Vec<Value>> {
@@ -564,6 +678,51 @@ impl Service {
         Ok(receiver)
     }
 
+    /// Atomically attach to an active turn on `id` without gaps or duplicate entries.
+    ///
+    /// While holding the session lock, captures `snapshot_tip` and `active_parent`,
+    /// replays any in-progress assistant text segment and pending approval requests
+    /// directly onto the new subscriber's channel, and registers the subscriber so all
+    /// subsequent events (`seq > snapshot_tip`, live deltas, tool calls, asks, turn
+    /// completion) arrive strictly after the returned snapshot boundary.
+    pub(crate) fn subscribe_attach(
+        &self,
+        id: &str,
+        run_id: &str,
+    ) -> ServiceResult<(Receiver<Event>, Value)> {
+        let live = self.live(id)?;
+        let mut live = lock(&live);
+        let (sender, receiver) = mpsc::sync_channel(SUBSCRIBER_CAPACITY);
+        let snapshot_tip = live.session().tip().unwrap_or(0);
+        let active_parent = live.session().active_parent();
+        let open = live.turn.is_run_open(run_id);
+        if open {
+            send_text_chunks(&sender, id, run_id, live.recorder.current_segment());
+            if let Some(asks) = live.turn.asks() {
+                let mut ordered: Vec<(&String, &PendingAsk)> = asks.iter().collect();
+                ordered.sort_by_key(|(a, _)| *a);
+                for (ask_id, ask) in ordered {
+                    let _ = sender.try_send(Event::Ask {
+                        session: id.to_string(),
+                        run_id: run_id.to_string(),
+                        ask_id: ask_id.clone(),
+                        calls: ask.calls_json.clone(),
+                    });
+                }
+            }
+        }
+        live.subscribers.push(sender);
+        Ok((
+            receiver,
+            json!({
+                "attached": true,
+                "open": open,
+                "snapshot_tip": snapshot_tip,
+                "active_parent": active_parent,
+            }),
+        ))
+    }
+
     /// Change the session's model or thinking level between turns.
     pub(crate) fn settings(
         &self,
@@ -602,6 +761,15 @@ impl Service {
     /// record. The turn runs on its own thread; follow it with `subscribe`
     /// or poll `turn`.
     pub(crate) fn submit(&self, id: &str, request: TurnRequest) -> ServiceResult<Submitted> {
+        self.submit_inner(id, request, None)
+    }
+
+    fn submit_inner(
+        &self,
+        id: &str,
+        request: TurnRequest,
+        policy_override: Option<crate::tool_policy::ActionPolicy>,
+    ) -> ServiceResult<Submitted> {
         let live_arc = self.live(id)?;
         let mut live = lock(&live_arc);
         let digest = crate::session::sha256_hex(request.prompt.as_bytes());
@@ -728,18 +896,40 @@ impl Service {
             .run_id
             .clone()
             .unwrap_or_else(crate::session::run_id);
-        let policy =
-            crate::tool_policy::resolve_policy(&workdir, request.tools.as_deref(), &request.mode)
-                .map_err(|e| ServiceError::new("policy", e.to_string()))?;
-        let backend = HttpBackend::new(self.inner.state.clone())
-            .with_frozen_policy(policy)
+        let policy = match policy_override {
+            Some(policy) => policy,
+            None => crate::tool_policy::resolve_policy(
+                &workdir,
+                request.tools.as_deref(),
+                &request.mode,
+            )
+            .map_err(|e| ServiceError::new("policy", e.to_string()))?,
+        };
+        let mut backend = HttpBackend::new(self.inner.state.clone())
+            .with_frozen_policy(policy.clone())
             .with_scratch(live.scratch.clone())
-            .in_workspace(workdir)
+            .in_workspace(workdir.clone())
             .with_actions(request.tools.clone())
             .with_caller(Caller {
                 origin: request.origin,
                 run_id: Some(run_id.clone()),
             });
+        if request.origin != crate::agent::Origin::Delegate {
+            backend = backend.with_local_delegator(Arc::new(ServiceLocalDelegator {
+                service: self.clone(),
+                parent_session: id.to_string(),
+                parent_run: run_id.clone(),
+                parent_mode: request.mode.clone(),
+                parent_policy: policy,
+                parent_selection: Selection {
+                    gateway: settings.gateway.clone(),
+                    model: settings.model.clone(),
+                },
+                parent_thinking: thinking.as_str().to_string(),
+                workdir,
+                actions: request.tools.clone(),
+            }));
+        }
         let deadline = request
             .timeout
             .map(|timeout| self.inner.clock.now() + timeout);
@@ -748,6 +938,10 @@ impl Service {
             None => backend,
         };
         let backend = Arc::new(Mutex::new(backend));
+        // Persist the operator prompt before returning `Running` so any client
+        // attaching immediately sees the prompt on disk at `<= snapshot_tip`.
+        live.recorder.begin_turn_as(run_id.clone(), &request.prompt);
+        live.fan_out_fresh(id);
         live.turn.start(OpenTurn {
             run_id: run_id.clone(),
             backend: Arc::clone(&backend),
@@ -981,15 +1175,12 @@ impl Turn {
     fn drive(self) {
         let _ = &self.service;
         let receiver = {
-            let mut live = lock(&self.live);
+            let live = lock(&self.live);
             let mut messages = crate::session::active_messages(live.session(), None);
             messages.push(ChatMessage::new(
                 TranscriptRole::Operator,
                 self.request.prompt.clone(),
             ));
-            live.recorder
-                .begin_turn_as(self.run_id.clone(), &self.request.prompt);
-            live.fan_out_fresh(&self.session);
             lock(&self.backend).submit(ChatRequest {
                 mode: self.request.mode.clone(),
                 skills: self.request.skills.clone(),
@@ -1173,7 +1364,7 @@ impl Turn {
                 } else {
                     let ask_id = format!("{}-{}", self.run_id, request.batch);
                     let count = request.calls.len();
-                    let calls = request
+                    let calls: Vec<Value> = request
                         .calls
                         .iter()
                         .map(|call| {
@@ -1190,6 +1381,7 @@ impl Turn {
                         PendingAsk {
                             reply: request.reply,
                             calls: count,
+                            calls_json: calls.clone(),
                             since: self.service.clock.now(),
                         },
                     ) {
@@ -1364,6 +1556,273 @@ pub(crate) fn error_kind_name(kind: ErrorKind) -> &'static str {
     }
 }
 
+struct ServiceLocalDelegator {
+    service: Service,
+    parent_session: String,
+    parent_run: String,
+    parent_mode: crate::tool_policy::ExecutionMode,
+    parent_policy: crate::tool_policy::ActionPolicy,
+    parent_selection: Selection,
+    parent_thinking: String,
+    workdir: PathBuf,
+    actions: Option<PathBuf>,
+}
+
+impl crate::tools::delegate::LocalDelegator for ServiceLocalDelegator {
+    fn spawn(
+        &self,
+        worker: &str,
+        prompt: &str,
+        task: Option<&str>,
+        timeout_secs: u64,
+    ) -> Result<crate::tools::delegate::Outcome, &'static str> {
+        let started = Instant::now();
+        let parent_live = self
+            .service
+            .live(&self.parent_session)
+            .map_err(|_| "cannot open parent session for worker delegation")?;
+        {
+            let parent = lock(&parent_live);
+            let active_children = parent
+                .session()
+                .child_tasks()
+                .into_iter()
+                .filter(|t| !t.status.is_terminal())
+                .count();
+            if active_children >= MAX_CONCURRENT_CHILDREN {
+                return Err("maximum concurrent worker tasks reached for this session; wait for one to finish or cancel it");
+            }
+        }
+        let child_session = match task {
+            Some(existing) => {
+                if !crate::session::valid_id(existing) {
+                    return Err("task is a session id from an earlier delegate result");
+                }
+                let child_header = self
+                    .service
+                    .inner
+                    .store
+                    .open(existing)
+                    .map_err(|_| "unknown worker task session id")?
+                    .header()
+                    .clone();
+                let owned = child_header
+                    .lineage
+                    .as_ref()
+                    .is_some_and(|l| l.parent_session == self.parent_session);
+                if !owned {
+                    return Err("worker task does not belong to this parent session");
+                }
+                existing.to_string()
+            }
+            None => {
+                self.service
+                    .create_child_session(
+                        &self.workdir,
+                        &self.parent_selection,
+                        &self.parent_thinking,
+                        crate::session::ChildLineage {
+                            parent_session: self.parent_session.clone(),
+                            parent_run: Some(self.parent_run.clone()),
+                            label: Some(worker.to_string()),
+                        },
+                    )
+                    .map_err(|_| "cannot create durable worker session")?
+                    .id
+            }
+        };
+
+        let task_id = crate::session::run_id();
+        let child_run = crate::session::run_id();
+        let summary = truncate_summary(prompt);
+        let child_events = self
+            .service
+            .subscribe(&child_session, 0)
+            .map_err(|_| "cannot subscribe to worker session")?;
+
+        let mut record = crate::session::ChildTask {
+            task_id: task_id.clone(),
+            label: worker.to_string(),
+            summary,
+            child_session: child_session.clone(),
+            child_run: None,
+            connector: None,
+            status: crate::session::ChildTaskStatus::Submitted,
+            effects: None,
+            detail: None,
+        };
+        {
+            let mut parent = lock(&parent_live);
+            parent.recorder.child_task(record.clone());
+            parent.fan_out_fresh(&self.parent_session);
+        }
+
+        // Narrow policy strictly: never inherit Full Access, never allow recursive delegation.
+        let child_mode = match &self.parent_mode {
+            crate::tool_policy::ExecutionMode::FullAccess => {
+                crate::tool_policy::ExecutionMode::ReadWrite
+            }
+            other => other.clone(),
+        };
+        let mut child_policy = self.parent_policy.clone();
+        child_policy
+            .rules
+            .retain(|rule| rule.action != crate::tool_policy::ActionKind::Delegate);
+        child_policy.named.clear();
+
+        let child_request = TurnRequest {
+            mode: child_mode,
+            prompt: prompt.to_string(),
+            skills: Vec::new(),
+            run_id: Some(child_run.clone()),
+            prompt_sha256: None,
+            workdir: Some(self.workdir.clone()),
+            tools: self.actions.clone(),
+            timeout: Some(Duration::from_secs(timeout_secs)),
+            thinking: Some(self.parent_thinking.clone()),
+            unattended: true,
+            origin: crate::agent::Origin::Delegate,
+            client: format!("ahi subagent ({})", self.parent_session),
+        };
+        match self
+            .service
+            .submit_inner(&child_session, child_request, Some(child_policy))
+        {
+            Ok(Submitted::Running { run_id }) => {
+                record.child_run = Some(run_id.clone());
+                record.status = crate::session::ChildTaskStatus::Running;
+                {
+                    let mut parent = lock(&parent_live);
+                    parent.recorder.child_task(record.clone());
+                    parent.fan_out_fresh(&self.parent_session);
+                }
+                let service = self.service.clone();
+                let parent_session = self.parent_session.clone();
+                let watch_run = run_id.clone();
+                std::thread::spawn(move || {
+                    watch_child_turn(service, parent_session, watch_run, record, child_events);
+                });
+                let content = crate::tools::delegate::format_local_started(
+                    &task_id,
+                    worker,
+                    &child_session,
+                    &run_id,
+                );
+                Ok(crate::tools::delegate::Outcome {
+                    content,
+                    report: crate::tools::delegate::DelegationReport {
+                        via: vec!["local".into()],
+                        worker: worker.to_string(),
+                        session: child_session,
+                        run_id,
+                        status: "running".into(),
+                        effects: "unknown".into(),
+                        duration_ms: started.elapsed().as_millis(),
+                    },
+                })
+            }
+            Ok(Submitted::Replayed(_)) => Err("unexpected replayed run id for worker task"),
+            Err(err) => {
+                record.status = crate::session::ChildTaskStatus::Failed;
+                record.detail = Some(err.message);
+                {
+                    let mut parent = lock(&parent_live);
+                    parent.recorder.child_task(record);
+                    parent.fan_out_fresh(&self.parent_session);
+                }
+                Err("cannot start local worker turn; check session logs or wait for an active run to finish")
+            }
+        }
+    }
+}
+
+/// Event-driven watcher thread for one in-process detached child turn.
+/// Blocks on `child_events.recv()` (zero polling) and writes the terminal
+/// `Kind::ChildTask` record back to the parent session.
+fn watch_child_turn(
+    service: Service,
+    parent_session: String,
+    child_run: String,
+    mut record: crate::session::ChildTask,
+    child_events: Receiver<Event>,
+) {
+    loop {
+        match child_events.recv() {
+            Ok(Event::Turn {
+                run_id,
+                status,
+                result,
+                ..
+            }) if run_id == child_run => {
+                record.status = match status {
+                    Status::Ok => crate::session::ChildTaskStatus::Ok,
+                    Status::Failed => crate::session::ChildTaskStatus::Failed,
+                    Status::Cancelled => crate::session::ChildTaskStatus::Cancelled,
+                    Status::Timeout => crate::session::ChildTaskStatus::Timeout,
+                };
+                record.effects = result["effects"].as_str().map(str::to_string);
+                record.detail = match status {
+                    Status::Ok => result["text"]
+                        .as_str()
+                        .map(truncate_summary)
+                        .filter(|s| !s.is_empty()),
+                    Status::Failed => result["error"]["message"].as_str().map(truncate_summary),
+                    Status::Cancelled | Status::Timeout => None,
+                };
+                break;
+            }
+            Ok(_) => {}
+            Err(_) => {
+                record.status = crate::session::ChildTaskStatus::Disconnected;
+                break;
+            }
+        }
+    }
+    if let Ok(parent_live) = service.live(&parent_session) {
+        let mut parent = lock(&parent_live);
+        parent.recorder.child_task(record);
+        parent.fan_out_fresh(&parent_session);
+    }
+}
+
+fn truncate_summary(text: &str) -> String {
+    let line = text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or_default();
+    let mut out = String::new();
+    for ch in line.chars().take(120) {
+        out.push(ch);
+    }
+    if line.chars().count() > 120 {
+        out.push('…');
+    }
+    out
+}
+
+fn child_task_json(task: &crate::session::ChildTask) -> Value {
+    let mut object = serde_json::Map::new();
+    object.insert("task_id".into(), json!(task.task_id));
+    object.insert("label".into(), json!(task.label));
+    object.insert("summary".into(), json!(task.summary));
+    object.insert("child_session".into(), json!(task.child_session));
+    if let Some(child_run) = &task.child_run {
+        object.insert("child_run".into(), json!(child_run));
+    }
+    if let Some(connector) = &task.connector {
+        object.insert("connector".into(), json!(connector));
+    }
+    object.insert("status".into(), json!(task.status.as_str()));
+    if let Some(effects) = &task.effects {
+        object.insert("effects".into(), json!(effects));
+    }
+    if let Some(detail) = &task.detail {
+        object.insert("detail".into(), json!(detail));
+    }
+    Value::Object(object)
+}
+
 /// Cut `text` at `TEXT_CAP` on a character boundary. Returns whether it was cut.
 fn cap(text: &mut String) -> bool {
     if text.len() <= TEXT_CAP {
@@ -1375,6 +1834,29 @@ fn cap(text: &mut String) -> bool {
     }
     text.truncate(cut);
     true
+}
+
+/// Replay `text` to an attaching subscriber in UTF-8 chunks bounded by `TEXT_CAP`
+/// so every wire frame stays well below `wire::MAX_LINE`.
+fn send_text_chunks(sender: &SyncSender<Event>, session: &str, run_id: &str, mut text: &str) {
+    while !text.is_empty() {
+        let mut end = text.len().min(TEXT_CAP);
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        let (chunk, rest) = text.split_at(end);
+        if sender
+            .try_send(Event::Text {
+                session: session.to_string(),
+                run_id: run_id.to_string(),
+                delta: chunk.to_string(),
+            })
+            .is_err()
+        {
+            break;
+        }
+        text = rest;
+    }
 }
 
 /// A poisoned lock means a turn thread panicked while holding it; the data
@@ -1414,6 +1896,7 @@ mod tests {
                 PendingAsk {
                     reply: ApprovalReply::new(0, reply),
                     calls: 2,
+                    calls_json: Vec::new(),
                     since: Instant::now(),
                 },
             ));
@@ -1649,6 +2132,7 @@ mod tests {
                                 PendingAsk {
                                     reply: ApprovalReply::new(0, tx),
                                     calls,
+                                    calls_json: Vec::new(),
                                     since: Instant::now(),
                                 },
                             );
@@ -1833,5 +2317,83 @@ mod tests {
                 Ok(())
             })
             .unwrap();
+    }
+
+    #[test]
+    fn subscribe_attach_replays_live_segment_and_pending_asks_and_reports_closed_turn() {
+        let dir = crate::fixture_directory::create_unique_fixture_directory("svc-attach");
+        let state = Directories::single_root(dir.clone());
+        let service = Service::open(&state);
+        let header = service
+            .create_session(Some(&dir), Some("g"), Some("m"), "off")
+            .unwrap();
+        let live = service.live(&header.id).unwrap();
+        let (reply_tx, _reply_rx) = mpsc::channel();
+        {
+            let mut live = lock(&live);
+            live.recorder.begin_turn_as("r1".into(), "check status");
+            live.recorder.text("halfway through");
+            live.turn.start(OpenTurn {
+                run_id: "r1".into(),
+                backend: Arc::new(Mutex::new(HttpBackend::new(state.clone()))),
+            });
+            assert!(live.turn.insert_ask(
+                "r1-0".into(),
+                PendingAsk {
+                    reply: ApprovalReply::new(0, reply_tx),
+                    calls: 1,
+                    calls_json: vec![json!({
+                        "call_id": "c1",
+                        "tool": "run_command",
+                        "target": ".",
+                        "detail": "cargo test"
+                    })],
+                    since: Instant::now(),
+                },
+            ));
+        }
+
+        let (rx, reply) = service.subscribe_attach(&header.id, "r1").unwrap();
+        assert_eq!(reply["attached"], json!(true));
+        assert_eq!(reply["open"], json!(true));
+        assert_eq!(reply["snapshot_tip"], json!(1));
+        assert!(reply["active_parent"].is_null());
+
+        match rx.recv_timeout(Duration::from_secs(1)).unwrap() {
+            Event::Text {
+                session,
+                run_id,
+                delta,
+            } => {
+                assert_eq!(session, header.id);
+                assert_eq!(run_id, "r1");
+                assert_eq!(delta, "halfway through");
+            }
+            other => panic!("expected replayed Event::Text, got {other:?}"),
+        }
+        match rx.recv_timeout(Duration::from_secs(1)).unwrap() {
+            Event::Ask {
+                session,
+                run_id,
+                ask_id,
+                calls,
+            } => {
+                assert_eq!(session, header.id);
+                assert_eq!(run_id, "r1");
+                assert_eq!(ask_id, "r1-0");
+                assert_eq!(calls.len(), 1);
+                assert_eq!(calls[0]["tool"], json!("run_command"));
+            }
+            other => panic!("expected replayed Event::Ask, got {other:?}"),
+        }
+
+        // Once the turn closes, subscribe_attach reports open=false without stale replays.
+        close_panicked(&live, &header.id, "r1", &[]);
+        let (rx2, reply2) = service.subscribe_attach(&header.id, "r1").unwrap();
+        assert_eq!(reply2["attached"], json!(true));
+        assert_eq!(reply2["open"], json!(false));
+        assert!(rx2.try_recv().is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

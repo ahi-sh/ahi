@@ -12,8 +12,9 @@ pub(crate) mod recorder;
 mod store;
 
 pub use ahi_durable::{
-    valid_id, valid_run_id, Entry, Header, HeldSession, Kind, ReadSession, Role, Settings, Status,
-    Store, StoreError, StoredMessage, StoredToolCall, StoredToolPayload, Turn, SCHEMA,
+    valid_id, valid_run_id, ChildLineage, ChildTask, ChildTaskStatus, Entry, Header, HeldSession,
+    Kind, ReadSession, Role, Settings, Status, Store, StoreError, StoredMessage, StoredToolCall,
+    StoredToolPayload, Turn, SCHEMA,
 };
 #[cfg(test)]
 pub use ahi_durable::{Summary, SESSION_BUDGET};
@@ -37,7 +38,21 @@ pub fn new_header(cwd: &str, gateway: &str, model: &str, thinking: &str) -> Head
         thinking: thinking.to_string(),
         ahi_version: crate::VERSION.to_string(),
         schema: SCHEMA,
+        lineage: None,
     }
+}
+
+/// Construct a child sub-agent session header linked back to its parent session.
+pub fn new_child_header(
+    cwd: &str,
+    gateway: &str,
+    model: &str,
+    thinking: &str,
+    lineage: ChildLineage,
+) -> Header {
+    let mut header = new_header(cwd, gateway, model, thinking);
+    header.lineage = Some(lineage);
+    header
 }
 
 /// Open the durable session store under `<state>/sessions`.
@@ -60,7 +75,8 @@ pub(crate) fn stored_to_chat(message: &StoredMessage, protocol: Option<Protocol>
     ChatMessage::from_stored(message, protocol)
 }
 
-/// Renderable transcript messages (active path interleaved with model switches).
+/// Renderable transcript messages (active path interleaved with model switches
+/// and folded child-task cards).
 pub(crate) fn display_messages(session: &ReadSession) -> Vec<ChatMessage> {
     session
         .display_entries()
@@ -68,9 +84,38 @@ pub(crate) fn display_messages(session: &ReadSession) -> Vec<ChatMessage> {
         .filter_map(|entry| match &entry.kind {
             Kind::Message(m) => Some(stored_to_chat(m, None)),
             Kind::ModelChange { gateway, model } => Some(ChatMessage::model_change(gateway, model)),
+            Kind::ChildTask(task) => Some(ChatMessage::new(
+                crate::agent::message::TranscriptRole::Notice,
+                format_child_task(task),
+            )),
             _ => None,
         })
         .collect()
+}
+
+/// Compact one-line summary of a durable [`ChildTask`] for parent transcripts.
+pub(crate) fn format_child_task(task: &ChildTask) -> String {
+    let mut line = format!(
+        "worker [{}] {} — session {}",
+        task.label,
+        task.status.as_str(),
+        task.child_session
+    );
+    if let Some(run_id) = &task.child_run {
+        line.push_str(&format!(" (run {run_id})"));
+    }
+    if let Some(effects) = &task.effects {
+        line.push_str(&format!(" · effects: {effects}"));
+    }
+    if !task.summary.is_empty() {
+        line.push_str(&format!(" · {}", task.summary));
+    }
+    if let Some(detail) = &task.detail {
+        if !detail.is_empty() {
+            line.push_str(&format!(" ({detail})"));
+        }
+    }
+    line
 }
 
 /// Active-branch conversation messages ready for inference under `protocol`.

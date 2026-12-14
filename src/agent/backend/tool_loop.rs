@@ -35,6 +35,7 @@ static NEXT_BATCH: AtomicU64 = AtomicU64::new(1);
 pub(super) struct TurnContext {
     pub(super) frozen: Option<ActionPolicy>,
     pub(super) scratch: crate::tools::Scratch,
+    pub(super) local_delegator: Option<Arc<dyn crate::tools::delegate::LocalDelegator>>,
     pub(super) mode: crate::tool_policy::ExecutionMode,
     pub(super) caller: Caller,
     /// The turn's deadline: no call starts past it and a command's own
@@ -106,6 +107,7 @@ impl ToolRuntime {
         }
         let mut workspace = Workspace::open(paths.directory, state)?;
         workspace.scratch = turn.scratch.clone();
+        workspace.local_delegator = turn.local_delegator.clone();
         // Only the explicitly confirmed built-in mode unlocks host paths;
         // a workspace policy cannot name it and trust never implies it.
         if turn.mode.host_paths() {

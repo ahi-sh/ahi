@@ -13,6 +13,7 @@ pub(in crate::tools) struct OpenedRead {
 pub(crate) struct Workspace {
     pub(crate) scratch: crate::tools::Scratch,
     pub(crate) checkpoints: crate::tools::CheckpointStore,
+    pub(crate) local_delegator: Option<std::sync::Arc<dyn crate::tools::delegate::LocalDelegator>>,
     pub(crate) parallelism: usize,
     pub(in crate::tools) cache: PathBuf,
     root: PathBuf,
@@ -51,6 +52,7 @@ impl Workspace {
         Ok(Self {
             scratch: Default::default(),
             checkpoints: Default::default(),
+            local_delegator: None,
             parallelism: std::thread::available_parallelism().map_or(1, |count| count.get()),
             cache: state.cache.clone(),
             host_paths: false,
@@ -103,6 +105,7 @@ impl Workspace {
                 excluded: self.excluded.clone(),
                 scratch: self.scratch.clone(),
                 checkpoints: self.checkpoints.clone(),
+                local_delegator: self.local_delegator.clone(),
                 parallelism: self.parallelism,
                 cache: self.cache.clone(),
             }))

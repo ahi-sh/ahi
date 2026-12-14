@@ -1537,8 +1537,14 @@ pub(super) fn execute(
             task,
             timeout_secs,
         } => {
-            let outcome =
-                delegate::run(&worker[0], prompt, task.as_deref(), *timeout_secs, cancel)?;
+            let outcome = delegate::run_with_local(
+                workspace.local_delegator.as_deref(),
+                &worker[0],
+                prompt,
+                task.as_deref(),
+                *timeout_secs,
+                cancel,
+            )?;
             Ok(Executed {
                 content: outcome.content,
                 detail: None,
