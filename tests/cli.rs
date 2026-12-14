@@ -399,6 +399,35 @@ fn invalid_appearance_configuration_fails_before_starting_the_tui() {
 }
 
 #[test]
+fn tui_standalone_is_the_quiet_default_and_the_flag_is_deprecated() {
+    let dir = fixture();
+    write(
+        &dir.join("models.json"),
+        br#"{"providers":{"lab":{"baseUrl":"http://127.0.0.1:9/v1","api":"openai-completions","apiKey":"$LAB_API_KEY","models":[{"id":"qwen-3.5"}]}}}"#,
+    );
+    let args = ["--state-dir", dir.to_str().unwrap(), "tui"];
+    let default = ahi().args(args).output().unwrap();
+    assert_eq!(
+        default.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&default.stderr)
+    );
+    assert!(
+        default.stderr.is_empty(),
+        "the default standalone path must not warn: {}",
+        String::from_utf8_lossy(&default.stderr)
+    );
+    let deprecated = ahi().args(args).arg("--standalone").output().unwrap();
+    assert_eq!(deprecated.status.code(), Some(0));
+    let warning = String::from_utf8_lossy(&deprecated.stderr);
+    assert!(warning.contains("--standalone"), "{warning}");
+    assert!(warning.contains("deprecated"), "{warning}");
+    assert_eq!(default.stdout, deprecated.stdout);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn root_session_rejects_a_subcommand() {
     for subcommand in ["doctor", "tui"] {
         let output = ahi()

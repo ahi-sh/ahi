@@ -50,7 +50,8 @@ impl Reporter {
             dirs.cache.to_str()?,
         ]);
         match engine {
-            Engine::Standalone { record: true } => args.push("--standalone"),
+            // Standalone is the default; nothing to pass.
+            Engine::Standalone { record: true } => {}
             Engine::Standalone { record: false } => return None,
             Engine::Service(client) => args.extend(["--socket", client.socket()?.to_str()?]),
         }

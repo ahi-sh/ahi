@@ -55,7 +55,7 @@ pub(crate) fn version(
 #[cfg(not(unix))]
 pub fn ensure_running(_state: &Directories, _socket: Option<&Path>) -> Result<PathBuf> {
     Err(Error::new(
-        "ahi serve needs a Unix socket; on this platform run `ahi tui --standalone`",
+        "ahi serve needs a Unix socket; on this platform the chat runs standalone by default, and `ahi tui --via` reaches a server elsewhere",
     ))
 }
 

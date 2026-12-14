@@ -148,11 +148,18 @@ enum Command {
         /// Continue a recorded session by id (see `ahi session list`) instead of opening the picker.
         #[arg(long = "session", visible_alias = "resume", value_name = "ID")]
         resume: Option<String>,
-        /// Do not record this chat as a session (standalone only; the server always records).
+        /// Do not record this chat as a session (no effect with --serve,
+        /// --socket, or --via; the service always records).
         #[arg(long)]
         no_history: bool,
-        /// Run turns in this process instead of through `ahi serve`.
+        /// Route turns through the session service on --socket (or the
+        /// default socket), started when none answers. The default is
+        /// standalone: turns run in this process over the durable store.
         #[arg(long)]
+        serve: bool,
+        /// Deprecated: standalone is now the default; this flag does nothing
+        /// and will be removed.
+        #[arg(long, hide = true)]
         standalone: bool,
         /// The server's socket instead of the default; started there when none answers.
         #[arg(long, value_name = "PATH")]
@@ -492,10 +499,19 @@ pub fn run() -> ExitCode {
         tools: None,
         resume: cli.session.clone(),
         no_history: false,
+        serve: false,
         standalone: false,
         socket: None,
         via: None,
     });
+    if let Command::Tui {
+        standalone: true, ..
+    } = &command
+    {
+        eprintln!(
+            "warning: --standalone is now the default; the flag is deprecated and will be removed"
+        );
+    }
     precommit::warn_deprecated(&command);
     match &command {
         Command::Version(args) => {
@@ -536,7 +552,8 @@ pub fn run() -> ExitCode {
             tools,
             resume,
             no_history,
-            standalone,
+            serve,
+            standalone: _,
             socket,
             via,
         } => tui(
@@ -545,7 +562,7 @@ pub fn run() -> ExitCode {
             tools.as_deref(),
             resume.as_deref(),
             !no_history,
-            *standalone,
+            *serve,
             socket.as_deref(),
             via.as_deref(),
         ),
@@ -795,7 +812,7 @@ fn tui(
     actions: Option<&std::path::Path>,
     resume: Option<&str>,
     record: bool,
-    standalone: bool,
+    serve: bool,
     socket: Option<&std::path::Path>,
     via: Option<&str>,
 ) -> ExitCode {
@@ -806,9 +823,7 @@ fn tui(
             return ExitCode::from(1);
         }
     };
-    match crate::tui::run(
-        &state, refresh, actions, resume, record, standalone, socket, via,
-    ) {
+    match crate::tui::run(&state, refresh, actions, resume, record, serve, socket, via) {
         Ok(output) => {
             if !output.text.is_empty() {
                 println!("{}", output.text);

@@ -38,10 +38,12 @@ pub struct RunOutput {
 /// `resume` names a stored session to continue instead of opening the
 /// picker; `record` is false for `--no-history`.
 ///
-/// Unless `standalone`, the chat runs its turns through the session
-/// service: the server on `socket` (or the default socket), started when
-/// none answers. `record` is false for `--no-history` and applies to the
-/// standalone engine only; the service always records.
+/// Standalone is the default: the chat runs and records turns in this
+/// process over the durable store. `serve` (from `--serve`, `--socket`, or
+/// `--via`) routes turns through the session service instead: the service
+/// holds the session's lock while clients attach, and the record on disk is
+/// the truth either way. `record` is false for `--no-history` and applies
+/// to the standalone engine only; the service always records.
 #[allow(clippy::too_many_arguments)]
 pub fn run(
     state: &Directories,
@@ -49,7 +51,7 @@ pub fn run(
     actions: Option<&Path>,
     resume: Option<&str>,
     record: bool,
-    standalone: bool,
+    serve: bool,
     socket: Option<&Path>,
     via: Option<&str>,
 ) -> Result<RunOutput> {
@@ -79,10 +81,12 @@ pub fn run(
             refresh_failed: !errors.is_empty(),
         });
     }
-    // Check the local daemon before either picker or chat enters raw mode.
-    // Keep this connection: selecting a model must not reconnect or recheck it.
-    let standalone = standalone || (cfg!(not(unix)) && socket.is_none() && via.is_none());
-    let local_client = if !standalone && via.is_none() {
+    // The durable store is the truth; a service is opt-in. `--serve` or an
+    // explicit `--socket` reach (or start) the local daemon; `--via` reaches
+    // a server elsewhere. On a platform without Unix sockets, only `--via`
+    // can serve.
+    let wants_service = serve || socket.is_some() || via.is_some();
+    let local_client = if wants_service && via.is_none() && !(cfg!(not(unix)) && socket.is_none()) {
         let path = crate::serve::ensure_running(state, socket)?;
         let mut client = crate::service::client::Client::listening(state, &path)
             .map_err(|err| Error::new(err.message))?;
@@ -132,7 +136,7 @@ pub fn run(
         };
         let engine = if let Some(client) = local_client {
             chat::Engine::Service(client)
-        } else if let Some(command) = via.filter(|_| !standalone) {
+        } else if let Some(command) = via {
             let argv = crate::service::via::split(command).map_err(Error::new)?;
             let client = crate::service::client::Client::via(&argv)
                 .map_err(|err| Error::new(err.message))?;

@@ -262,6 +262,74 @@ architecture boundary tests pass; published-member script informational.
 Remaining for later slices: TUI default flip (slice 4), multiplayer wire
 (slice 5), fork/compaction/handoff (slice 6, evidence-gated).
 
+### Slice 4 — the TUI default flip
+
+Scope: bare `ahi` runs the chat in-process over the durable store; the
+session service becomes an opt-in embedder. The daemon no longer owns
+truth — it holds the session's lock while clients attach.
+
+CLI change (`src/cli/mod.rs`):
+
+- New `--serve`: route turns through the session service on `--socket` (or
+  the default socket), started when none answers — the old default, now
+  opt-in.
+- `--standalone` kept as a hidden deprecated no-op that warns; it is the
+  default now. Exec keeps its own `--standalone` ("run in this process even
+  when a server is live"), which is a different, still-correct meaning.
+- `--no-history` help reworded: no effect with `--serve`/`--socket`/`--via`.
+
+Engine selection (`src/tui/mod.rs`):
+
+- Service engines are opt-in via `--serve`, `--socket`, or `--via`; the
+  default is `Engine::Standalone`. `--via` is now always honored (it was
+  previously ignored when `--standalone` was passed, which the flip makes
+  unreachable). The non-Unix guard is preserved: without Unix sockets, only
+  `--via` can serve.
+- Follow-up in `program_resume/osc7577.rs`: terminal-resume of a standalone
+  session passes no flag (the default); the record:false case still declines
+  (nothing to resume).
+- `serve.rs` platform error message updated to match the new default.
+
+What deliberately did not change: `ahi serve` itself, the service wire,
+exec's routing, and the record-on-disk behavior — both engines always
+record through `ahi-durable`; the flip changes who initiates turns, never
+where truth lives.
+
+Comparison with Pi Durable's hosting model:
+
+- **Embedder-first — now matched.** Pi Durable's TUI is one embedder over
+  `Harness.open(storage)`; the process is not privileged. After this slice
+  ahi's chat is the same shape: the default path opens the durable store
+  in-process, and `ahi serve` is the optional embedder you choose for
+  remote attach (`--via`) or multi-client scenarios. The old order — daemon
+  as prerequisite, standalone as escape hatch — is inverted exactly as the
+  post describes.
+- **Storage as truth — already matched, now visible.** Both engines wrote
+  the same `ahi-durable` record before this slice; what changed is that the
+  default no longer routes effects through a second process. "One process
+  owns a storage at a time" is enforced identically either way: the
+  standalone chat holds the session's lock, the daemon holds it when
+  serving, and `Store::hold` refuses a second holder.
+- **Who defines the wire — still open (slice 5).** Pi Durable streams
+  committed operations to any client; ahi's service wire remains a fixed
+  protocol, reached only by explicit opt-in now. The multiplayer slice
+  remains the remaining architectural delta.
+- **Where ahi stays stricter.** Pi Durable's restart story reopens storage
+  and calls `resume()`. ahi's default chat records durably and `--session`
+  resumes, but the in-process chat does not yet call the runtime harness's
+  `resume()` classification on startup — that wiring is the follow-up that
+  makes the flip fully equivalent (unfinished work is already classified
+  by `src/runtime` and rendered as the partial-turn notice).
+
+New tests: `tui_standalone_is_the_quiet_default_and_the_flag_is_deprecated`
+(piped `ahi tui` is silent and identical with and without the deprecated
+flag, which warns). Existing TUI CLI tests unchanged and passing.
+
+Verification at close: clippy `--workspace --all-targets --all-features
+--locked -D warnings` clean; fmt clean; workspace tests 40/40 suites;
+rustdoc `-D warnings` clean; doc-links clean; architecture boundary tests
+pass.
+
 ## Invariants this does not touch
 
 - Authorization before effects: model text and tool arguments still never
