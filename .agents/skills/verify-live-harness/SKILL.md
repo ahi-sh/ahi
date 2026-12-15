@@ -43,15 +43,20 @@ Local listeners, Unix sockets, and pseudo-terminals must be permitted. Keep fail
 
 ## Session recording failures
 
-Use this offline check when changing session admission, persistence, or the boundary between a tool request and its execution. Use a release binary built with `cargo build --release --locked --offline --bin ahi`. The host must permit a local HTTP listener. No external model or real user state is needed.
+Use this check after changing session admission, recording, tool execution or provider continuation. It requires a POSIX host with a loopback listener and file size limits. Run from the repository root.
 
-1. Prepare two fresh temporary roots. Give each a disposable home, workspace, policy and state directory. Seed `record-0.txt` with `value-0` and a newline. Allow only a file write to that relative path. Set the default policy to deny.
-2. Use a scripted Chat Completions endpoint on `127.0.0.1` with an OS-assigned port. Configure only that endpoint in the temporary state's `models.json`. The repository's `scripts/eval-core-prompt.py` demonstrates the fixture protocol. Run `ahi --state-dir <state> exec --standalone --format json --model eval/fixture --tools <policy> --workdir <workspace> -p "Change value-0 to changed in record-0.txt."` with the disposable home.
-3. Return one streamed `edit_file` call with `{"path":"record-0.txt","old":"value-0","new":"changed"}`. Answer a second request with terminal text. In the control case, verify changed bytes, a paired call and result, a closed turn and a successful exit.
-4. Repeat in the second root. Immediately before sending the first tool response from the fixture, append one blank line to its single disposable session JSONL file. This changes the length under the writer. Confirm a recording conflict occurred. If the storage format changes, establish an equivalent write failure before interpreting the result.
-5. Compare file bytes, request count, session records, CLI exit status and `recording_error` separately. The proposed contract requires unchanged bytes, one request and a reported failure. A successful exit with a recording warning and a changed file demonstrates the gap. Do not retry the mutation. A fault after dispatch requires a separate check for unknown effects.
+```sh
+cargo build --locked --bin ahi
+uv run --offline --no-project .agents/skills/verify-live-harness/scripts/verify_recording.py --binary target/debug/ahi
+```
 
-Stop the fixture and discard only its temporary roots. A blocked listener or a failed control is inconclusive. This check covers recorded local exec. It gives no evidence about live inference, power loss or interactive display. See the [storage-first runtime audit](../../../docs/STORAGE_FIRST_RUNTIME.md) for baseline results and migration criteria.
+The script runs local exec against a disposable provider. It creates a separate home, state, policy and workspace for each case. It allows only two proposed edits to one fixture file. Check all three outcomes.
+
+- Control completes both edits, records both results, sends two requests and exits 0.
+- A length conflict before dispatch leaves the file unchanged and reports `effects=none`.
+- A 4096-byte file limit interrupts result recording after the first edit. The file contains only that edit and the result reports `effects=unknown`.
+
+Both failures must exit 7 after one request. A blocked listener or failed control is inconclusive. If the record size changes, verify that the limit still cuts the first tool result. Never inject a fault into a real session or repeat an uncertain edit. Temporary directories are removed on exit. This check covers neither interactive display nor power loss. See the [storage-first runtime audit](../../../docs/STORAGE_FIRST_RUNTIME.md#verification-evidence-and-next-checks).
 
 ## Search and mode verification
 

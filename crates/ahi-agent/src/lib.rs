@@ -10,8 +10,8 @@ mod protocol;
 mod trace;
 
 pub use backend::{
-    ApprovalReply, ApprovalRequest, ChatRequest, CompletionBackend, ProposedAction, ResponseEvent,
-    ToolDecision,
+    ApprovalReply, ApprovalRequest, ChatRequest, CompletionBackend, ProposedAction, RecordingReply,
+    ResponseEvent, ToolDecision,
 };
 pub use message::{
     ChatMessage, NativeReplay, ToolCall, ToolPayload, TranscriptRole, MODEL_CUT_PREFIX,

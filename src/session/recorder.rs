@@ -6,9 +6,8 @@
 //! appended when it happens: the operator's message before the request,
 //! each assistant message with its calls before the tools run, each tool
 //! result after, and a `turn` line that closes the branch, also when the
-//! turn is cancelled. The first failure to write is kept for the screen to
-//! show once; recording then stops for the session rather than failing the
-//! conversation.
+//! turn is cancelled. A write failure stops the recorded turn and prevents
+//! further execution in the damaged session.
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -239,6 +238,25 @@ impl Recorder {
             RecorderState::Deferred { failure } => failure.message(),
             RecorderState::Attached(attached) => attached.failure.message(),
         }
+    }
+
+    pub(crate) fn enabled(&self) -> bool {
+        !matches!(self.state, RecorderState::Disabled)
+    }
+
+    pub(crate) fn confirm(&mut self) -> Result<(), String> {
+        if let Some(problem) = self.failure() {
+            return Err(problem.to_owned());
+        }
+        let attached = self
+            .attached_mut()
+            .filter(|a| a.turn.is_some())
+            .ok_or_else(|| "no active recorded turn".to_owned())?;
+        attached.session.sync_data().map_err(|error| {
+            let message = error.to_string();
+            attached.failure = RecordFailure::Pending(message.clone());
+            message
+        })
     }
 
     /// The operator sent `prompt`: open the session when this is its first

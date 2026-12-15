@@ -1197,7 +1197,7 @@ impl ChatScreen {
     /// Show the recorder's first failure, once, where the operator sees it.
     fn surface_recording_failure(&mut self) {
         if let Some(problem) = self.recorder.take_failure() {
-            self.push_alert(format!("session not recorded from here on: {problem}"));
+            self.push_alert(format!("Session recording failed: {problem}. Check any tool effects before starting a new session with /clear."));
         }
     }
 
@@ -2163,6 +2163,10 @@ impl ChatScreen {
     }
 
     fn admit_prompt(&mut self) -> Result<bool> {
+        if self.recorder.failure().is_some() {
+            self.push_alert("Session recording stopped. Use /clear to start a new session.".into());
+            return Ok(false);
+        }
         if !self.modes.has_policy
             && self.modes.selected != crate::tool_policy::ExecutionMode::Policy
             && crate::tool_policy::workspace_file(&self.workspace_root)
@@ -2268,7 +2272,11 @@ impl ChatScreen {
                 self.thinking.as_str(),
                 prompt,
             );
-            self.surface_recording_failure();
+            if self.recorder.enabled() && self.recorder.confirm().is_err() {
+                self.prompt_queue_held = true;
+                self.surface_recording_failure();
+                return;
+            }
         }
         self.modes.active = Some(self.modes.selected.clone());
         let request = ChatRequest {
@@ -2625,6 +2633,10 @@ impl ChatScreen {
                 }
                 false
             }
+            ResponseEvent::ConfirmRecording(reply) => {
+                reply.send(self.recorder.confirm());
+                false
+            }
             ResponseEvent::ToolApprovalRequested(request) => {
                 let waiting = request
                     .calls
@@ -2762,20 +2774,24 @@ impl ChatScreen {
                     let _ = active.take_approval();
                 }
                 self.recorder.end_turn();
-                self.report_status(crate::osc7501::State::Done, &answer_owned);
-                // Diagnose the current completed reply only. Quoted markup is
-                // never authority to dispatch a call, infer a denial or retry.
-                if answer_owned.trim_start().starts_with("<tool_call>")
-                    && !self
-                        .messages
-                        .iter()
-                        .rev()
-                        .take_while(|m| m.role != TranscriptRole::Operator)
-                        .any(|m| m.tool.is_some())
-                {
-                    self.push_notice(TOOL_MARKUP_NOTICE.into());
+                if self.recorder.failure().is_some() {
+                    self.prompt_queue_held = true;
+                    self.report_status(crate::osc7501::State::Error, "session recording failed");
+                    self.push_turn_footer("failed in");
+                } else {
+                    self.report_status(crate::osc7501::State::Done, &answer_owned);
+                    if answer_owned.trim_start().starts_with("<tool_call>")
+                        && !self
+                            .messages
+                            .iter()
+                            .rev()
+                            .take_while(|m| m.role != TranscriptRole::Operator)
+                            .any(|m| m.tool.is_some())
+                    {
+                        self.push_notice(TOOL_MARKUP_NOTICE.into());
+                    }
+                    self.push_turn_footer("done in");
                 }
-                self.push_turn_footer("done in");
                 true
             }
             ResponseEvent::Failed { message, kind } => {
@@ -3176,7 +3192,8 @@ fn backend_for(
     match engine {
         Engine::Standalone { .. } => (
             Box::new(
-                HttpBackend::new(state_dir.clone()).with_actions(actions.map(Path::to_path_buf)),
+                HttpBackend::new(state_dir.clone(), screen.recorder.enabled())
+                    .with_actions(actions.map(Path::to_path_buf)),
             ),
             None,
         ),

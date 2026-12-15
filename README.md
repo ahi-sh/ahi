@@ -490,6 +490,8 @@ Each serialized tool detail is limited to 512 KiB to leave room for the bounded 
 
 ### ahi session
 
+If session recording fails, ahi stops the recorded turn. `ahi exec` exits 7 for a session error. Check `recording_error` and `effects` in JSON output. A failure before the first tool runs leaves the workspace unchanged. If an edit ran but its result could not be saved, `effects` is `unknown`. Inspect the file before retrying. In chat, use `/clear` to start a new session after addressing the storage problem.
+
 Every chat is recorded as it happens into one file of JSON lines under the state directory, `sessions/<id>.jsonl`, created owner-only at the first turn: the operator's message before the request goes out, the model's reply and its tool calls before any tool runs, each tool result after, and one `turn` line per exchange saying how it ended (`ok`, `failed`, `cancelled`). `/model` and `/thinking` are recorded too. Nothing is rewritten: a failed or cancelled turn stays on disk as a branch, and the next turn hangs off the last turn that succeeded, so what the model sees again is the conversation that worked. `ahi tui --no-history` records nothing; `/clear` starts a new session at the next turn.
 
 - `ahi session list [--json]` reads each file line by line (never whole; `--json` rows carry `bytes`) and prints one line per session, newest first: id, start time, gateway and model, working directory, turn count, and the last turn's status and run id. Files this ahi cannot read are named on stderr and skipped.

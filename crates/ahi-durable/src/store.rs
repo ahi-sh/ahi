@@ -356,12 +356,7 @@ impl HeldSession {
         Ok(&self.session.entries[first..])
     }
 
-    fn write_lines(&mut self, entries: &[Entry], sync: bool) -> Result<(), StoreError> {
-        let mut bytes = Vec::new();
-        for entry in entries {
-            bytes.extend_from_slice(entry.to_json().to_string().as_bytes());
-            bytes.push(b'\n');
-        }
+    fn check_length(&self) -> Result<(), StoreError> {
         let length = self
             .writer
             .metadata()
@@ -373,6 +368,24 @@ impl HeldSession {
                 self.session.path.display()
             )));
         }
+        Ok(())
+    }
+
+    /// Confirm all preceding appends before the caller releases dependent work.
+    pub fn sync_data(&self) -> Result<(), StoreError> {
+        self.check_length()?;
+        self.writer
+            .sync_data()
+            .map_err(|err| io(&self.session.path, "cannot sync", err))
+    }
+
+    fn write_lines(&mut self, entries: &[Entry], sync: bool) -> Result<(), StoreError> {
+        let mut bytes = Vec::new();
+        for entry in entries {
+            bytes.extend_from_slice(entry.to_json().to_string().as_bytes());
+            bytes.push(b'\n');
+        }
+        self.check_length()?;
         self.writer
             .seek(SeekFrom::End(0))
             .map_err(|err| io(&self.session.path, "cannot seek", err))?;

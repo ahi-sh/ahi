@@ -78,6 +78,7 @@ impl Exit {
             _ => match doc["error"]["kind"].as_str() {
                 Some("auth") => Self::Auth,
                 Some("policy") => Self::Policy,
+                Some("session") => Self::Session,
                 _ => Self::Turn,
             },
         }

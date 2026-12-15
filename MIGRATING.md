@@ -1,3 +1,11 @@
+# Session recording failures
+
+Run the updated binary wherever a turn executes. An older running service still applies its previous recording behavior. Use `ahi exec --standalone` to run with the local binary during the transition. Session files and the service protocol are unchanged.
+
+Handle exit 7 for a session write failure. Check the workspace before repeating any operation with unknown effects. See [session recording](README.md#ahi-session).
+
+Consumers of `ahi-agent` 0.4.0 must handle `ResponseEvent::ConfirmRecording`. Process preceding events in order. Send `Ok(())` through the reply only after the active recorder confirms synchronization. Send a storage error on failure. Dropping the reply stops execution. `ahi-durable` 0.2.5 adds `HeldSession::sync_data` for this check.
+
 # One manual upgrade after the GitHub organization transfer
 
 `v0.28.0` was the last release signed by `iancleary/ahi`. The planned baseline for `ahi-sh/ahi` is `v0.28.1`. GitHub redirects repository links, but a redirect does not change the signing identity of an existing archive. Do not use an old `ahi update` to cross this boundary or disable verification.

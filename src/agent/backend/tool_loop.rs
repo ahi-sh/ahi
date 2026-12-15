@@ -1,6 +1,5 @@
 //! One round of model tool calls: policy, operator approval, execution, and
-//! results. Every requested call produces exactly one result, including calls
-//! that were invalid, denied, cancelled, or over a limit.
+//! results. Recording failures interrupt a batch before dependent work.
 //!
 //! Authority comes from two places only: rules in `ahi.tools.yaml` and
 //! decisions received on the `ApprovalReply` channel the screen holds. Model
@@ -33,6 +32,7 @@ static NEXT_BATCH: AtomicU64 = AtomicU64::new(1);
 /// What one turn brings to the runtime besides policy: who is asking, how
 /// long the turn may take, and the flag that stops it.
 pub(super) struct TurnContext {
+    pub(super) recorded: bool,
     pub(super) frozen: Option<ActionPolicy>,
     pub(super) scratch: crate::tools::Scratch,
     pub(super) local_delegator: Option<Arc<dyn crate::tools::delegate::LocalDelegator>>,
@@ -258,7 +258,6 @@ impl ToolRuntime {
 
     /// Decide and run one batch, emitting `ToolResult` then `ToolCallReturned`
     /// for every call in request order. Returns the `role: "tool"` messages.
-    /// An `Err` is returned only after every call has its result.
     pub(super) fn run_round(
         &mut self,
         calls: &[ToolCall],
@@ -277,6 +276,7 @@ impl ToolRuntime {
                 }
             })
             .collect();
+        self.confirm_recording(sender)?;
         let cancelled = self.ask(calls, &mut plans, sender)?;
         let mut messages = Vec::with_capacity(calls.len());
         let mut reads = Vec::new();
@@ -308,6 +308,7 @@ impl ToolRuntime {
                 }),
             };
             messages.push(deliver(call, outcome, sender)?);
+            self.confirm_recording(sender)?;
         }
         self.finish_reads(&mut reads, sender, &mut messages)?;
         if cancelled {
@@ -316,6 +317,21 @@ impl ToolRuntime {
             ));
         }
         Ok(messages)
+    }
+
+    fn confirm_recording(&self, sender: &Sender<ResponseEvent>) -> Result<()> {
+        if !self.turn.recorded {
+            return Ok(());
+        }
+        let (reply, receipt) = mpsc::channel();
+        emit(
+            sender,
+            ResponseEvent::ConfirmRecording(ahi_agent::RecordingReply::new(reply)),
+        )?;
+        receipt
+            .recv()
+            .map_err(|_| Error::new("session closed before recording was confirmed"))?
+            .map_err(|message| Error::new(format!("session recording failed: {message}")))
     }
 
     fn finish_reads(
@@ -350,6 +366,7 @@ impl ToolRuntime {
             });
             self.workspace.parallelism = width;
             delivered?;
+            self.confirm_recording(sender)?;
         }
         reads.clear();
         Ok(())
@@ -501,6 +518,7 @@ impl ToolRuntime {
             Ok(decisions) if decisions.len() == pending.len() => decisions,
             _ => return Ok(true),
         };
+        self.confirm_recording(sender)?;
         for (index, decision) in pending.into_iter().zip(decisions) {
             let Plan::Ask(prepared, verdict) =
                 std::mem::replace(&mut plans[index], Plan::Done(Box::new(empty())))

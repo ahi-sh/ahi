@@ -45,6 +45,7 @@ mod tests;
 
 pub(crate) struct HttpBackend {
     state: Directories,
+    recorded: bool,
     /// Tool root and `ahi.tools.yaml` location; `None` is the process's
     /// working directory at each submission.
     workspace: Option<PathBuf>,
@@ -71,9 +72,10 @@ pub(crate) struct HttpBackend {
 }
 
 impl HttpBackend {
-    pub(crate) fn new(state: Directories) -> Self {
+    pub(crate) fn new(state: Directories, recorded: bool) -> Self {
         Self {
             state,
+            recorded,
             workspace: None,
             actions: None,
             caller: Caller::default(),
@@ -181,6 +183,7 @@ impl CompletionBackend for HttpBackend {
     fn submit(&mut self, request: ChatRequest) -> Receiver<ResponseEvent> {
         let (sender, receiver) = mpsc::channel();
         let state = self.state.clone();
+        let recorded = self.recorded;
         let workspace = self.workspace.clone();
         let actions = self.actions.clone();
         let grants = self.grants.clone();
@@ -205,6 +208,7 @@ impl CompletionBackend for HttpBackend {
             let result = complete(
                 &state,
                 ToolSource {
+                    recorded,
                     frozen,
                     workspace: workspace.as_deref(),
                     actions: actions.as_deref(),
@@ -289,6 +293,7 @@ fn cancelled(cancel: &AtomicBool) -> Result<()> {
 /// Where a turn's tool policy comes from: the workspace's `ahi.tools.yaml`
 /// unless an explicit `actions` file replaces it.
 struct ToolSource<'a> {
+    recorded: bool,
     frozen: Option<crate::tool_policy::ActionPolicy>,
     scratch: crate::tools::Scratch,
     local_delegator: Option<Arc<dyn crate::tools::delegate::LocalDelegator>>,
@@ -318,6 +323,7 @@ fn complete(
         protocol::emit(sender, ResponseEvent::ContextWindow(window.get()))?;
     }
     let ToolSource {
+        recorded,
         frozen,
         scratch,
         local_delegator,
@@ -348,6 +354,7 @@ fn complete(
         grants,
         actions,
         TurnContext {
+            recorded,
             frozen,
             scratch,
             local_delegator,

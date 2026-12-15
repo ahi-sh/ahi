@@ -905,7 +905,7 @@ impl Service {
             )
             .map_err(|e| ServiceError::new("policy", e.to_string()))?,
         };
-        let mut backend = HttpBackend::new(self.inner.state.clone())
+        let mut backend = HttpBackend::new(self.inner.state.clone(), true)
             .with_frozen_policy(policy.clone())
             .with_scratch(live.scratch.clone())
             .in_workspace(workdir.clone())
@@ -941,6 +941,9 @@ impl Service {
         // Persist the operator prompt before returning `Running` so any client
         // attaching immediately sees the prompt on disk at `<= snapshot_tip`.
         live.recorder.begin_turn_as(run_id.clone(), &request.prompt);
+        live.recorder
+            .confirm()
+            .map_err(|message| ServiceError::new("session", message))?;
         live.fan_out_fresh(id);
         live.turn.start(OpenTurn {
             run_id: run_id.clone(),
@@ -1289,9 +1292,18 @@ impl Turn {
         // The record holds the document without the text, which is the
         // assistant message before the turn line.
         live.recorder.finish_turn(status, doc.clone());
-        if let Some(error) = live.recorder.failure() {
+        let status = if let Some(error) = live.recorder.failure() {
             doc["recording_error"] = json!(error);
-        }
+            doc["status"] = json!(Status::Failed.as_str());
+            doc["error"] =
+                json!({"kind": "session", "message": format!("session recording failed: {error}")});
+            if ledger.effects() != "none" {
+                doc["effects"] = json!("unknown");
+            }
+            Status::Failed
+        } else {
+            status
+        };
         live.fan_out_fresh(&self.session);
         if status == Status::Ok {
             let mut answer = text;
@@ -1354,6 +1366,13 @@ impl Turn {
                 ledger.requested(calls.len());
                 live.recorder.calls(&calls, native.as_ref());
                 live.fan_out_fresh(&self.session);
+            }
+            ResponseEvent::ConfirmRecording(reply) => {
+                let result = live.recorder.confirm();
+                if result.is_err() {
+                    ledger.abandon_unstarted();
+                }
+                reply.send(result);
             }
             ResponseEvent::ToolApprovalRequested(request) => {
                 if self.request.unattended {
@@ -1889,7 +1908,7 @@ mod tests {
             live.recorder.begin_turn_as("r1".into(), "hello");
             live.turn.start(OpenTurn {
                 run_id: "r1".into(),
-                backend: Arc::new(Mutex::new(HttpBackend::new(state.clone()))),
+                backend: Arc::new(Mutex::new(HttpBackend::new(state.clone(), true))),
             });
             assert!(live.turn.insert_ask(
                 "r1-0".into(),
@@ -2117,7 +2136,10 @@ mod tests {
                                 live.recorder.begin_turn_as(run_id.clone(), "prompt");
                                 live.turn.start(OpenTurn {
                                     run_id: run_id.clone(),
-                                    backend: Arc::new(Mutex::new(HttpBackend::new(state.clone()))),
+                                    backend: Arc::new(Mutex::new(HttpBackend::new(
+                                        state.clone(),
+                                        true,
+                                    ))),
                                 });
                                 ref_phase = RefPhase::Running(run_id);
                             }
@@ -2335,7 +2357,7 @@ mod tests {
             live.recorder.text("halfway through");
             live.turn.start(OpenTurn {
                 run_id: "r1".into(),
-                backend: Arc::new(Mutex::new(HttpBackend::new(state.clone()))),
+                backend: Arc::new(Mutex::new(HttpBackend::new(state.clone(), true))),
             });
             assert!(live.turn.insert_ask(
                 "r1-0".into(),
