@@ -332,11 +332,11 @@ fn a_session_at_its_budget_is_listed_but_takes_no_new_turn() {
     assert!(skipped.is_empty(), "{skipped:?}");
     assert_eq!(rows[0].turns, 1);
     assert!(rows[0].bytes >= SESSION_BUDGET);
-    let service = crate::service::Service::open(&state);
-    let err = service
+    let runtime = crate::agent::runtime::Runtime::open(&state);
+    let err = runtime
         .submit(
             &id,
-            crate::service::TurnRequest {
+            crate::agent::runtime::TurnRequest {
                 mode: Default::default(),
                 skills: Vec::new(),
                 prompt: "more".into(),

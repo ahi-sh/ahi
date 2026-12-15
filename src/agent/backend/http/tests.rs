@@ -1,10 +1,10 @@
 use super::*;
 use crate::agent::backend::parse_selection;
 use crate::agent::backend::sse::FRAME_CAP;
-// `Caller` is used by the Unix-only cancel tests.
+use crate::agent::backend::tool_loop::ToolRuntime;
 #[cfg_attr(not(unix), allow(unused_imports))]
 use crate::agent::backend::{Caller, ProposedAction, ToolDecision};
-use crate::agent::message::ChatMessage;
+use crate::agent::message::{ChatMessage, ToolPayload, TranscriptRole};
 use crate::agent::thinking::ThinkingLevel;
 use crate::error::ErrorKind;
 use crate::harness::{ModelMetadata, Protocol};
@@ -15,6 +15,7 @@ use serde_json::json;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
+use std::path::Path;
 use std::sync::mpsc;
 use std::thread;
 

@@ -1,12 +1,16 @@
+# Local exec
+
+`ahi exec` and `ahi exec --headless` now use the local process even when a daemon is listening. Existing `--standalone` scripts have the same behavior. A script that depends on a service must select it explicitly with `--socket <path>` or `--via <command>` during the transition. A writer conflict stops local execution. Inspect the session or wait for its owner to release it. The TUI still has its own routing.
+
 # Session transactions
 
-New sessions use schema 2. Read-only commands can still inspect schema 1. Before upgrading, finish or cancel active work with the old binary. Use the updated binary for every process that writes sessions. The service protocol is unchanged. An older running service still uses the previous recording behavior. Use `ahi exec --standalone` to run the local binary during the transition.
+New sessions use schema 2. Read-only commands can still inspect schema 1. Before upgrading, finish or cancel active work with the old binary. Use the updated binary for every process that writes sessions. The service protocol is unchanged. An older running service still uses the previous recording behavior.
 
 The first append to a legacy session preserves the original file in `sessions/v1/<id>.jsonl`. A locked, validated replacement then takes its place at `sessions/<id>.jsonl`. The archive includes any torn tail. A conflicting archive stops conversion. Check both histories before taking further action. No repository operation migrates the operator's data at build time.
 
 Use `ahi session export <id> --to <new-file>` for a portable committed history. Keep the archive private. An older binary refuses schema 2. For rollback, use a copy of the archived history in an isolated state directory only before new work starts. Once the histories diverge, preserve the new history and use a schema 2 reader. Never overwrite it with the archive.
 
-Downstream Rust users must update the exact pins for `ahi-durable` 0.3.0 and `ahi-agent` 0.4.1. Use `HeldSession::submit_at` for recorded prompts. `HeldSession::sync_data` now requires mutable access so a failed sync can stop further writes through that handle. See the [storage contract](crates/ahi-durable/README.md).
+Downstream Rust users must update the exact pins for `ahi-durable` 0.4.0 and `ahi-agent` 0.5.0. Handle `Kind::ProviderAttempt` and `ResponseEvent::ProviderAttempt` in exhaustive matches. Recorded callers must acknowledge each attempt before dispatch. Counts of stored entries now include attempts. Use `HeldSession::submit_at` for recorded prompts. `HeldSession::sync_data` now requires mutable access so a failed sync can stop further writes through that handle. See the [storage contract](crates/ahi-durable/README.md).
 
 ## Session recording failures
 

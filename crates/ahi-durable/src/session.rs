@@ -154,6 +154,10 @@ pub struct Entry {
 /// What an entry records.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Kind {
+    ProviderAttempt {
+        run_id: String,
+        attempt: u64,
+    },
     /// Incremental recovery data, not another assistant message for replay.
     TextCheckpoint {
         delta: String,
@@ -436,6 +440,11 @@ impl Entry {
                 object.insert("type".into(), json!("text_checkpoint"));
                 object.insert("delta".into(), json!(delta));
             }
+            Kind::ProviderAttempt { run_id, attempt } => {
+                object.insert("type".into(), json!("provider_attempt"));
+                object.insert("run_id".into(), json!(run_id));
+                object.insert("attempt".into(), json!(attempt));
+            }
             Kind::CommandStarted { call_id } => {
                 object.insert("type".into(), json!("command_started"));
                 object.insert("call_id".into(), json!(call_id));
@@ -586,6 +595,12 @@ impl Entry {
             }
             Some("text_checkpoint") => Kind::TextCheckpoint {
                 delta: text("delta").ok_or_else(|| corrupt("delta"))?,
+            },
+            Some("provider_attempt") => Kind::ProviderAttempt {
+                run_id: text("run_id").ok_or_else(|| corrupt("run_id"))?,
+                attempt: value["attempt"]
+                    .as_u64()
+                    .ok_or_else(|| corrupt("attempt"))?,
             },
             Some("command_started") => Kind::CommandStarted {
                 call_id: text("call_id").ok_or_else(|| corrupt("call_id"))?,

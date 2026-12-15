@@ -112,7 +112,7 @@ mod unix {
     use crate::directories::Directories;
     use crate::error::{Error, Result};
     use crate::service::wire::{self, Request, MAX_LINE};
-    use crate::service::{Event, Service, GRACE};
+    use crate::service::{Event, Runtime, GRACE};
 
     /// A subscribed connection hears from the server at least this often.
     const KEEPALIVE: Duration = Duration::from_secs(15);
@@ -170,7 +170,7 @@ mod unix {
             let _ = std::fs::remove_file(&staging);
             Error::new(format!("cannot place {}: {err}", path.display()))
         })?;
-        let service = Service::open(state);
+        let service = Runtime::open(state);
         eprintln!(
             "ahi serve {} listening on {}; sessions in {}",
             crate::VERSION,
@@ -494,7 +494,7 @@ mod unix {
     /// forwarder watches `closed` and leaves; a `shutdown` call would not do,
     /// since on some platforms it fails once the peer has half-closed.
     fn serve_connection(
-        service: Service,
+        service: Runtime,
         stream: UnixStream,
         stop: Arc<AtomicBool>,
         verbose: bool,

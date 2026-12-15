@@ -90,6 +90,7 @@ struct AttachedSession {
 
 struct ActiveRecordTurn {
     run_id: String,
+    attempts: u64,
     prompt_sha256: String,
     /// Assistant text since the last tool round.
     segment: String,
@@ -101,6 +102,7 @@ impl ActiveRecordTurn {
     fn new(run_id: String, prompt_sha256: String) -> Self {
         Self {
             run_id,
+            attempts: 0,
             prompt_sha256,
             segment: String::new(),
             checkpointed: 0,
@@ -209,14 +211,13 @@ impl Recorder {
             .map_or("", |turn| turn.segment.as_str())
     }
 
-    /// Entries written since the last call, in write order.
-    pub(crate) fn take_fresh(&mut self) -> Vec<super::Entry> {
+    pub(crate) fn take_fresh(&mut self) -> &[super::Entry] {
         let Some(attached) = self.attached_mut() else {
-            return Vec::new();
+            return &[];
         };
-        let fresh = attached.session.entries()[attached.published..].to_vec();
-        attached.published = attached.session.entries().len();
-        fresh
+        let entries = attached.session.entries();
+        let start = std::mem::replace(&mut attached.published, entries.len());
+        &entries[start..]
     }
 
     /// `/clear`: the next turn starts a new session.
@@ -401,6 +402,18 @@ impl Recorder {
                 break;
             }
         }
+    }
+
+    pub(crate) fn provider_attempt(&mut self) -> Result<(), String> {
+        let attached = self.attached_mut().ok_or("no recorded session")?;
+        let turn = attached.turn.as_mut().ok_or("no recorded turn")?;
+        turn.attempts += 1;
+        let entry = Kind::ProviderAttempt {
+            run_id: turn.run_id.clone(),
+            attempt: turn.attempts,
+        };
+        attached.record(entry);
+        self.confirm()
     }
 
     pub(crate) fn command_started(&mut self, call_id: String) {
@@ -604,6 +617,7 @@ mod tests {
                     format!("child_task:{}:{}", task.task_id, task.status.as_str())
                 }
                 Kind::TextCheckpoint { delta } => format!("checkpoint:{delta}"),
+                Kind::ProviderAttempt { attempt, .. } => format!("provider:{attempt}"),
                 Kind::CommandStarted { call_id } => format!("started:{call_id}"),
                 Kind::Unknown(value) => format!("unknown:{}", value["type"]),
             })

@@ -37,6 +37,8 @@ pub enum ResponseEvent {
     },
     /// Reply only after all preceding records have been synchronized.
     ConfirmRecording(RecordingReply),
+    /// Confirm a logical provider request before sending its body.
+    ProviderAttempt(RecordingReply),
     Usage {
         input_tokens: u64,
         output_tokens: u64,

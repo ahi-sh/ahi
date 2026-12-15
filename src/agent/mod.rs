@@ -7,6 +7,7 @@
 pub(crate) mod authority;
 pub(crate) mod backend;
 pub(crate) mod message;
+pub(crate) mod runtime;
 pub(crate) mod thinking;
 
 pub(crate) use ahi_agent::Origin;

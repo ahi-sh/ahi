@@ -1167,11 +1167,11 @@ mod tests {
         let stored = store.open(&session).unwrap();
         assert_eq!(
             stored.entries().len(),
-            5,
-            "operator, calls, result, answer, turn"
+            7,
+            "operator, attempt, calls, result, attempt, answer, turn"
         );
         assert_eq!(stored.summary().last_turn.unwrap().1, Status::Ok);
-        let Kind::Message(tool) = &stored.entries()[2].kind else {
+        let Kind::Message(tool) = &stored.entries()[3].kind else {
             panic!("expected tool result")
         };
         assert_eq!(

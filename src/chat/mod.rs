@@ -2647,6 +2647,10 @@ impl ChatScreen {
                 }
                 false
             }
+            ResponseEvent::ProviderAttempt(reply) => {
+                reply.send(self.recorder.provider_attempt());
+                false
+            }
             ResponseEvent::ConfirmRecording(reply) => {
                 reply.send(self.recorder.confirm());
                 false

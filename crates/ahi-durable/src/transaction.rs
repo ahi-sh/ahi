@@ -39,6 +39,7 @@ pub(super) struct History {
     pub active: Option<u64>,
     pub unresolved: Vec<UnresolvedCall>,
     pub unidentified: bool,
+    attempts: u64,
     first_call: usize,
     cursor: Option<u64>,
 }
@@ -56,6 +57,7 @@ impl History {
             .as_ref()
             .and_then(|id| self.submissions.get(id));
         let mut cursor = self.cursor;
+        let mut attempts = self.attempts;
         if let Some(request) = submission {
             let [Entry {
                 kind:
@@ -109,6 +111,14 @@ impl History {
         }
         let mut closed = std::collections::HashSet::new();
         for entry in entries {
+            if let Kind::ProviderAttempt { run_id, attempt } = &entry.kind {
+                attempts += 1;
+                if pending.is_none_or(|request| request.run_id != *run_id) || *attempt != attempts {
+                    return Err(StoreError::Conflict(
+                        "provider attempt does not match the active run".into(),
+                    ));
+                }
+            }
             if matches!(entry.kind, Kind::ChildTask(_)) {
                 continue;
             }
@@ -170,11 +180,13 @@ impl History {
 
     pub fn apply(&mut self, entries: &[Entry], submission: Option<Submission>) {
         if let Some(request) = submission {
+            self.attempts = 0;
             self.pending = Some(request.run_id.clone());
             self.submissions.insert(request.run_id.clone(), request);
         }
         for entry in entries {
             match &entry.kind {
+                Kind::ProviderAttempt { attempt, .. } => self.attempts = *attempt,
                 Kind::Message(message) if message.role == Role::Operator => {
                     self.first_call = self.unresolved.len();
                     self.unidentified = self.pending.is_none();

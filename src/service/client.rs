@@ -15,7 +15,7 @@ use std::time::Duration;
 use serde_json::{json, Value};
 
 use super::wire::{self, Request};
-use super::{Event, Service, ServiceError};
+use super::{Event, Runtime, ServiceError};
 use crate::directories::Directories;
 
 pub(crate) struct Client {
@@ -42,7 +42,7 @@ pub(crate) struct Subscription {
 
 enum Transport {
     /// Constructed in this process: no server on the host.
-    Local(Service),
+    Local(Runtime),
     /// Over the socket of a running `ahi serve`.
     #[cfg(unix)]
     Remote(remote::Remote, PathBuf),
@@ -108,7 +108,7 @@ impl Client {
         #[cfg(not(unix))]
         let _ = (socket, standalone);
         Ok(Self {
-            transport: Transport::Local(Service::open(state)),
+            transport: Transport::Local(Runtime::open(state)),
             events: Arc::new(Mutex::new(None)),
         })
     }

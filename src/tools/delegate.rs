@@ -23,7 +23,7 @@ use crate::service::{Event, CANCEL_GRACE};
 use std::io::IsTerminal;
 
 pub(crate) const DEFAULT_TIMEOUT_SECS: u64 = 600;
-pub(crate) use crate::service::wire::MAX_TIMEOUT_SECS;
+pub(crate) use crate::agent::runtime::MAX_TIMEOUT_SECS;
 pub(crate) const MAX_PROMPT_BYTES: usize = 1024 * 1024;
 /// How much of the worker's answer reaches the model.
 const MAX_ANSWER_BYTES: usize = 64 * 1024;

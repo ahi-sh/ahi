@@ -10,6 +10,8 @@ The store owns one JSONL file per session. It provides a read-only snapshot and 
 4. Use `append_at` for the ordered entries in each subsequent transaction. A caller can record a detached child task without moving the conversation cursor. The last assistant message and its `Turn` belong in the same append. Settlement must match the active run, prompt digest and branch. The turn carries the exact result returned by the caller.
 5. Use `sync_data` before releasing dependent work. Transactions containing only text checkpoints may defer synchronization. After a write or sync failure, stop execution and reopen under a new writer lock. A failed write may have reached storage.
 
+A recorded generation uses `Kind::ProviderAttempt { run_id, attempt }`. Append it on the current branch before provider dispatch. Its parent identifies the preceding input revision. The store accepts consecutive numbers starting at 1 for each active submission. A committed attempt indicates that the request could have been sent. It cannot establish receipt or billing. Do not include the attempt as a message in model history.
+
 The lower-level entry API can also represent historical transcripts that predate submission metadata. It cannot reconstruct missing identities. Use `submit_at` for all new runtime admissions.
 
 ## Recovery format

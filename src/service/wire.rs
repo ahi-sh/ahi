@@ -19,7 +19,8 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
-use super::{Event, Service, ServiceError, ServiceResult, Submitted, TurnRequest};
+use super::{Event, Runtime, ServiceError, ServiceResult, Submitted, TurnRequest};
+use crate::agent::runtime::MAX_TIMEOUT_SECS;
 use crate::agent::Origin;
 
 /// Compatibility of the session wire, independent of the ahi release. Bump
@@ -27,11 +28,6 @@ use crate::agent::Origin;
 /// use health capabilities for optional features instead.
 pub(crate) const PROTOCOL_VERSION: u64 = 1;
 
-/// The longest turn the wire accepts, the same bound `delegate` puts on a
-/// worker. Longer is a client that should split its work.
-pub(crate) const MAX_TIMEOUT_SECS: u64 = 3600;
-/// The longest `client` name written into a result document.
-pub(crate) const MAX_CLIENT_LEN: usize = 64;
 /// The longest line either side accepts. A peer that sends more is cut off:
 /// the server answers `usage` and closes, the client drops the connection.
 pub(crate) const MAX_LINE: usize = 2 * 1024 * 1024;
@@ -88,47 +84,20 @@ pub(crate) fn turn_request(params: &Value) -> ServiceResult<TurnRequest> {
     let text = |key: &str| params[key].as_str().map(str::to_string);
     let origin = Origin::from_wire(params["origin"].as_str());
     let prompt = text("prompt").ok_or_else(|| usage("turn.submit needs a prompt"))?;
-    if prompt.trim().is_empty() {
-        return Err(usage("the prompt is empty"));
-    }
-    // Everything else is bounded here, once, for every caller: a run id
-    // names a thread and an ask id and is written into the record; a timeout
-    // is added to an `Instant`, which panics past the horizon; the client
-    // name is written into every result document.
     let run_id = text("run_id");
-    if run_id
-        .as_deref()
-        .is_some_and(|id| !crate::session::valid_run_id(id))
-    {
-        return Err(usage("run_id is 1 to 64 letters, digits, `-`, or `_`"));
-    }
     let prompt_sha256 = text("prompt_sha256");
-    if prompt_sha256
-        .as_deref()
-        .is_some_and(|digest| digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()))
-    {
-        return Err(usage("prompt_sha256 is 64 hex digits"));
-    }
     let timeout = match params.get("timeout") {
         None | Some(Value::Null) => None,
         Some(value) => {
-            let seconds = value
-                .as_u64()
-                .filter(|&seconds| (1..=MAX_TIMEOUT_SECS).contains(&seconds))
-                .ok_or_else(|| {
-                    usage(&format!(
-                        "timeout is whole seconds, 1 to {MAX_TIMEOUT_SECS}"
-                    ))
-                })?;
+            let seconds = value.as_u64().ok_or_else(|| {
+                usage(&format!(
+                    "timeout is whole seconds, 1 to {MAX_TIMEOUT_SECS}"
+                ))
+            })?;
             Some(Duration::from_secs(seconds))
         }
     };
     let client = text("client").unwrap_or_default();
-    if client.len() > MAX_CLIENT_LEN || client.chars().any(char::is_control) {
-        return Err(usage(&format!(
-            "client is at most {MAX_CLIENT_LEN} bytes of printable text"
-        )));
-    }
     let skills = match params.get("skills") {
         None => Vec::new(),
         Some(value) => {
@@ -143,7 +112,7 @@ pub(crate) fn turn_request(params: &Value) -> ServiceResult<TurnRequest> {
                     let id = id
                         .as_str()
                         .ok_or_else(|| usage("skill ID must be a string"))?;
-                    crate::skills::parse_id(id).map_err(|reason| usage(&reason))
+                    Ok(id.to_owned())
                 })
                 .collect::<ServiceResult<Vec<_>>>()?
         }
@@ -160,7 +129,7 @@ pub(crate) fn turn_request(params: &Value) -> ServiceResult<TurnRequest> {
         })
         .transpose()?
         .unwrap_or_default();
-    Ok(TurnRequest {
+    let request = TurnRequest {
         mode,
         prompt,
         skills,
@@ -173,7 +142,9 @@ pub(crate) fn turn_request(params: &Value) -> ServiceResult<TurnRequest> {
         unattended: params["unattended"].as_bool().unwrap_or(false),
         origin,
         client,
-    })
+    };
+    request.validate()?;
+    Ok(request)
 }
 
 /// Old services ignore unknown turn fields. Fail before submitting a turn
@@ -237,7 +208,7 @@ fn session_param(params: &Value) -> ServiceResult<&str> {
 /// Answer one request. `subscribe` is called when the connection asks to
 /// follow a session: the connection owns the receiver from then on.
 pub(crate) fn dispatch(
-    service: &Service,
+    service: &Runtime,
     request: &Request,
     subscribe: &mut dyn FnMut(&str, Receiver<Event>),
 ) -> ServiceResult<Value> {

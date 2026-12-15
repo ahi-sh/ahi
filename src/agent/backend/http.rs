@@ -1,22 +1,17 @@
-//! The turn loop: resolve the connection, send a request, decode the stream,
-//! run approved builtin tools, and continue the model until it stops.
-//!
-//! The loop is protocol-neutral. `protocol` serializes and decodes; `tool_loop`
-//! decides and executes; `harness` resolves destinations and credentials. No
-//! automatic retry of generation, and no redirect following.
+//! HTTP transport and protocol adaptation for a model turn.
 
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use super::iteration::{cancelled, Generation, Turn};
 use super::protocol::{self, RequestContext, StreamOutcome};
-use super::tool_loop::{ToolRuntime, TurnContext};
+use super::tool_loop::TurnContext;
 use super::Caller;
 use super::{ChatRequest, CompletionBackend, ResponseEvent};
-use crate::agent::message::{ChatMessage, ToolPayload, TranscriptRole};
 use crate::directories::Directories;
 use crate::error::{Error, ErrorKind, Result};
 use crate::harness::{CompletionConnection, CompletionTransport, Credential, Protocol};
@@ -205,24 +200,23 @@ impl CompletionBackend for HttpBackend {
         let frozen = self.frozen.clone();
         let handle = std::thread::spawn(move || {
             let workspace = workspace.or_else(|| std::env::current_dir().ok());
-            let result = complete(
-                &state,
-                ToolSource {
+            let turn = Turn {
+                state: &state,
+                workspace: workspace.as_deref(),
+                actions: actions.as_deref(),
+                grants,
+                context: TurnContext {
                     recorded,
                     frozen,
-                    workspace: workspace.as_deref(),
-                    actions: actions.as_deref(),
+                    mode: request.mode.clone(),
                     caller,
                     scratch,
                     local_delegator,
                     deadline,
+                    cancel: Arc::clone(&cancel),
                 },
-                grants,
-                &agent,
-                request,
-                &sender,
-                &cancel,
-            );
+            };
+            let result = complete(turn, &agent, request, &sender);
             let event = match result {
                 Ok(()) => ResponseEvent::Completed,
                 // Any failure after a cancel is the cancel: the dropped
@@ -282,37 +276,16 @@ impl<R: Read> Read for CancelReader<R> {
     }
 }
 
-fn cancelled(cancel: &AtomicBool) -> Result<()> {
-    if cancel.load(Ordering::Relaxed) {
-        Err(Error::new("response cancelled"))
-    } else {
-        Ok(())
-    }
-}
-
-/// Where a turn's tool policy comes from: the workspace's `ahi.tools.yaml`
-/// unless an explicit `actions` file replaces it.
-struct ToolSource<'a> {
-    recorded: bool,
-    frozen: Option<crate::tool_policy::ActionPolicy>,
-    scratch: crate::tools::Scratch,
-    local_delegator: Option<Arc<dyn crate::tools::delegate::LocalDelegator>>,
-    /// Tool root; `None` disables tools for the turn.
-    workspace: Option<&'a Path>,
-    actions: Option<&'a Path>,
-    caller: Caller,
-    deadline: Option<Instant>,
-}
-
 fn complete(
-    state: &Directories,
-    source: ToolSource<'_>,
-    grants: SessionGrants,
+    turn: Turn<'_>,
     agent: &ureq::Agent,
     request: ChatRequest,
     sender: &Sender<ResponseEvent>,
-    cancel: &Arc<AtomicBool>,
 ) -> Result<()> {
+    let state = turn.state;
+    let recorded = turn.context.recorded;
+    let deadline = turn.context.deadline;
+    let cancel = Arc::clone(&turn.context.cancel);
     let connection = crate::harness::completion_connection(
         state,
         &request.selection.gateway,
@@ -322,140 +295,42 @@ fn complete(
     if let Some(window) = metadata.context_window {
         protocol::emit(sender, ResponseEvent::ContextWindow(window.get()))?;
     }
-    let ToolSource {
-        recorded,
-        frozen,
-        scratch,
-        local_delegator,
-        workspace,
-        actions,
-        caller,
-        deadline,
-    } = source;
-    let directory = workspace
-        .ok_or_else(|| Error::policy("cannot resolve the instruction working directory"))?
-        .canonicalize()
-        .map_err(|_| Error::policy("cannot resolve the instruction working directory"))?;
-    #[cfg(not(test))]
-    let operator_home = std::env::home_dir();
-    #[cfg(test)]
-    let operator_home = Some(state.state.join("operator-home"));
-    let paths =
-        crate::system_prompt::DiscoveryPaths::discover(&directory, operator_home.as_deref())?;
-    let instruction_files = crate::system_prompt::Instructions::load(&paths)?;
-    let child = caller.origin == crate::agent::Origin::Delegate;
-    let mut tool_rounds = 0usize;
-    let mode = request.mode.clone();
-    let mut tools = ToolRuntime::load(
-        &paths,
-        state,
+    turn.run(
         &request.selection.gateway,
         connection.destination(),
-        grants,
-        actions,
-        TurnContext {
-            recorded,
-            frozen,
-            scratch,
-            local_delegator,
-            mode: request.mode,
-            caller,
-            deadline,
-            cancel: Arc::clone(cancel),
-        },
-    )?;
-    // The request's history is the turn's working transcript; tool exchanges
-    // are appended to it, never copied.
-    let ChatRequest {
-        selection,
-        thinking,
-        mut messages,
-        skills: explicit,
-        mode: _,
-    } = request;
-    if !explicit.is_empty() {
-        cancelled(cancel)?;
-        let runtime = tools.as_mut().ok_or_else(|| Error::policy(
-            "explicit skill loading is disabled: no installed skill is approved by the active tool policy"
-        ))?;
-        runtime.load_explicit(explicit, &mut messages, sender)?;
-    }
-    let (schemas, policy_details) = tools.as_ref().map(ToolRuntime::model_capabilities).unzip();
-    let has_tools = schemas.as_ref().is_some_and(|schemas| !schemas.is_empty());
-    let mut instructions = instruction_files.for_turn(mode.label(), &directory, has_tools);
-    let policy_start = instructions.len();
-    instructions.push_str(policy_details.as_deref().unwrap_or_default());
-    let mut can_omit_policy = instructions.len() > policy_start;
-    let mut turn = || -> Result<()> {
-        loop {
-            if child && deadline.is_some_and(|d| Instant::now() >= d) {
-                return Err(Error::new("assignment deadline reached"));
-            }
+        request.skills,
+        request.messages,
+        sender,
+        |input| {
             let context = RequestContext::new(
-                &selection.model,
-                thinking,
+                &request.selection.model,
+                request.thinking,
                 metadata,
-                &messages,
-                schemas.as_deref(),
+                input.messages,
+                input.schemas,
                 connection.browser_token(),
             )
-            .with_instructions(&instructions);
+            .with_instructions(input.instructions);
             let body = match protocol::request_body(connection.protocol, &context) {
-                Err(error)
-                    if tool_rounds == 0 && can_omit_policy && error.kind() == ErrorKind::Limit =>
-                {
-                    instructions.replace_range(policy_start.., "\n\nPolicy rules omitted to fit the request limit. Every tool call still requires authorization.");
-                    can_omit_policy = false;
-                    continue;
+                Err(error) if error.kind() == ErrorKind::Limit => {
+                    return Ok(Generation::RequestTooLarge(error));
                 }
                 result => result?,
             };
-            cancelled(cancel)?;
-            let response = send(agent, state, &connection, &body, sender, cancel, deadline)?;
-            let outcome = decode(connection.protocol, &context, response, sender, cancel)?;
-            match outcome {
-                StreamOutcome::Stopped => return Ok(()),
-                StreamOutcome::ToolCalls {
-                    text,
-                    calls,
-                    native,
-                } => {
-                    protocol::emit(
-                        sender,
-                        ResponseEvent::ToolCallsRequested {
-                            calls: calls.clone(),
-                            native: native.clone(),
-                        },
-                    )?;
-                    let Some(tools) = tools.as_mut() else {
-                        return Err(Error::policy(match actions {
-                            Some(path) => format!(
-                                "tool execution is disabled: no rule in {} approves a builtin tool",
-                                path.display()
-                            ),
-                            None => format!(
-                                "tool execution is disabled: no {} rule approves a builtin tool in this working directory",
-                                crate::tool_policy::FILE_NAME
-                            ),
-                        }));
-                    };
-                    cancelled(cancel)?;
-                    tool_rounds += 1;
-                    if child && tool_rounds > 64 {
-                        return Err(Error::policy(
-                            "scratch child exceeded 64 tool rounds in one turn",
-                        ));
-                    }
-                    let results = tools.run_round(&calls, sender)?;
-                    let mut assistant = ChatMessage::new(TranscriptRole::Assistant, text);
-                    assistant.tool = Some(ToolPayload::Calls { calls, native });
-                    messages.push(assistant);
-                    messages.extend(results);
+            cancelled(&cancel)?;
+            if recorded {
+                super::confirm_recording(sender, ResponseEvent::ProviderAttempt)?;
+                cancelled(&cancel)?;
+                if deadline.is_some_and(|limit| Instant::now() >= limit) {
+                    return Err(Error::new("turn deadline reached before provider dispatch"));
                 }
             }
-        }
-    };
-    turn().map_err(|error| with_credential_hint(error, &connection))
+            let response = send(agent, state, &connection, &body, sender, &cancel, deadline)?;
+            decode(connection.protocol, &context, response, sender, &cancel)
+                .map(Generation::Response)
+        },
+    )
+    .map_err(|error| with_credential_hint(error, &connection))
 }
 
 /// Name where a gateway credential is configured on an authentication

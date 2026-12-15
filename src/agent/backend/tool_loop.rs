@@ -323,15 +323,7 @@ impl ToolRuntime {
         if !self.turn.recorded {
             return Ok(());
         }
-        let (reply, receipt) = mpsc::channel();
-        emit(
-            sender,
-            ResponseEvent::ConfirmRecording(ahi_agent::RecordingReply::new(reply)),
-        )?;
-        receipt
-            .recv()
-            .map_err(|_| Error::new("session closed before recording was confirmed"))?
-            .map_err(|message| Error::new(format!("session recording failed: {message}")))
+        super::confirm_recording(sender, ResponseEvent::ConfirmRecording)
     }
 
     fn finish_reads(

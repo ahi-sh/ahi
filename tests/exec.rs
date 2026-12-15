@@ -210,7 +210,7 @@ fn a_prompt_turn_prints_the_answer_and_is_recorded() {
     let rows = sessions(&dir);
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["last_status"], "ok");
-    assert_eq!(rows[0]["entries"], 3, "operator, assistant, turn");
+    assert_eq!(rows[0]["entries"], 4, "operator, attempt, assistant, turn");
     assert_eq!(
         rows[0]["cwd"],
         dir.join("work")
@@ -781,7 +781,7 @@ fn the_server_runs_a_turn_over_the_socket_and_connect_bridges_stdio() {
     assert_eq!(health["result"]["open_turns"], 0);
     let mut kinds = Vec::new();
     let mut acknowledgments = 0;
-    for _ in 0..4 {
+    for _ in 0..5 {
         let message: serde_json::Value =
             serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
         if message.get("id").is_some() {
@@ -794,7 +794,7 @@ fn the_server_runs_a_turn_over_the_socket_and_connect_bridges_stdio() {
         }
     }
     assert_eq!(acknowledgments, 1);
-    assert_eq!(kinds, ["message", "message", "turn"]);
+    assert_eq!(kinds, ["message", "provider_attempt", "message", "turn"]);
     drop(stdin);
     assert!(bridge.wait().unwrap().success());
 

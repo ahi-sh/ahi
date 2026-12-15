@@ -7,7 +7,7 @@ This describes a target layout, not an approved bulk migration.
 
 The first implementation slice establishes `tools`, `tool_policy`, `cli::tool_policy`, and `precommit`, adds the canonical `ahi precommit` CLI with temporary deprecated aliases, and stores typed tool-omission reasons with legacy-string read compatibility. Tool implementations have one file per tool name; common lexical argument preparation and schema construction remain centralized in `tools::mod` for now. CLI entry wiring has moved out of `main.rs`, with precommit-specific handling in `cli::precommit`.
 
-The checkout includes `terminal_host::{rex,hc}`, the operator-only `ahi terminal-host` CLI and the session store in `ahi-durable`. The current release still uses a session service. The [local runtime rewrite plan](STORAGE_FIRST_RUNTIME.md#rewrite-sequence) moves execution into one local runtime and removes `ahi serve` entirely. The layout below describes that target. See [MIGRATING.md](../MIGRATING.md) for current public-command and stored-record compatibility.
+The checkout includes `terminal_host::{rex,hc}`, the operator-only `ahi terminal-host` CLI and the session store in `ahi-durable`. The [exec adapter](../src/exec.rs) calls the [local runtime](../src/agent/runtime/mod.rs) directly. The TUI and explicit connections still use the session service. The [local runtime rewrite plan](STORAGE_FIRST_RUNTIME.md#rewrite-sequence) moves execution into one local runtime and removes `ahi serve` entirely. The layout below describes that target. See [MIGRATING.md](../MIGRATING.md) for current public-command and stored-record compatibility.
 
 ## Design decisions
 
@@ -62,7 +62,7 @@ ahi/
 
 Existing workspace files not shown are retained. This proposal does not redesign the internal layouts of the widget or platform crates.
 
-`ahi-durable` contains the session schema, store, ledger, tool records and tool presentation types. The current schema defines entries in `session.rs`. The [commit contract](STORAGE_FIRST_RUNTIME.md#commit-contract) describes the proposed recovery changes.
+`ahi-durable` contains the session schema, store, ledger, tool records and tool presentation types. The current schema defines entries in `session.rs`. The [commit contract](STORAGE_FIRST_RUNTIME.md#commit-contract) describes recovery and the remaining design goals.
 
 ## Main crate: `src/`
 
@@ -363,7 +363,8 @@ ahi precommit migrate                 → cli::precommit
 | External terminal control | Implemented in `src/terminal_host/`, operator CLI in `src/cli/terminal_host.rs` |
 | Persistent types/store in `src/session/` | `crates/ahi-durable/` |
 | Session recorder and runtime conversion | `src/session/` |
-| Turn supervision, approvals and child admission in `src/service/mod.rs` | Local execution in `src/agent/` with recording in `src/session/` |
+| Turn supervision, approvals and child admission | Implemented in `src/agent/runtime/` with recording in `src/session/`. Chat and child lifetime changes remain. |
+| Model and tool iteration | `src/agent/backend/iteration.rs` controls rounds. The HTTP adapter serializes each request and decodes its response. |
 | Service wire, client, bridge and `src/serve.rs` | Remove after local callers and verification have migrated. |
 | Headless command behavior in `src/exec.rs` | CLI adapter; shared execution remains in `agent` |
 | `src/sandbox.rs` | `src/execution/sandbox.rs` |

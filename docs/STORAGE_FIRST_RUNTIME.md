@@ -1,6 +1,6 @@
 # Storage-first execution in ahi
 
-Design audit and rewrite plan, December 2026. Stages 1 and 2 are implemented locally. The current engines still include the session service. The next step is [local exec](#3-give-local-exec-one-complete-turn). The comparison below describes the two original revisions.
+Design audit and rewrite plan, December 2026. Stages 1 through 3 are implemented locally. Exec runs directly by default. Next move [chat and local children](#4-move-chat-and-local-children-onto-that-path) onto the same path. The comparison below describes the two original revisions.
 
 **Build the smallest complete local agent runtime first.** Remove `ahi serve` entirely. A chat, a headless turn and a local child each call the same Rust runtime directly. The running process owns execution. The session file holds the facts needed to resume. No session server, local RPC, background coordinator or remote adapter remains in the target.
 
@@ -170,25 +170,29 @@ This is a transitional mechanism for the existing engines. The local owner can e
 
 **Implemented in [ahi-durable](../crates/ahi-durable/README.md).** The active file stays at `sessions/<id>.jsonl` so existing tooling has one lookup path. Conversion preserves the original under `sessions/v1/`. A schema 2 header causes older binaries to refuse the active file. See [migration and rollback](../MIGRATING.md#session-transactions).
 
-The [transaction reader](../crates/ahi-durable/src/transaction.rs) tracks the last complete revision. A transaction can span multiple lines. All of its lines must be present, ordered and intact before the revision advances. An operator entry includes its run ID, prompt digest and execution settings. The final assistant segment and turn result share a revision. The service saves the exact capped result, including text from before tool calls and truncation state. This duplicates at most 64 KiB of answer text per turn. It avoids reconstructing a different answer after restart.
+The [transaction reader](../crates/ahi-durable/src/transaction.rs) tracks the last complete revision. A transaction can span multiple lines. All of its lines must be present, ordered and intact before the revision advances. An operator entry includes its run ID, prompt digest and execution settings. The final assistant segment and turn result share a revision. The runtime saves the exact capped result, including text from before tool calls and truncation state. This duplicates at most 64 KiB of answer text per turn. It avoids reconstructing a different answer after restart.
 
 | Request on the same session | Current behavior |
 | --- | --- |
-| Same run and input while running | Follow the existing run. An outstanding approval stays with that run. |
+| Same run and input while running | A connected client can follow the run. A competing local process cannot acquire the writer. An outstanding approval stays with its owner. |
 | Same run and input after settlement | Return the stored document. No provider or tool call occurs. |
 | Changed input or different run during execution | Refuse the conflict. Preserve the admitted work. |
 | Writer died before settlement | Retain the pending request. A matching retry reports a session failure and unknown effects. Another submission cannot displace it. |
 | Session has a writer | Another process can inspect or export complete revisions. A second writer or competing import fails. |
 
-The [request checks](../src/service/mod.rs) compare the prompt, resolved workspace, execution mode, ordered skills, model, reasoning level and execution settings. A retry can omit the original policy path or thinking override. An explicit change conflicts. A session model switch also causes a conservative conflict on resubmission. The stored result remains accessible by run ID. An old session without a recorded request has limited replay information.
+The [request checks](../src/agent/runtime/admission.rs) compare the prompt, resolved workspace, execution mode, ordered skills, model, reasoning level and execution settings. A retry can omit the original policy path or thinking override. An explicit change conflicts. A session model switch also causes a conservative conflict on resubmission. The stored result remains accessible by run ID. An old session without a recorded request has limited replay information.
 
 Run `ahi session show <id>` before deciding how to recover. It shows unfinished runs and calls without paired results. A command start is evidence on the same call. A cancellation does not erase this evidence. Inspect the workspace and any external effects. Use a new session for further work after an interruption. No automatic continuation, approval replay or inference occurs. The detailed retry rules above remain a design for later runtime work.
 
 ### 3. Give local exec one complete turn
 
-Extract admission, run identity, mode and skill checks, budgets, approval waits, cancellation, deadlines and the effect ledger from the [current service](https://github.com/ahi-sh/ahi/blob/85cafc1/src/service/mod.rs#L763-L1037). Put them in the local owner. Move model and tool iteration out of the HTTP adapter. Route `ahi exec` and headless execution directly through this path. Cover commands, explicit skill loads, grouped reads and provider attempts with the same recording contract.
+**Implemented for [exec](../src/exec.rs) and headless runs.** Both call [Runtime::execute](../src/agent/runtime/mod.rs) with a typed request. The runtime takes the session writer, checks the selected model and resolves run identity under that lock. [Admission](../src/agent/runtime/admission.rs) checks settings, workspace, policy, skill IDs and session limits. A settled retry returns before provider setup. A new run commits its submission before work starts.
 
-**Pass when** a disposable headless run performs a real read, an approved edit and a denied call against a loopback provider. Compare file bytes, provider requests, result JSON, exit status and reopened history. An unattended approval must fail closed. A retry after a lost acknowledgement must not repeat the edit.
+The [turn owner](../src/agent/runtime/turn.rs) handles approvals, deadlines, cancellation, the effect ledger and settlement. Local exec receives tool progress, approval requests and the final document directly. It does not subscribe to serialized session entries. Only [explicit connections](../src/exec/connected.rs) use the wire. The service calls the same runtime while chat migration proceeds.
+
+The [iteration loop](../src/agent/backend/iteration.rs) loads explicit skills before inference and passes model calls through the same ordered tool loop. Commands and edits wait for confirmation. Independent reads can share a barrier. After request serialization, the [HTTP adapter](../src/agent/backend/http.rs) waits for a synchronized `provider_attempt` before dispatch. Each entry identifies the run, ordinal and previous input through its parent. It excludes credentials and provider payloads. A transport reconnect or credential renewal within that generation does not create another ordinal. A crash or cancellation between recording and transmission can leave an attempt with no corresponding provider request.
+
+The [local exec check](../.agents/skills/verify-live-harness/scripts/verify_local_exec.py) placed a listener on the default service socket. The old binary contacted it. The new binary left it untouched, read two files, made one permitted edit, refused one prohibited edit and denied an unattended approval. Both provider requests arrived after their attempt records. After loss of the result file, an identical retry restored the document with zero additional requests, unchanged session bytes and no second edit. Both feature configurations passed. See the [repeatable procedure](../.agents/skills/verify-live-harness/SKILL.md#session-recording-failures).
 
 ### 4. Move chat and local children onto that path
 
@@ -234,10 +238,11 @@ The [recording check](../.agents/skills/verify-live-harness/scripts/verify_recor
 | Case | File after exit | Provider requests | Exit | Effects |
 | --- | --- | ---: | ---: | --- |
 | Control | Both edits | 2 | 0 | `some` |
+| First attempt write fails | Unchanged | 0 | 7 | `none` |
 | Conflict before dispatch | Unchanged | 1 | 7 | `none` |
 | First result write fails | First edit only | 1 | 7 | `unknown` |
 
-Both failures returned a session error and left the turn open on disk. The same checks passed with all features enabled and with default features disabled. Inspect the workspace before deciding what to retry.
+All three failures returned a session error and left the turn open on disk. The same checks passed with all features enabled and with default features disabled. Inspect the workspace before deciding what to retry.
 
 A manual terminal check injected the same length conflict before a write in both standalone and service chat. Both displayed the failure, left the target absent and stopped after one provider request. A separate check disconnected the provider after a successful write. Neither engine repeated the write on blank Enter or resume.
 

@@ -161,14 +161,14 @@ enum Command {
         #[arg(long, value_name = "COMMAND")]
         via: Option<String>,
     },
-    /// Run one model turn from the command line and exit; the worker side of a coordinator.
+    /// Run one local model turn and exit.
     ///
     /// The prompt comes from -p, --prompt-file, or stdin. Tools are confined to
     /// --workdir (default: the current directory) and governed by its
     /// ahi.tools.yaml or an explicit --tools file; --headless answers every
     /// `ask` as denied, takes the prompt only from a file, and writes a
-    /// result document to --result-file. On a host where `ahi serve` is
-    /// running the turn goes through it; otherwise it runs in this process.
+    /// result document to --result-file. Both forms run in this process by
+    /// default. Only --socket and --via connect to a session service.
     /// The answer is on stdout, progress on stderr, and the exit code says
     /// how the turn ended: 0 ok, 1 turn failed, 2 usage, 3 configuration,
     /// 4 credential, 5 policy file, 6 cancelled or timed out, 7 session, 8
@@ -278,10 +278,10 @@ struct ExecArgs {
     /// Tool policy file instead of the working directory's ahi.tools.yaml; must lie outside it.
     #[arg(long, value_name = "FILE")]
     tools: Option<PathBuf>,
-    /// Seconds for the whole turn; a running command is clamped to what remains [default: 600].
+    /// Whole seconds for the turn, 1 to 3600. Commands share this limit [default: 600].
     #[arg(long, value_name = "SECS")]
     timeout: Option<u64>,
-    /// Caller-chosen id; a repeat with the same prompt is answered from the record.
+    /// Run ID within a session. A matching retry returns the recorded outcome.
     #[arg(long, value_name = "ID")]
     run_id: Option<String>,
     /// Refuse the run unless the prompt's SHA-256 is this hex digest.
@@ -305,7 +305,7 @@ struct ExecArgs {
     /// Use the server on this socket; fail if none answers.
     #[arg(long, value_name = "PATH")]
     socket: Option<PathBuf>,
-    /// Run in this process even when a server is live.
+    /// Use the default local runtime. Retained for existing scripts.
     #[arg(long)]
     standalone: bool,
     /// Reach a server through this command's stdio, e.g. "ssh host ahi connect".

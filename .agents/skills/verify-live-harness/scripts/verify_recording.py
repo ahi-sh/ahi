@@ -11,7 +11,7 @@ from pathlib import Path
 from threading import Thread
 
 
-def verify(binary: Path, case: str, root: Path) -> None:
+def verify(binary: Path, case: str, root: Path, attempt_limit: int = 0) -> int:
     state, work = root / "state", root / "work"
     state.mkdir()
     work.mkdir()
@@ -64,7 +64,9 @@ def verify(binary: Path, case: str, root: Path) -> None:
         thread.start()
         limits = resource.getrlimit(resource.RLIMIT_FSIZE)
         try:
-            if case == "result":
+            if case == "attempt":
+                resource.setrlimit(resource.RLIMIT_FSIZE, (attempt_limit, limits[1]))
+            elif case == "result":
                 resource.setrlimit(resource.RLIMIT_FSIZE, (4096, limits[1]))
             process = subprocess.run(
                 [binary, "--state-dir", state, "exec", "--standalone", "--format", "json",
@@ -82,25 +84,33 @@ def verify(binary: Path, case: str, root: Path) -> None:
         raise RuntimeError(f"{case} exited {process.returncode}: {process.stderr}")
     result = json.loads(process.stdout)
     transcript = state / "sessions" / (result["session"] + ".jsonl")
-    records = [json.loads(line) for line in transcript.read_bytes().split(b"\n")[:-1] if line]
+    lines = transcript.read_bytes().split(b"\n")
+    records = [json.loads(line) for line in lines[:-1] if line]
     first_line = target.read_text().splitlines()[0]
     print(case, "exit", process.returncode, "requests", len(requests),
           "file", first_line, "effects", result["effects"], "records", len(records))
-    expected = {"control": "finished", "intent": "value-0", "result": "changed"}[case]
+    expected = {"control": "finished", "attempt": "value-0", "intent": "value-0", "result": "changed"}[case]
     assert target.read_text() == original.replace("value-0", expected)
     if case == "control":
         assert process.returncode == 0 and result["status"] == "ok"
         assert len(requests) == 2 and records[-1]["type"] == "turn"
         assert [row["result"]["call_id"] for row in records if "result" in row
                 and row.get("role") == "tool"] == ["edit-0", "edit-1"]
+        assert records[2]["type"] == "provider_attempt"
+        return len(lines[0]) + len(lines[1]) + 2 + len(lines[2]) // 2
     else:
-        assert len(requests) == 1 and process.returncode == 7
+        assert len(requests) == (0 if case == "attempt" else 1) and process.returncode == 7
         assert result["status"] == "failed" and result["error"]["kind"] == "session"
         assert result["recording_error"] and all(row["type"] != "turn" for row in records)
-        if case == "intent":
+        if case == "attempt":
+            assert len(records) == 2 and records[1]["role"] == "operator"
+            assert lines[-1] and transcript.stat().st_size == attempt_limit
+            assert result["effects"] == "none"
+        elif case == "intent":
             assert result["effects"] == "none"
         else:
             assert result["effects"] == "unknown" and transcript.stat().st_size == 4096
+    return attempt_limit
 
 
 if __name__ == "__main__":
@@ -108,6 +118,7 @@ if __name__ == "__main__":
     parser.add_argument("--binary", required=True, type=Path)
     arguments = parser.parse_args()
     signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
-    for scenario in ("control", "intent", "result"):
+    limit = 0
+    for scenario in ("control", "attempt", "intent", "result"):
         with tempfile.TemporaryDirectory() as directory:
-            verify(arguments.binary.resolve(strict=True), scenario, Path(directory))
+            limit = verify(arguments.binary.resolve(strict=True), scenario, Path(directory), limit)
