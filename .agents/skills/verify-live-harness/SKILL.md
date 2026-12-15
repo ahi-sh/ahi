@@ -41,6 +41,18 @@ For skill discovery, start in a subdirectory of the fixture worktree. Check the 
 
 Local listeners, Unix sockets, and pseudo-terminals must be permitted. Keep failure captures for diagnosis. The probe stops its own service and removes its disposable state; it does not restart a user service. After a failure, correct the implementation or fixture and rerun this focused workflow before considering live inference.
 
+## Session recording failures
+
+Use this offline check when changing session admission, persistence, or the boundary between a tool request and its execution. Use a release binary built with `cargo build --release --locked --offline --bin ahi`. The host must permit a local HTTP listener. No external model or real user state is needed.
+
+1. Prepare two fresh temporary roots. Give each a disposable home, workspace, policy and state directory. Seed `record-0.txt` with `value-0` and a newline. Allow only a file write to that relative path. Set the default policy to deny.
+2. Use a scripted Chat Completions endpoint on `127.0.0.1` with an OS-assigned port. Configure only that endpoint in the temporary state's `models.json`. The repository's `scripts/eval-core-prompt.py` demonstrates the fixture protocol. Run `ahi --state-dir <state> exec --standalone --format json --model eval/fixture --tools <policy> --workdir <workspace> -p "Change value-0 to changed in record-0.txt."` with the disposable home.
+3. Return one streamed `edit_file` call with `{"path":"record-0.txt","old":"value-0","new":"changed"}`. Answer a second request with terminal text. In the control case, verify changed bytes, a paired call and result, a closed turn and a successful exit.
+4. Repeat in the second root. Immediately before sending the first tool response from the fixture, append one blank line to its single disposable session JSONL file. This changes the length under the writer. Confirm a recording conflict occurred. If the storage format changes, establish an equivalent write failure before interpreting the result.
+5. Compare file bytes, request count, session records, CLI exit status and `recording_error` separately. The proposed contract requires unchanged bytes, one request and a reported failure. A successful exit with a recording warning and a changed file demonstrates the gap. Do not retry the mutation. A fault after dispatch requires a separate check for unknown effects.
+
+Stop the fixture and discard only its temporary roots. A blocked listener or a failed control is inconclusive. This check covers recorded local exec. It gives no evidence about live inference, power loss or interactive display. See the [storage-first runtime audit](../../../docs/STORAGE_FIRST_RUNTIME.md) for baseline results and migration criteria.
+
 ## Search and mode verification
 
 Run `uv run --no-project --offline scripts/smoke-model-picker.py --binary target/debug/ahi --workspace-modes-only` for changes to mode or launch-directory handling. The nested fixture has different files at the same relative path under the Git root and the launch directory. It switches back from Full Access to Trusted and verifies the denial in both engines.

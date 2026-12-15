@@ -34,6 +34,7 @@ rustc-ice-*.txt
 # Keep local internal notes private; track reviewed architecture and runtime docs.
 docs/*
 !docs/MODULE_STRUCTURE.md
+!docs/STORAGE_FIRST_RUNTIME.md
 !docs/SKILLS.md
 !docs/WORKSPACE_TRUST.md
 !docs/CHAT_QUEUE.md
