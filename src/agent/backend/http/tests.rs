@@ -1194,7 +1194,7 @@ fn read_only_blocks_effects_even_under_a_permissive_policy_and_read_write_is_exp
                 (
                     "delegate",
                     "delegate",
-                    json!({"worker":"unconfigured", "prompt":"change files"}),
+                    json!({"local_profile":"workspace", "prompt":"change files"}),
                 ),
             ]);
         }

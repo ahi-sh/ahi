@@ -1,10 +1,15 @@
-# Local exec
+# Local execution
 
-`ahi exec` and `ahi exec --headless` now use the local process even when a daemon is listening. Existing `--standalone` scripts have the same behavior. A script that depends on a service must select it explicitly with `--socket <path>` or `--via <command>` during the transition. A writer conflict stops local execution. Inspect the session or wait for its owner to release it. The TUI uses the local runtime. A chat that holds a session prevents a second writer. Use `ahi session show <id>` for read-only inspection.
+`ahi`, `ahi tui`, `ahi exec` and `ahi exec --headless` run the agent in the invoking process. The session service and remote session routing have been removed.
+
+1. Finish or cancel active work with the old binary. If a service is running, use **the old binary** to run `ahi serve stop` with its original state and socket settings. The upgrade does not stop processes or delete sockets.
+2. Remove service start, stop and version checks from launch scripts. Use `ahi version release` for the installed version. `ahi serve`, `ahi connect` and `ahi version protocol` now return usage errors.
+3. Remove `--standalone`. A command with `--socket` or `--via` also fails with exit 2. Review the intended host and workspace before changing such a command. There is no remote session adapter.
+4. Keep `--state-dir` and `--session <id>`. A recorded chat holds its writer until exit or `/clear`. Wait for the writer to finish. Use `ahi session show <id>` to inspect a busy session. Opening a record never repeats a pending operation.
 
 # Session transactions
 
-New sessions use schema 2. Read-only commands can still inspect schema 1. Before upgrading, finish or cancel active work with the old binary. Use the updated binary for every process that writes sessions. The service protocol is unchanged. An older running service still uses the previous recording behavior.
+New sessions use schema 2. Read-only commands can still inspect schema 1. Use the updated binary for every process that writes sessions.
 
 The first append to a legacy session preserves the original file in `sessions/v1/<id>.jsonl`. A locked, validated replacement then takes its place at `sessions/<id>.jsonl`. The archive includes any torn tail. A conflicting archive stops conversion. Check both histories before taking further action. No repository operation migrates the operator's data at build time.
 
@@ -79,34 +84,11 @@ remaining work.
 
 ## Terminal hosting and delegation
 
-`ahi terminal-host` is a new operator-only command; it does not replace `ahi tui`,
-`ahi --session`, `ahi serve`, or `ahi connect`. Its `--host-session` identifies a
-native Rex session or hc core namespace, never a saved ahi conversation.
-See the [README glossary and command guide](README.md#ahi-terminal-host) for
-explicit target selection, native behavior differences, limits, exit codes,
-and side-effect-free `--dry-run` examples. No backend installation, live service
-access, terminal creation, or OSC 7501 interoperability check was part of the
-fixture verification. Existing session files and policy grants are unchanged.
+[`ahi terminal-host`](README.md#ahi-terminal-host) remains available to operators. Its `--host-session` selects a native Rex session or hc namespace. It cannot attach to an agent turn. Policy-controlled SSH commands and model provider connections are independent of session ownership.
 
-**Delegation now requires `AHI_DELEGATE_VIA`.** The removed default,
-`hc connect --worker {worker}`, was not a working contract: hc 0.1.21 has no
-`--worker` option, and `hc connect` carries hc's protocol rather than ahi's.
-Changing that flag to `--session` would not fix the protocol mismatch.
+Remove `AHI_DELEGATE_VIA` and `AHI_DELEGATE_REX_SERVER` from the launch environment. Either setting disables delegation. `ahi doctor` diagnoses obsolete settings. Rules using `match.worker` or `local_profile: rex-scratch` are rejected. Old remote grants never authorize local work.
 
-Configure a connector that speaks ahi's session protocol, for example:
-
-```sh
-export AHI_DELEGATE_VIA='ssh -- {worker} ahi connect'
-ahi doctor
-```
-
-This example deliberately maps worker labels to operator-managed SSH aliases.
-If labels are not SSH aliases, provide an explicit routing wrapper instead.
-The template is split into argv without a shell, then `{worker}` is substituted.
-Unset or blank configuration fails before starting a connector; existing valid
-explicit connectors continue to work. This changes the invalid delegation
-default, not tool authorization or the meaning of a worker's result. No label
-registry or automatic transport bridge has been introduced.
+To opt into a foreground child, review the [workspace example](examples/tools/delegate.yaml). Choose `local_profile: workspace` only when the task may use the parent checkout. The parent waits. A child cannot delegate, inherit Full Access or answer an approval. Follow up through the parent using the child session ID. Read existing child histories with `ahi session show <id>`. Detached and remote workers have no automatic replacement.
 
 ## Precommit commands
 

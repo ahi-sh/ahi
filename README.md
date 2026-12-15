@@ -1,34 +1,8 @@
 # ahi
 
-## Subagent design ([#123](https://github.com/ahi-sh/ahi/issues/123))
-
-**ahi owns the subagent; Rex keeps it attachable; ahi’s durable session store keeps its conversation recoverable.**
-
-- **ahi** admits each task, enforces the delegated mode against the workspace’s active permissions at admission, runs the child, and reports its status.
-- **Rex** gives each child its own multiplexer session. Clients can attach and detach without owning or cancelling the run.
-- **Durable history** uses ahi’s session recorder and JSONL store, with tool presentation records from `ahi-durable`. Rex scrollback is useful to an attached client, but it is not the authoritative transcript or proof that a run completed.
-
-**Idle means ready for another turn, not closed.** In this design, the child ahi process stays at its prompt in the same Rex session until the orchestrator or the child explicitly closes it. A follow-up starts a new run in the same ahi conversation with a fresh permission check.
-
-The child reports its state to Rex through the **Program Status Protocol (OSC 7501)**: `working` during a run, `blocked` when waiting for input, and `idle` when ready. `done` or `error` reports how the last run ended, not that the child exited. Clients can use Rex to see which child needs attention without parsing its screen. For the recorded outcome of a particular run, the orchestrator queries ahi by run ID.
-
-## Delegation glossary
-
-| Term | Meaning in ahi |
-| --- | --- |
-| **Delegation** | Asking another ahi worker to carry out a bounded task under an approved mode. |
-| **Orchestrator** | The parent that delegates work, tracks its outcome, and decides whether to follow up, cancel a run, or close a child. The parent can keep chatting while the child works. |
-| **Subagent (child)** | The ahi worker that does the delegated work. A resident child stays open between runs. Its **child ID** identifies it across those runs. |
-| **ahi session** | The child’s recorded conversation: prompts, replies, tool calls, and results. A follow-up uses that history; closing the live child does not delete it. |
-| **Rex session** | The multiplexer session that hosts the live child. Its **Rex session ID** tells a client where to attach, not which run to inspect. |
-| **Run (assignment)** | One admitted piece of work, from acceptance to completion, failure, cancellation, or timeout. Its **run ID** identifies the work to inspect or cancel. For a local Rex child, this is the **assignment ID**. The first run uses the child ID; later runs have distinct IDs. |
-| **Turn** | One prompt and the model and tool calls needed to answer it. Prompts queued together at admission can span several turns in one run. A follow-up submitted later starts a new run in the same ahi session. |
-| **Admission** | The service’s permission check before accepting a run. The delegated mode cannot grant more than the caller or the workspace permits at that moment; a follow-up cannot widen the child’s existing permissions. |
-| **Idle** | The child is open and ready for another run. Detaching disconnects a client; cancelling stops a run; closing ends the live child. |
-
-For tool, policy, and terminal-host terminology, see the [general glossary](#glossary).
-
 ## Overview
+
+Chat, exec and headless turns run in the foreground. Each recorded session has one writer. Exit and reopen it by ID to continue. See [local execution and recovery](docs/STORAGE_FIRST_RUNTIME.md#rewrite-sequence) and the [upgrade guide](MIGRATING.md#local-execution).
 
 `ahi` is a Rust library and command-line tool for working on software projects:
 
@@ -147,7 +121,7 @@ A repository can carry up to four ahi-related files, one per job. The two allowl
 | --- | --- | --- |
 | `.pre-commit-config.yaml` | Which hooks run; upstream pre-commit format | `ahi precommit run`, `ahi precommit migrate` |
 | `ahi.hooks.yaml` | Which local `system`/`script` hooks may execute, by id and exact entry (`action: hook`) | `ahi precommit run` |
-| `ahi.tools.yaml` | Which builtin tools the model may call, where, and whether to ask: `action: tool_call` for `read_file`, `list_dir`, `find_files`, `search_files`, `search_code`, `lookup_symbol`, `preview_replacement`; `action: file_write` for `edit_file`, `edit_lines`, `write_file`; `action: command` for `run_command` by argv prefix; `action: delegate` for `delegate` by worker label; `action: skill` for the skills the model may load, by name | `ahi tui` |
+| `ahi.tools.yaml` | Which builtin tools the model may call, where, and whether to ask: `action: tool_call` for `read_file`, `list_dir`, `find_files`, `search_files`, `search_code`, `lookup_symbol`, `preview_replacement`; `action: file_write` for `edit_file`, `edit_lines`, `write_file`; `action: command` for `run_command` by argv prefix; `action: delegate` for `delegate` with `local_profile: workspace`; `action: skill` for the skills the model may load, by name | `ahi tui` |
 | `ahi.dev.yaml` | The development image, tag, shell, and runtime this repository prefers; grants nothing | `ahi dev` |
 
 ## Commands
@@ -170,7 +144,6 @@ Every subcommand also accepts global flags: `-c/--config <path>` selects the con
 | [`ahi --session <id>` / `ahi tui [--refresh] [--session <id>] [--no-history]`](#ahi-tui) | Pick models, register gateways and run local chat with policy checks. |
 | [`ahi session list\|show\|export\|import`](#ahi-session) | List recorded sessions, print one, copy one out of the store, or bring one in. |
 | [`ahi exec --model <gateway/model> (-p <text> \| --prompt-file <path> \| stdin)`](#ahi-exec) | Run one local turn with policy checks, a recorded result and an exit code. |
-| [`ahi serve [start\|stop\|version]`, `ahi connect`](#ahi-serve) | Serve ahi's structured session protocol on a Unix socket; bridge stdio to that socket for `ssh host ahi connect`; `--via <command>` attaches a chat or a turn to a server elsewhere. |
 | [`ahi login`](#ahi-login) | Sign in with ChatGPT in the browser. |
 | [`ahi dev [build\|run\|shell\|status\|clean]`](#ahi-dev) | Open a shell, or run a command, in the published development image with the working directory mounted. |
 | [`ahi sandbox check`](#ahi-sandbox) | Report the containment backend this host offers and whether an outer sandbox is already active. |
@@ -347,7 +320,7 @@ New workspaces open in **Plan** without a prompt. Plan can read the checkout, in
 **Full Access** is Trusted plus file tools on absolute host paths (`read_file`, `list_dir`, `find_files`, `search_files`, `edit_file`, `edit_lines`, `write_file` accept `/absolute/paths` spelled exactly as on disk). It is only reachable from `/mode`, asks for confirmation every time, is never remembered, and Alt+M never cycles into it. Symbolic links, ahi's own directories, protected files and output caps are enforced the same way outside the workspace; commands keep a workspace working directory.
 
 **Shift+Tab** cycles thinking effort (off, minimal, low, medium, high) without changing permissions. Ctrl+T still cycles effort. **Alt+M** cycles execution modes without changing your draft. **`/mode`** searches built-in and workspace choices. Selecting Trusted bypasses custom rules without changing the policy file. Changes during generation apply to the next turn, not an already running command. While a command runs, its stdout appears in one updating transcript block. The final result replaces that block; Ctrl+O expands captured stdout/stderr and the full write diff. **`/mode revoke`** forgets workspace trust. See
-[Workspace trust](docs/WORKSPACE_TRUST.md) for persistence, service boundaries,
+[Workspace trust](docs/WORKSPACE_TRUST.md) for persistence, local execution,
 and headless behavior.
 
 #### Tools and policy
@@ -358,7 +331,7 @@ Use `inspect_source` to read a file outline or trace the entry point selected by
 
 Use `inspect_build_context` to identify the header, Python module, Cargo features or HDL parameters selected by a build. For commands on another host, a tool policy can authorize an argument prefix on a saved SSH target. A chat can use local tools and several approved hosts in the same turn. [Build evidence and per-call SSH](docs/BUILD_CONTEXT.md)
 
-In Policy mode (also the noninteractive `ahi exec` default), tools are off unless the working directory has an `ahi.tools.yaml` rule that approves one, for every provider. ahi registers built-in tools. Ordinary file search runs in process. Semantic and structural tools can call an operator-installed analyzer on scoped source. See [Source search and replacement previews](docs/SOURCE_SEARCH.md) for the tool arguments, providers, and limits. Read-only, under `action: tool_call`: `read_file` (a file as numbered `N | text` lines, 250 per page by default and 1,000 at most within 64 KiB, including the header and continuation notice; each nonempty page starts with `[lines a-b of N]` and gives the next offset when more lines remain), `list_dir`, `find_files` (glob over names or paths, honoring `.gitignore`), and `search_files` (regular expression or literal, `path:line:text`; `context_lines`, 0 to 5, adds the surrounding lines as `path:line-text` with `--` between distant groups, never counted toward the match limit). File-changing, under `action: file_write`: `edit_file` (replace text that occurs exactly once, or every occurrence with `replace_all`), `edit_lines` (replace, grow, or delete whole line ranges of one file in up to 64 non-overlapping hunks, addressed against the original file and applied in one atomic write; the model receives counts and the affected line ranges, and the local transcript displays the diff), and `write_file` (create a file, or replace one with `overwrite`). A `file_write` rule names one of `edit_file`, `edit_lines`, `write_file`, or none of them for all three, so creating files and editing existing ones are approved separately. Task-handing, under `action: delegate`: `delegate` gives a task to a worker named by label (another `ahi serve`, reached through an explicitly configured `AHI_DELEGATE_VIA` command speaking ahi's session protocol; there is no default connector) and returns its answer, status, and `effects`; a rule approves a label with `match.worker` and never names a host. Skill-reading, under `action: skill`: `load_skill` returns the text of a skill (`.agents/skills/<name>/SKILL.md` at the Git worktree root, or in the working directory outside Git, or `~/.agents/skills/<name>/SKILL.md` on the operator's host (using the OS-resolved home directory, independent of ahi config/state overrides)) as a tool result with the authority of any file read, none; a rule names one scoped skill ID (`match.skill`) or explicitly opts in to `operator/*`, deny-by-default, and the tool is advertised only when an approved skill exists and validates, with approved automatic skills and explicitly selected manual-only skills listed in its description. Program-running, under `action: command`: `run_command` takes an argv list and a working directory, spawns no shell, and is approved by `match.argv`, a token-by-token prefix (`[cargo, test]` approves `cargo test --all-features`, not `cargo publish`); it runs with the hook runner's scrubbed environment plus the rule's `toolchain_env`, returns the exit code and capped stdout and stderr, and is killed at its timeout or when the turn is cancelled, together with every process it started (the program leads its own process group on Unix). Commands run on the host in this alpha; run `ahi tui` inside `ahi dev run` for a container boundary. All tools use software path checks within the working directory, never follow symbolic links, exclude ahi's own directories, and return bounded output; writes are atomic, append a hash-only line to `audit.log`, and can never touch `ahi.tools.yaml`, `ahi.hooks.yaml`, `ahi.dev.yaml`, `.pre-commit-config.yaml`, `.gitignore`, `.git`, `.agents` or `.ahi` itself, or anything under `.agents/skills` or the retired `.ahi/skills` (so a model cannot author a skill it later loads). The approval prompt for a write shows the path and line counts, never the text. These in-process checks are not an OS sandbox. A rule with `ask: true` shows an approval prompt in chat that lists the answers for each call: move the highlight with **↑/↓** and apply it with **Enter**, jump to another numbered call with **Shift+↑/↓**, or press the answer's letter (**y** once, **s** for this session under the shown directory and destination, **n** deny, **a** approve the rest, **Esc** deny the rest). Dismissing the prompt cancels the whole batch, including calls a rule had approved. Model output and tool results never grant authority. In Policy mode, without the file no `tools` are sent and requested calls fail with `tool execution is disabled`. Interactive Read-write and Read-only modes are separate explicit choices; see workspace trust above. `ahi tui --tools <file>` uses that policy file instead of the working directory's `ahi.tools.yaml`; it must exist and parse, and its rule paths still apply to the working directory. `examples/tools` holds ready-made policies for trying the tools. Approved file contents are sent to the selected provider. Invalid/incomplete calls fail closed; raw tool arguments are not printed in notices or errors.
+In Policy mode (also the noninteractive `ahi exec` default), tools are off unless the working directory has an `ahi.tools.yaml` rule that approves one, for every provider. ahi registers built-in tools. Ordinary file search runs in process. Semantic and structural tools can call an operator-installed analyzer on scoped source. See [Source search and replacement previews](docs/SOURCE_SEARCH.md) for the tool arguments, providers, and limits. Read-only, under `action: tool_call`: `read_file` (a file as numbered `N | text` lines, 250 per page by default and 1,000 at most within 64 KiB, including the header and continuation notice; each nonempty page starts with `[lines a-b of N]` and gives the next offset when more lines remain), `list_dir`, `find_files` (glob over names or paths, honoring `.gitignore`), and `search_files` (regular expression or literal, `path:line:text`; `context_lines`, 0 to 5, adds the surrounding lines as `path:line-text` with `--` between distant groups, never counted toward the match limit). File-changing, under `action: file_write`: `edit_file` (replace text that occurs exactly once, or every occurrence with `replace_all`), `edit_lines` (replace, grow, or delete whole line ranges of one file in up to 64 non-overlapping hunks, addressed against the original file and applied in one atomic write; the model receives counts and the affected line ranges, and the local transcript displays the diff), and `write_file` (create a file, or replace one with `overwrite`). A `file_write` rule names one of `edit_file`, `edit_lines`, `write_file`, or none of them for all three, so creating files and editing existing ones are approved separately. The `delegate` tool runs a [local child](#local-child-sessions) and returns its answer, status and effects. In Policy mode, use `action: delegate` with `match.local_profile: workspace`. Skill-reading, under `action: skill`: `load_skill` returns the text of a skill (`.agents/skills/<name>/SKILL.md` at the Git worktree root, or in the working directory outside Git, or `~/.agents/skills/<name>/SKILL.md` on the operator's host (using the OS-resolved home directory, independent of ahi config/state overrides)) as a tool result with the authority of any file read, none; a rule names one scoped skill ID (`match.skill`) or explicitly opts in to `operator/*`, deny-by-default, and the tool is advertised only when an approved skill exists and validates, with approved automatic skills and explicitly selected manual-only skills listed in its description. Program-running, under `action: command`: `run_command` takes an argv list and a working directory, spawns no shell, and is approved by `match.argv`, a token-by-token prefix (`[cargo, test]` approves `cargo test --all-features`, not `cargo publish`); it runs with the hook runner's scrubbed environment plus the rule's `toolchain_env`, returns the exit code and capped stdout and stderr, and is killed at its timeout or when the turn is cancelled, together with every process it started (the program leads its own process group on Unix). Commands run on the host in this alpha; run `ahi tui` inside `ahi dev run` for a container boundary. All tools use software path checks within the working directory, never follow symbolic links, exclude ahi's own directories, and return bounded output; writes are atomic, append a hash-only line to `audit.log`, and can never touch `ahi.tools.yaml`, `ahi.hooks.yaml`, `ahi.dev.yaml`, `.pre-commit-config.yaml`, `.gitignore`, `.git`, `.agents` or `.ahi` itself, or anything under `.agents/skills` or the retired `.ahi/skills` (so a model cannot author a skill it later loads). The approval prompt for a write shows the path and line counts, never the text. These in-process checks are not an OS sandbox. A rule with `ask: true` shows an approval prompt in chat that lists the answers for each call: move the highlight with **↑/↓** and apply it with **Enter**, jump to another numbered call with **Shift+↑/↓**, or press the answer's letter (**y** once, **s** for this session under the shown directory and destination, **n** deny, **a** approve the rest, **Esc** deny the rest). Dismissing the prompt cancels the whole batch, including calls a rule had approved. Model output and tool results never grant authority. In Policy mode, without the file no `tools` are sent and requested calls fail with `tool execution is disabled`. Interactive Read-write and Read-only modes are separate explicit choices; see workspace trust above. `ahi tui --tools <file>` uses that policy file instead of the working directory's `ahi.tools.yaml`; it must exist and parse, and its rule paths still apply to the working directory. `examples/tools` holds ready-made policies for trying the tools. Approved file contents are sent to the selected provider. Invalid/incomplete calls fail closed; raw tool arguments are not printed in notices or errors.
 
 ```yaml
 # ahi.tools.yaml
@@ -417,7 +390,7 @@ Use **`/mouse on`** to re-enable application mouse handling: the wheel scrolls t
 
 For a gateway with a private CA, add `"tlsCaFile": "/absolute/path/to/gateway-ca.pem"` alongside its `baseUrl` in `models.json`. The PEM bundle is the trust store for direct HTTPS turns and registered catalog refreshes for **that provider only**. Other providers keep their default public roots. Certificate chain, validity, and hostname checks still apply: the hostname or IP address in `baseUrl` must match the server certificate. Redirects are not followed, and these direct requests do not use an environment proxy.
 
-Configure the file before refreshing a private catalog; initial URL discovery does not accept trust settings from the network. Trust does not supply catalog authorization. For `ahi serve`, configure the provider, PEM path and any credential environment variable **on the server**. The TUI does not upload the PEM or the key.
+Configure the file before refreshing a private catalog; initial URL discovery does not accept trust settings from the network. Trust does not supply catalog authorization. Configure the provider, PEM path and credential environment in the process running ahi.
 
 #### Editing models.json
 
@@ -474,9 +447,9 @@ removed_emphasis = "#8c3232"
 
 Missing files or keys use these defaults without writing configuration. Invalid colors, unknown keys, and invalid padding values stop startup with the filename and parse error. Complete examples are in `examples/tui/`. Menu colors and syntax-token palettes are not configurable through these files yet.
 
-Edit previews show all generated unified-diff hunks with old/new line numbers, red removed text, green added text, and stronger backgrounds for changed words. Long diff lines wrap instead of being clipped at 400 characters; previews no longer stop at 200 rows. Ctrl+O shows the local capture. In older sessions, the collapsed and expanded headers identify results that the former per-turn limit shortened. `run_command` reports the subprocess exit code in new tool records and in `exec -v`; an approved program that exits 126 is a failed command, not a policy denial. Search results JSON-quote paths containing colons or quotes; ambiguous historical rows stay readable without a guessed file link. Command-output and read-preview limits are unchanged. Tool presentation is recorded with the session: edit before/after text, command argv and separated output streams, search/read metadata, exit codes, and durations survive resume and export/import. The service-backed live TUI uses the same records. Older sessions without presentation metadata still load with their original plain previews. Presentation data is not sent to the model.
+Edit previews show all generated unified-diff hunks with old/new line numbers, red removed text, green added text, and stronger backgrounds for changed words. Long diff lines wrap instead of being clipped at 400 characters; previews no longer stop at 200 rows. Ctrl+O shows the local capture. In older sessions, the collapsed and expanded headers identify results that the former per-turn limit shortened. `run_command` reports the subprocess exit code in new tool records and in `exec -v`; an approved program that exits 126 is a failed command, not a policy denial. Search results JSON-quote paths containing colons or quotes; ambiguous historical rows stay readable without a guessed file link. Command-output and read-preview limits are unchanged. Tool presentation is recorded with the session: edit before/after text, command argv and separated output streams, search/read metadata, exit codes, and durations survive resume and export/import. Older sessions without presentation metadata still load with their original plain previews. Presentation data is not sent to the model.
 
-Each serialized tool detail is limited to 512 KiB to leave room for the bounded result text within the service's 2 MiB frame limit. Larger previews display an explicit omission explanation instead of a partial or misleading diff; the result and duration remain recorded. This applies in standalone and service-backed chat. Session files now retain more source/output data and can reach their existing 64 MiB budget sooner; keep exported sessions private.
+Each serialized tool detail is limited to 512 KiB. Larger previews display an explicit omission explanation instead of a partial or misleading diff; the result and duration remain recorded. Session files now retain more source/output data and can reach their existing 64 MiB budget sooner; keep exported sessions private.
 
 ### ahi session
 
@@ -517,15 +490,9 @@ One model turn and exit. `ahi exec --model local/vendor/model -p "summarize the 
 
 stdout carries the answer, or the whole document with `--format json`; stderr carries diagnostics and, with `--headless` or `-v`, one progress line per tool call (name, target, exit code; never arguments or output). Exit codes: 0 ok, 1 the turn failed, 2 usage, 3 configuration (`models.json`, gateway, model), 4 credential, 5 policy file, 6 cancelled or timed out, 7 session (unknown id, a `--run-id` reused for another prompt or skill selection), 8 the result file could not be written. `--timeout <secs>` (default 600) bounds the whole turn, including a running command; SIGINT, SIGTERM, and SIGHUP cancel it and the document says `cancelled` with the ledger so far. `--run-id <id>` makes the turn idempotent per session: a matching retry after settlement returns the recorded outcome. Another local writer is refused while the session is busy. A changed prompt, workspace, model, mode, ordered skill selection or explicit execution setting can cause a conflict. The option `--prompt-sha256 <hex>` refuses a prompt file that arrived changed. `--session <id>` continues a recorded session (see `ahi session`); every turn is recorded. `--check` validates the arguments, files, model, and credential and exits without a turn. `--thinking <level>` sets the reasoning effort for the turn.
 
-**Local execution is the default**, including `--headless`. The process owns the session writer and calls the [local runtime](docs/STORAGE_FIRST_RUNTIME.md#3-give-local-exec-one-complete-turn) directly. It skips socket discovery even when a daemon is running. Existing scripts can keep `--standalone`. Only an explicit `--socket <path>` or `--via <command>` selects a session service. A failed connection stops the command.
+`ahi exec` and `ahi exec --headless` take the session writer and call the [local runtime](docs/STORAGE_FIRST_RUNTIME.md#3-give-local-exec-one-complete-turn) directly. A second writer stops before inference. Use `ahi session show <id>` to inspect the latest complete records.
 
 If a result file is lost, repeat the same request with `--session <id> --run-id <id>` and an unused result path. If the writer stopped before settlement, inspect `ahi session show <id>` and the workspace. A pending request can have effects. Opening it never repeats the work.
-
-### ahi serve
-
-`ahi serve` is the session service: one process per user per host that holds sessions for connected clients, listening on a Unix socket (`$XDG_RUNTIME_DIR/ahi/serve.sock`, else `<state>/run/serve.sock`, mode 600 in a directory of mode 700). It speaks one JSON object per line in each direction, using ahi's own protocol, not hc's terminal-control protocol: requests (`session.create`, `turn.submit`, `session.subscribe`, `ask.answer`, `turn.cancel`, …) get one answer each, and a subscribed connection receives the session's entries, streamed text, approval requests, and turn results as events. There is no network listener, no token, and no TLS: whoever can open the socket is its owner, and across machines ssh carries the bytes. The server never idles out; `ahi serve stop` ends it (open turns are cancelled and given 5 s to close), as do SIGTERM and SIGINT. `ahi serve start` starts one detached when none answers and prints the socket path; Chat never starts it. `-v` logs each request's method on stderr. A second `ahi serve` on a live socket is refused; a socket file nothing answers on is removed as a crash's leftover.
-
-`ahi exec --via …` attaches to a server elsewhere through an explicitly chosen command whose stdio carries ahi's protocol. `ahi connect` copies stdin to the socket and the socket to stdout until either side closes, and its exit code says which: 0 when stdin ended, 3 when the server closed first, 1 when nothing answered. `ssh host ahi connect` is therefore a remote connection to that host's service with ssh's authentication and nothing else, not a Rex or hc terminal-control connection. A protocol smoke request can use `printf '{"id":1,"method":"health","params":{}}\n' | ahi connect`. Not available on Windows, where `ahi exec` runs in its own process.
 
 ### ahi login
 
@@ -560,7 +527,7 @@ The image reference is the first of `--image`, `AHI_DEV_IMAGE`, `image` in the w
 
 ### Local child sessions
 
-A recorded parent can use the `delegate` tool under an explicit workspace rule. The parent waits for the child and receives its status and effect summary. The child uses a separate session and shares the workspace. It cannot delegate or inherit Full Access. An approval that requires a person fails closed.
+In Policy mode a recorded parent can use the `delegate` tool under a workspace rule. Trusted mode permits local delegation. Plan mode prohibits it. The parent waits for the child and receives its status and effect summary. The child uses a separate session and shares the workspace. It cannot delegate or inherit Full Access. An approval that requires a person fails closed.
 
 ```yaml
 version: 1
@@ -578,12 +545,14 @@ Detection only in this version; nothing is confined yet. `ahi sandbox check` pri
 
 ## Glossary
 
-For children, sessions, runs, and turns, see the [delegation glossary](#delegation-glossary).
-
 | Term | Meaning in ahi |
 | --- | --- |
+| **Session** | A recorded conversation. Its ID identifies the history across restarts. |
+| **Turn** | One operator prompt, the provider requests and tool exchanges it needs, and its outcome. |
+| **Run ID** | Identifies one submission within a session. Retrying a settled request with identical inputs returns the saved result. |
+| **Child** | A [local session](#local-child-sessions) that the parent admits for a bounded task. A follow-up uses the same child ID and a fresh run ID. |
 | **Primitive** | A capability with a clear owner, such as tools, policy, sessions, or terminal hosting. Usually a Rust module, not a plugin or separate crate. |
-| **Agent runtime** | The loop that asks a model for a response, executes authorized tool calls, and continues the turn. Its separation from chat presentation is still planned. |
+| **Agent runtime** | The loop that asks a model for a response, executes authorized tool calls, and continues the turn. Chat and headless execution share this runtime. |
 | **Provider / gateway** | A provider implements a model API; a gateway exposes models through a configured endpoint. Neither owns tool authorization. |
 | **Tool** | A compiled, model-callable operation such as `read_file`, `edit_file`, or `run_command`. Its implementation is separate from permission to run it. |
 | **Tool policy / approval** | Workspace mode rules authorize capabilities. An approval answers a particular permission request; model text and tool output cannot grant authority. |
@@ -593,15 +562,14 @@ For children, sessions, runs, and turns, see the [delegation glossary](#delegati
 | **Terminal host** | An external multiplexer server that provides persistent terminals and runs programs in them. `terminal_host` is ahi's interface to Rex (primary) and hc. It does not implement a multiplexer. |
 | **Terminal / shell / UI client** | A terminal supplies program input/output; a shell is one program that can run in it. A graphical UI client displays terminals. Ahi does not manage the external client's windows, layout, or focus. |
 | **Execution target** | The selected server/core and local or remote execution namespace. Native Windows and WSL are different targets, even on one physical computer. |
-| **Terminal handle** | A backend- and target-qualified native terminal ID. It is not an ahi session ID, worker label, or currently focused pane. Local core IDs are not portable to another machine. |
-| **Session service / connector** | `ahi serve` owns structured session operations. `ahi connect` carries that protocol over stdio, including through SSH. `hc connect` carries a different protocol. |
+| **Terminal handle** | A backend- and target-qualified native terminal ID. A terminal handle cannot identify a saved ahi conversation or authorize a child. Local core IDs are not portable to another machine. |
 | **Program status** | Advisory OSC 7501 reports such as working or blocked. They are neither structured agent replies nor authorization or proof that a process exited. |
 | **Durability / ledger** | Stored conversation and execution facts, including tool presentation details. Rendering and authorization remain application responsibilities. |
-| **Conversation resume / crash recovery** | Resume restores a saved conversation. Crash recovery would reconcile unfinished effects and permissions; it is not implemented by conversation resume. |
+| **Conversation resume / crash recovery** | Resume restores committed history. An unresolved run blocks further turns. Inspect the record and workspace before starting a new session. |
 | **Containment / development environment** | Containment restricts what a process can access. `ahi dev` launches a development container; software path checks and terminal multiplexing are not OS sandboxes. |
 
 See the [module plan](docs/MODULE_STRUCTURE.md) for implemented versus proposed ownership.
-The [local runtime rewrite plan](docs/STORAGE_FIRST_RUNTIME.md) proposes removing `ahi serve` entirely. It covers tool recovery, performance measurements and the [later evaluation of tool extensions](docs/TOOLS_AND_IP_ARCHITECTURE.md#after-the-local-runtime). The commands above describe the current release.
+The [storage-first audit](docs/STORAGE_FIRST_RUNTIME.md) covers the local runtime, tool recovery, performance measurements and the [later evaluation of tool extensions](docs/TOOLS_AND_IP_ARCHITECTURE.md#after-the-local-runtime).
 
 ## Files and directories
 
@@ -611,7 +579,7 @@ ahi keeps its own files in the XDG base directories, each with an `ahi` child:
 | --- | --- | --- |
 | `models.json`, `padding.toml`, `theme.toml` | `$XDG_CONFIG_HOME/ahi` | `~/.config/ahi` |
 | `credentials/openai.json`, `openai-device-id` | `$XDG_DATA_HOME/ahi` | `~/.local/share/ahi` |
-| `selection`, `thinking`, `audit.log`, `sessions/`, `run/serve.sock` (without `$XDG_RUNTIME_DIR`) | `$XDG_STATE_HOME/ahi` | `~/.local/state/ahi` |
+| `selection`, `thinking`, `audit.log`, `sessions/` | `$XDG_STATE_HOME/ahi` | `~/.local/state/ahi` |
 | `catalogs/`, `objects/sha256/` | `$XDG_CACHE_HOME/ahi` | `~/.cache/ahi` |
 
 An XDG variable counts only when it is an absolute path, as the specification requires. On Windows without XDG variables the categories live under `%LOCALAPPDATA%\ahi\{config,data,state,cache}`. `--state-dir`, or `AHI_STATE_DIR`, puts every category under one directory for portable or sandboxed setups; `--cache-dir`, or `AHI_HOME`, moves the cache alone. Without a home directory, set the XDG variables or `--state-dir`. ahi never reads `~/.pi`, and it does not move files from older locations: `ahi doctor` prints the directories in use. Earlier versions kept everything in `~/.local/share/ahi`; move `models.json` from there to `~/.config/ahi/`, or pass `--state-dir ~/.local/share/ahi` to keep the old layout.
@@ -660,16 +628,7 @@ cargo build --release
 ./target/release/ahi --version
 ```
 
-`ahi --version` and `ahi version` print only the client release (`ahi` followed by the root manifest version and a newline), without contacting a daemon. From a checkout, use `cargo run -- --version` or `cargo run -- version`. `scripts/smoke-version.sh` checks that line against the root manifest.
-
-For CI, select a field to get just its value and a newline on stdout:
-
-| Field | Client (no daemon needed) | Running daemon (never starts one) |
-| --- | --- | --- |
-| Release, e.g. `0.28.1` | `ahi version release` | `ahi serve version release` |
-| Session protocol, e.g. `1` | `ahi version protocol` | `ahi serve version protocol` |
-
-From the checkout, for example: `protocol=$(cargo run --quiet -- version protocol)`. Server queries accept `--socket <path>`. If the server is unreachable or doesn't report the requested field, the command exits nonzero, writes a diagnostic to stderr, and prints nothing on stdout.
+`ahi --version` and `ahi version` print `ahi` followed by the release number. Use `ahi version release` for the number alone. `scripts/smoke-version.sh` checks the version against the root manifest.
 
 Deterministic Python tests live in `tests/python/`. Run them from the repository root with `uv run --no-project --python 3.11 --with-requirements tests/python/requirements.txt python -m pytest -q` (or install that requirements file in a Python 3.11+ venv and run `python -m pytest -q`). The tests need no network or model after dependency installation. PTY checks and opt-in live evaluations remain explicit `scripts/` commands; pytest never launches them by discovery.
 

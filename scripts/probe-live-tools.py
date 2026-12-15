@@ -74,7 +74,7 @@ def main():
             if args.group and group not in args.group:
                 continue
             proc = subprocess.run(['cargo', 'run', '--quiet', '--locked', '--', '--state-dir', str(state), 'exec', '-p', prompt,
-                                   '--model', args.model, '--workdir', str(work), '--tools', str(policy), '--standalone',
+                                   '--model', args.model, '--workdir', str(work), '--tools', str(policy),
                                    '--timeout', '60', '--thinking', 'off', '--format', 'json'], capture_output=True, text=True, timeout=110)
             if not proc.stdout.strip():
                 raise RuntimeError(f'{group}: no result (exit {proc.returncode}); {proc.stderr[-500:]}')

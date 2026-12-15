@@ -18,7 +18,7 @@ cargo build --locked --bin ahi
 uv run scripts/smoke-model-picker.py --binary target/debug/ahi --queue-manager-only --capture-directory target/chat-queue-captures
 ```
 
-This probe uses disposable state and a loopback HTTP fixture in local chat. It needs POSIX pseudo-terminals, local listeners, and Unix sockets. It does not need personal credentials or an external model service. Inspect the request-order assertions and the 80×24 and 40×12 captures. The controls and dispatch contract are documented in `docs/CHAT_QUEUE.md`.
+This probe uses disposable state and a loopback HTTP fixture in local chat. It needs POSIX pseudo-terminals and local listeners. It does not need personal credentials or an external model service. Inspect the request-order assertions and the 80×24 and 40×12 captures. The controls and dispatch contract are documented in `docs/CHAT_QUEUE.md`.
 
 If local listener creation fails with `Operation not permitted`, rerun with the required local execution permission. Preserve failure output and captures when an assertion fails. Correct the implementation or fixture, then repeat only this focused probe. The probe removes its disposable state. Do not broaden this check into paid inference.
 
@@ -39,7 +39,7 @@ For request-size, tool-output, or skill-visibility changes, also run `cargo test
 
 For skill discovery, start in a subdirectory of the fixture worktree. Check the first request for the scoped skill ID and permitted relative script paths. Use a marker in the command working directory to verify that the first tool call ran there. The focused HTTP fixture exercises the script independently of a skill load.
 
-Local listeners, Unix sockets, and pseudo-terminals must be permitted. Keep failure captures for diagnosis. The probe removes its disposable state. After a failure, correct the implementation or fixture and rerun this focused workflow before considering live inference.
+Local listeners and pseudo-terminals must be permitted. Keep failure captures for diagnosis. The probe removes its disposable state. After a failure, correct the implementation or fixture and rerun this focused workflow before considering live inference.
 
 ## Local chat and child sessions
 
@@ -81,7 +81,7 @@ For terminal parity, run `scripts/smoke-model-picker.py` through `uv run --offli
 
 ## Search and mode verification
 
-Run `uv run --no-project --offline scripts/smoke-model-picker.py --binary target/debug/ahi --workspace-modes-only` for changes to mode or launch-directory handling. The nested fixture has different files at the same relative path under the Git root and the launch directory. It switches back from Full Access to Trusted and verifies the denial in both engines.
+Run `uv run --no-project --offline scripts/smoke-model-picker.py --binary target/debug/ahi --workspace-modes-only` for changes to mode or launch-directory handling. The nested fixture has different files at the same relative path under the Git root and the launch directory. It switches back from Full Access to Trusted and verifies that the next turn refuses absolute paths.
 
 For concurrent read batches, run the HTTP checks above. Run `cargo test --all-features --lib measure_parallel_read_batch -- --ignored --nocapture` to measure the same eight reads sequentially and together. A single-CPU host executes the calls serially.
 
@@ -109,7 +109,7 @@ For numbered reads, line edits, or search context, run `cargo test --all-feature
 | `write_file`, `edit_file` | Ask for one new fixture file or one replacement in a seeded file. | Compare exact bytes on disk; for an edit, check untouched surrounding lines. A success sentence is not evidence. |
 | `run_command` | Ask for one harmless process, no shell. | See [the cwd probe](command-cwd.md) for a runnable fixture and an offline call/result checker. |
 | `load_skill` | Create a temporary `repo/probe` skill with a hidden marker. Ask to load it; for manual-only behavior, explicitly select it in the skills picker. | Match scoped ID and returned marker. Seeing a catalog description is not loading the body; reading it is not script execution. |
-| `delegate` | Use only a specifically authorized disposable worker/connector. Without one, test refusal without connecting a worker. | Check the worker label and returned task/result or refusal. No remote execution claim without worker-side evidence. |
+| `delegate` | Run the local child check above with a disposable recorded parent. Use `local_profile: workspace`. | Check the parent task, child session, follow-up history, cancellation and refusal after a policy change. |
 | Mode selection and enforcement | In `/mode`, inspect entries, move the highlight, cancel, then reopen and select. Compare the **same** write request in Read-only and Read-write using separate fixtures. For custom modes, choose a tool/path that the modes treat differently. | Check the displayed selection, draft preservation, actual file state and recorded calls/results. A queued mode must not change a running turn. Don't claim an unimplemented picker or mode works. |
 | Ask/deny policy | Use a policy that asks for one harmless write. Decline it; with another authorized turn, accept in a fresh fixture. | Capture the approval interaction and compare disk state. If the model never calls a hidden tool, report “not invoked,” not “runtime denial verified.” Use a deterministic harness test for a forced denied call. |
 | Streaming and exit | Observe a wrapping, multiline answer on the terminal under test. Quit normally. | Compare live screen, stdout after restore, and saved assistant message separately. A clean recording cannot establish a clean Rex redraw. |

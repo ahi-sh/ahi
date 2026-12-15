@@ -126,6 +126,9 @@ impl ToolRuntime {
             .collect();
         let mut advertised = policy.advertised_tools();
         advertised.retain(|tool| turn.mode.allows(tool));
+        if turn.local_delegator.is_none() {
+            advertised.retain(|tool| tool != tools::DELEGATE);
+        }
         if skills.is_empty() {
             advertised.retain(|tool| tool != tools::LOAD_SKILL);
         }
@@ -370,6 +373,17 @@ impl ToolRuntime {
                 &prepared,
                 "Plan blocks workspace writes, commands and delegation",
             )));
+        }
+        if prepared.tool == tools::DELEGATE {
+            if let Some(error) = tools::delegate::configuration_error() {
+                return Plan::Done(Box::new(denied(&prepared, error)));
+            }
+            if self.turn.local_delegator.is_none() {
+                return Plan::Done(Box::new(denied(
+                    &prepared,
+                    "local delegation requires a recorded parent session",
+                )));
+            }
         }
         if prepared.tool == tools::LOAD_SKILL
             && self
@@ -713,7 +727,7 @@ impl ToolRuntime {
                 }
                 if prepared.tool == tools::DELEGATE {
                     let none = tools::delegate::DelegationReport {
-                        via: tools::delegate::via_command(prepared.target()).unwrap_or_default(),
+                        via: vec!["local".into()],
                         worker: prepared.target().to_string(),
                         session: String::new(),
                         run_id: String::new(),
@@ -991,8 +1005,6 @@ fn preview(content: &str, detail: Option<&ToolDetail>) -> String {
         .take(PREVIEW_LINES)
         .enumerate()
         .map(|(index, line)| {
-            // Service protocol 1 stores source text in the local preview. The
-            // numbered result is kept separately for provider replay.
             let line = match detail {
                 Some(ToolDetail::Read { lines, .. }) if (1..=*lines).contains(&index) => {
                     line.split_once(" | ").map_or(line, |(_, text)| text)

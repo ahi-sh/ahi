@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Chat, exec, headless turns and foreground children share one local session runtime. Reopening a session reads committed history. Unresolved work requires inspection.
+- **Breaking change.** Removed `ahi serve`, `ahi connect`, `ahi version protocol`, session routing flags and remote worker delegation. See [migration instructions](MIGRATING.md#local-execution) before replacing a running installation.
+
 ## 0.27.0
 
 - All three model protocols now receive the same short instructions to investigate within scope, preserve unrelated work and report verified effects. They do not appear in session history or grant new permissions. See the [wire checks and opt-in workflow evaluation](tests/reports/core-prompt-eval.md).
@@ -8,7 +13,7 @@
 
 - Stop clamping model output to 4,096 tokens. Use the advertised model limit, or omit the field when the protocol allows it. Anthropic Messages requires a catalog or configured `maxTokens`. If a provider cuts a reply short, report the requested limit when known and suggest a next step without retrying or running calls from that reply.
 
-- Delegate a scratch task to a resident ahi child in a dedicated local Rex session. A parent can keep chatting while the child works. Follow-ups reuse the durable conversation and recheck permissions; cancelling a run or detaching a client does not close the child. See [scratch delegation](README.md#service-owned-scratch-delegation-in-a-headless-rex-block).
+- Delegate a scratch task to a resident ahi child in a dedicated local Rex session. A parent can keep chatting while the child works. Follow-ups reuse the durable conversation and recheck permissions; cancelling a run or detaching a client does not close the child. For the current design, see [local child sessions](README.md#local-child-sessions).
 
 ## 0.26.1
 

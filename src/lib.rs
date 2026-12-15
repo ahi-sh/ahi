@@ -20,8 +20,6 @@ pub mod harness;
 pub(crate) mod osc7501;
 pub mod precommit;
 pub(crate) mod sandbox;
-pub(crate) mod serve;
-pub(crate) mod service;
 pub(crate) mod session;
 pub(crate) mod skills;
 mod system_prompt;

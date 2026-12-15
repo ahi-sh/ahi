@@ -5,7 +5,7 @@ tools: the read-only `read_file`, `list_dir`, `find_files`, and `search_files`
 (`action: tool_call`), the file-changing `edit_file`, `edit_lines` and `write_file`
 (`action: file_write`), the program-running `run_command`
 (`action: command`, matched on an argv prefix), and the task-handing
-`delegate` (`action: delegate`, matched on a worker label), and the skill-reading
+`delegate` (`action: delegate`, matched on `local_profile: workspace`), and the skill-reading
 `load_skill` (`action: skill`, matched on a scoped skill ID). Write one into the working directory
 with `ahi tools init --example <name> --write` (the examples are embedded in
 the binary; `ahi tools examples list` names them and `ahi tools examples show [<name>]` prints them), copy one by hand, or point a session
@@ -30,7 +30,7 @@ Rule paths and tool confinement are always relative to the directory where
 | `list-only.yaml` | Listing only. The model can see the tree but reads are denied. |
 | `edit-sources.yaml` | Reads anywhere; `edit_file` and `edit_lines` under `src` and `tests` ask first; `write_file` may create files under `tests` without asking; `Cargo.lock` is never written. |
 | `commands.yaml` | Reads anywhere except the root `.env`; `cargo check` and `cargo test` run without a prompt, other `cargo` subcommands ask, `cargo publish` and `cargo install` are denied, any `sh` command run from `scripts` asks. |
-| `delegate.yaml` | Reads anywhere; tasks may be handed to the workers labeled `rust-ci` (asks first) and `docs`; `prod` is denied. A label names an operator-routed worker, reached through an explicitly configured `AHI_DELEGATE_VIA` connector speaking ahi's session protocol, never a host. There is no default connector. |
+| `delegate.yaml` | Allows reads, listing and search. Requires approval to start a [local child](../../README.md#local-child-sessions) in the same workspace. |
 | `skills.yaml` | Reads anywhere; the skills `repo/rust-review` and `repo/release` (asks first) may be loaded, `repo/deploy` is denied. A skill is text under `.agents/skills/<name>/SKILL.md` or `~/.agents/skills/<name>/SKILL.md`, advice to the model and never authority; nothing is advertised without an approving rule. |
 | `operator-skills.yaml` | Explicit opt-in: load all current and future valid operator skills and bounded supporting text without prompts. No repo skills or commands. |
 | `deny-all.yaml` | Valid, but no approve rule: no tool is advertised and any requested call fails with `tool execution is disabled`. |

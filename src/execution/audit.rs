@@ -10,7 +10,6 @@ use crate::error::{Error, Result};
 
 /// One file change made by a chat tool. Hashes, never contents.
 pub struct WriteEvent<'a> {
-    /// Which front end ran the turn: `tui`, `exec`, or `serve`.
     pub origin: &'a str,
     /// The turn's run id, so a result and this log can be joined.
     pub run_id: Option<&'a str>,
@@ -91,7 +90,6 @@ pub struct DelegateEvent<'a> {
     pub origin: &'a str,
     pub run_id: Option<&'a str>,
     pub repo: &'a Path,
-    /// The connect command that was run, resolved for the label.
     pub via: &'a [String],
     pub worker: &'a str,
     pub session: &'a str,

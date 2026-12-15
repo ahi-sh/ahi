@@ -31,7 +31,7 @@ This explicit policy exercises the compact `working_dirs` syntax. For a schema m
 ### Exercise the interactive harness
 
 ```sh
-(cd "$probe/work" && "$ahi_bin" tui --standalone --tools "$probe/policy.yaml")
+(cd "$probe/work" && "$ahi_bin" tui --tools "$probe/policy.yaml")
 ```
 
 Select the authorized model. Stay in Policy mode: do not bypass it with Read-write. Submit **one** natural-language prompt, without showing the model an argument template:
@@ -45,7 +45,7 @@ Observe the live result, including whether it is duplicated or garbled. Exit nor
 Instead of the interactive turn, set `model` to the authorized gateway/model and run:
 
 ```sh
-"$ahi_bin" exec --standalone --model "$model" --workdir "$probe/work" --tools "$probe/policy.yaml" --timeout 60 --result-file "$probe/result.json" -p 'Use run_command once to run pwd from the crates/probe subdirectory. Do not use a shell. Report the observed output.'
+"$ahi_bin" exec --model "$model" --workdir "$probe/work" --tools "$probe/policy.yaml" --timeout 60 --result-file "$probe/result.json" -p 'Use run_command once to run pwd from the crates/probe subdirectory. Do not use a shell. Report the observed output.'
 id=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["session"])' "$probe/result.json")
 ```
 

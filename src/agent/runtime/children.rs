@@ -23,10 +23,7 @@ impl Runtime {
         let session = self.inner.store.create(header.clone())?;
         lock(&self.inner.lives).insert(
             header.id.clone(),
-            Arc::new(Mutex::new(Live::new(Recorder::resumed(
-                session,
-                crate::agent::Origin::Delegate,
-            )))),
+            Arc::new(Mutex::new(Live::new(Recorder::resumed(session)))),
         );
         Ok(header)
     }
@@ -71,10 +68,6 @@ impl Runtime {
             }
         }
         Ok(tasks)
-    }
-
-    pub(crate) fn session_tasks(&self, id: &str) -> RuntimeResult<Vec<Value>> {
-        Ok(self.tasks(id)?.iter().map(child_task_json).collect())
     }
 
     /// Explicitly cancel a delegated child task on `parent_id`, matching by
@@ -161,11 +154,7 @@ impl Runtime {
                     "worker finished before cancellation",
                 ));
             }
-            live.recorder.child_task(cancel_req);
-            if let Some(message) = live.recorder.failure() {
-                return Err(RuntimeError::new("session", message));
-            }
-            live.fan_out_fresh(parent_id);
+            live.record_task(&cancel_req)?;
         }
         if let Err(error) = self.cancel(&target.child_session, &child_run) {
             if error.kind != "not_found" {
@@ -178,6 +167,19 @@ impl Runtime {
             "child_run": child_run,
             "status": "cancel_requested",
         }))
+    }
+}
+
+impl Live {
+    fn record_task(&mut self, task: &ChildTask) -> RuntimeResult<()> {
+        self.recorder.child_task(task.clone());
+        if let Some(message) = self.recorder.failure() {
+            return Err(RuntimeError::new("session", message));
+        }
+        if let Some(updates) = &self.task_updates {
+            let _ = updates.send(task.clone());
+        }
+        Ok(())
     }
 }
 
@@ -222,15 +224,6 @@ impl ChildLauncher {
             .retain(|rule| rule.action != ActionKind::Delegate);
         current.named.clear();
         Ok(current)
-    }
-
-    fn record(&self, parent: &mut Live, task: &ChildTask) -> Result<(), &'static str> {
-        parent.recorder.child_task(task.clone());
-        if parent.recorder.failure().is_some() {
-            return Err("cannot record child task");
-        }
-        parent.fan_out_fresh(&self.parent_session);
-        Ok(())
     }
 
     fn child_session(&self, previous: Option<&str>) -> Result<String, &'static str> {
@@ -342,7 +335,9 @@ impl delegate::LocalDelegator for ChildLauncher {
         {
             let mut parent = lock(&parent);
             self.check_parent(&parent, cancel)?;
-            self.record(&mut parent, &task)?;
+            parent
+                .record_task(&task)
+                .map_err(|_| "cannot record child task")?;
         }
 
         let (sender, updates) = mpsc::channel();
@@ -350,12 +345,12 @@ impl delegate::LocalDelegator for ChildLauncher {
             &child_session,
             request,
             Some(policy),
-            Some((&self.parent_selection, Delivery::Exec(sender))),
+            (&self.parent_selection, Delivery::Exec(sender)),
         );
         let document = match result {
             Ok(Submitted::Running { .. }) => {
                 task.status = ChildTaskStatus::Running;
-                let mut stopping = self.record(&mut lock(&parent), &task).is_err();
+                let mut stopping = lock(&parent).record_task(&task).is_err();
                 if stopping {
                     let _ = self.runtime.cancel(&child_session, &child_run);
                 }
@@ -370,7 +365,9 @@ impl delegate::LocalDelegator for ChildLauncher {
                         Err(RecvTimeoutError::Disconnected) => {
                             task.status = ChildTaskStatus::Unknown;
                             task.effects = Some("unknown".into());
-                            self.record(&mut lock(&parent), &task)?;
+                            lock(&parent)
+                                .record_task(&task)
+                                .map_err(|_| "cannot record child task")?;
                             return Err("child closed without a recorded outcome");
                         }
                     }
@@ -381,15 +378,17 @@ impl delegate::LocalDelegator for ChildLauncher {
                 task.status = ChildTaskStatus::Failed;
                 task.detail = Some(truncate_summary(&error.message));
                 task.effects = Some("none".into());
-                self.record(&mut lock(&parent), &task)?;
+                lock(&parent)
+                    .record_task(&task)
+                    .map_err(|_| "cannot record child task")?;
                 return Err("cannot admit child turn");
             }
         };
         settle(&mut task, &document);
-        self.record(&mut lock(&parent), &task)?;
+        lock(&parent)
+            .record_task(&task)
+            .map_err(|_| "cannot record child task")?;
         Ok(delegate::outcome(
-            &["local".into()],
-            WORKSPACE_DELEGATION_SELECTOR,
             &child_session,
             &child_run,
             &document,
@@ -428,26 +427,4 @@ fn truncate_summary(text: &str) -> String {
         out.push('…');
     }
     out
-}
-
-fn child_task_json(task: &crate::session::ChildTask) -> Value {
-    let mut object = serde_json::Map::new();
-    object.insert("task_id".into(), json!(task.task_id));
-    object.insert("label".into(), json!(task.label));
-    object.insert("summary".into(), json!(task.summary));
-    object.insert("child_session".into(), json!(task.child_session));
-    if let Some(child_run) = &task.child_run {
-        object.insert("child_run".into(), json!(child_run));
-    }
-    if let Some(connector) = &task.connector {
-        object.insert("connector".into(), json!(connector));
-    }
-    object.insert("status".into(), json!(task.status.as_str()));
-    if let Some(effects) = &task.effects {
-        object.insert("effects".into(), json!(effects));
-    }
-    if let Some(detail) = &task.detail {
-        object.insert("detail".into(), json!(detail));
-    }
-    Value::Object(object)
 }

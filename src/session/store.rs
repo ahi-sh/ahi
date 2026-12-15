@@ -334,8 +334,12 @@ fn a_session_at_its_budget_is_listed_but_takes_no_new_turn() {
     assert!(rows[0].bytes >= SESSION_BUDGET);
     let runtime = crate::agent::runtime::Runtime::open(&state);
     let err = runtime
-        .submit(
-            &id,
+        .execute(
+            Some(&id),
+            &crate::agent::backend::Selection {
+                gateway: "local".into(),
+                model: "m".into(),
+            },
             crate::agent::runtime::TurnRequest {
                 mode: Default::default(),
                 skills: Vec::new(),
@@ -351,7 +355,8 @@ fn a_session_at_its_budget_is_listed_but_takes_no_new_turn() {
                 client: "test".into(),
             },
         )
-        .unwrap_err();
+        .err()
+        .expect("session budget reached");
     assert_eq!(err.kind, "limit");
     assert!(
         err.message.contains("start a new session"),

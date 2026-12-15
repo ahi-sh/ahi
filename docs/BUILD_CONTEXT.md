@@ -2,7 +2,7 @@
 
 `inspect_build_context` reads evidence from the directory granted by the active mode. Set `path` to the inspection directory. Source paths, configurations and captures are relative to it. The result records the executing machine, inspection directory and checkout revision at inspection time. The tool reads up to 16 MiB per capture and returns up to 64 KiB. It reads a detached, loose, or packed Git reference only when the inspection directory contains the required metadata. A subdirectory or linked worktree can report a null revision. Supply a scoped `revision_file` captured with `git rev-parse --verify HEAD` to include that separately identified revision.
 
-Build evidence belongs to a particular invocation. Collect it with the normal build command under an existing command grant. The inspection itself starts no compiler, build script or shell. An old capture can describe an earlier checkout. For service-backed chat the service machine supplies the workspace and evidence. To inspect another machine, select its existing ahi connector and its own checkout directory. The same tool call then reports the service machine's hostname and paths. A compilation target such as `arm-none-eabi` identifies the compiler's output architecture.
+Build evidence belongs to a particular invocation. Collect it with the normal build command under an existing command grant. The inspection itself starts no compiler, build script or shell. An old capture can describe an earlier checkout. The process running ahi supplies the workspace, build evidence, hostname and paths. A compilation target such as `arm-none-eabi` identifies the compiler's output architecture.
 
 ## C and C++
 
@@ -47,7 +47,7 @@ Run the local acceptance fixture with `cargo test --locked --all-features --test
 
 ## Select an SSH target for one command
 
-The operator defines connection details in `ssh-targets.json` in ahi's configuration directory, alongside `models.json`. In a service-backed chat, this file and the SSH client belong to the machine running the turn. Each name identifies one login and checkout. Use a POSIX-compatible login shell. Configure the SSH identity and known host key through the executing account's OpenSSH configuration. The client uses batch authentication and strict host key checking. Omit the port to use 22.
+The operator defines connection details in `ssh-targets.json` in ahi's configuration directory, alongside `models.json`. The machine running ahi supplies this file and the SSH client. Each name identifies one login and checkout. Use a POSIX-compatible login shell. Configure the SSH identity and known host key through the executing account's OpenSSH configuration. The client uses batch authentication and strict host key checking. Omit the port to use 22.
 
 ```json
 {

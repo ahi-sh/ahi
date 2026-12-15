@@ -62,7 +62,7 @@ def verify(binary: Path, root: Path, interrupt_at: int | None) -> None:
 
     def turn(run_id="recovery-1", prompt="Edit the record.", workspace=work):
         return [
-            "exec", "--standalone", "--format", "json", "--model", "eval/fixture",
+            "exec", "--format", "json", "--model", "eval/fixture",
             "--workdir", workspace, "--tools", policy, "--run-id", run_id, "-p", prompt,
         ]
 

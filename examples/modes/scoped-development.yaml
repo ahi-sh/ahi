@@ -51,9 +51,8 @@ modes:
           working_dirs:
             - crates/api
 
-      # delegate: match configured worker labels, not local file paths.
-      workers:
-        - reviewer
+      local_profiles:
+        - workspace
 
     deny:
       files:

@@ -1,8 +1,8 @@
 # Shared skill runtime
 
 Skills are bounded instructions and supporting text, not permission grants.
-The TUI, `ahi exec` (including `--headless`), and the session service use the
-same discovery and loading implementation.
+Chat and `ahi exec` (including `--headless`) use the same local runtime for
+discovery and loading.
 
 ## Discovery and metadata
 
@@ -79,14 +79,12 @@ Use repeatable `--skill` flags in `ahi exec`, including in headless mode:
 ahi exec --model local/model --skill repo/review -p 'Review this use of $PATH'
 ```
 
-The session service accepts the equivalent `"skills": ["repo/review"]` field
-in `turn.submit`, separate from `prompt`. Each surface submits qualified IDs,
-not instructions to reinterpret the prompt. `exec` and the service-backed TUI
-refuse explicit selection if the connected service does not support it. Reusing
-`--run-id` requires the same prompt and the same ordered selection list; the
-prompt digest still hashes only the prompt.
+The [local runtime](../src/agent/runtime/admission.rs) receives ordered skill
+IDs separately from the prompt. A retry with the same session and `--run-id`
+must preserve both the prompt and the ordered selection list. The prompt
+digest still hashes only the prompt.
 
-Before the first model request, the shared backend:
+The [turn loop](../src/agent/backend/iteration.rs) prepares the first model request in four steps.
 
 1. Deduplicates the turn's explicit IDs in order. It does not scan the prompt,
    history, assistant text, or tool output for selections.

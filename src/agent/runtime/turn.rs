@@ -16,9 +16,6 @@ pub(super) struct Turn {
 }
 
 impl Turn {
-    /// Runs the turn to its close. A panic on the way is a bug, and the
-    /// session must not stay `conflict` for it: the turn is closed `failed`
-    /// and the next `turn.submit` is accepted.
     pub(super) fn run(self) {
         let live = Arc::clone(&self.live);
         let session = self.session.clone();
@@ -62,7 +59,6 @@ impl Turn {
         // `CANCEL_GRACE` to report, then the turn closes without it, since a
         // request blocked on a silent server ends only at its own timeout.
         let mut closing_at: Option<Instant> = None;
-        let mut probe_at = self.runtime.clock.now() + ASK_PROBE;
         let mut outcome: Option<Result<(), (ErrorKind, String)>> = None;
         while outcome.is_none() {
             let now = self.runtime.clock.now();
@@ -85,9 +81,7 @@ impl Turn {
                     &mut outcome,
                 ),
                 Err(RecvTimeoutError::Timeout) => {
-                    let mut live = lock(&self.live);
-                    live.recorder.checkpoint();
-                    live.fan_out_fresh(&self.session);
+                    lock(&self.live).recorder.checkpoint();
                 }
                 Err(RecvTimeoutError::Disconnected) => {
                     outcome = Some(Err((
@@ -96,7 +90,7 @@ impl Turn {
                     )))
                 }
             }
-            self.settle_asks(&mut ledger, &mut probe_at);
+            self.settle_asks(&mut ledger);
             if closing_at.is_none() {
                 let mut live = lock(&self.live);
                 let cancelled = live.turn.is_cancelled();
@@ -178,9 +172,8 @@ impl Turn {
         } else {
             status
         };
-        live.fan_out_fresh(&self.session);
         let _ = live.turn.close();
-        live.finish(&self.session, &self.run_id, status, doc);
+        live.finish(doc);
         self.runtime.emit_trace(
             self.runtime
                 .trace_event("turn.completed")
@@ -203,30 +196,16 @@ impl Turn {
         match event {
             ResponseEvent::TextDelta(delta) => {
                 live.recorder.text(&delta);
-                live.fan_out_fresh(&self.session);
                 if text.len() <= TEXT_CAP {
                     text.push_str(&delta);
                 }
                 if let Some(chat) = &live.chat {
                     let _ = chat.send(ResponseEvent::TextDelta(delta));
-                } else if !live.subscribers.is_empty() {
-                    live.emit(Event::Text {
-                        session: self.session.clone(),
-                        run_id: self.run_id.clone(),
-                        delta,
-                    });
                 }
             }
             ResponseEvent::CommandStdout { call_id, bytes } => {
                 if let Some(chat) = &live.chat {
                     let _ = chat.send(ResponseEvent::CommandStdout { call_id, bytes });
-                } else if !live.subscribers.is_empty() {
-                    live.emit(Event::CommandStdout {
-                        session: self.session.clone(),
-                        run_id: self.run_id.clone(),
-                        call_id,
-                        bytes,
-                    });
                 }
             }
             ResponseEvent::CommandStarted { call_id } => {
@@ -234,7 +213,6 @@ impl Turn {
                 if let Some(chat) = &live.chat {
                     let _ = chat.send(ResponseEvent::CommandStarted { call_id });
                 }
-                live.fan_out_fresh(&self.session);
             }
             ResponseEvent::ToolCallsRequested { calls, native } => {
                 ledger.requested(calls.len());
@@ -242,11 +220,9 @@ impl Turn {
                 if let Some(chat) = &live.chat {
                     let _ = chat.send(ResponseEvent::ToolCallsRequested { calls, native });
                 }
-                live.fan_out_fresh(&self.session);
             }
             ResponseEvent::ProviderAttempt(reply) => {
                 let result = live.recorder.provider_attempt();
-                live.fan_out_fresh(&self.session);
                 reply.send(result);
             }
             ResponseEvent::ConfirmRecording(reply) => {
@@ -267,26 +243,11 @@ impl Turn {
                 } else {
                     let ask_id = format!("{}-{}", self.run_id, request.batch);
                     let count = request.calls.len();
-                    let calls = if live.progress.is_some() {
-                        Vec::new()
-                    } else {
-                        request
-                            .calls
-                            .iter()
-                            .map(|call| {
-                                json!({
-                                    "call_id": call.call_id, "tool": call.tool,
-                                    "target": call.target, "detail": call.detail,
-                                })
-                            })
-                            .collect()
-                    };
                     if !live.turn.insert_ask(
                         ask_id.clone(),
                         PendingAsk {
                             reply: request.reply,
                             calls: count,
-                            calls_json: calls.clone(),
                             since: self.runtime.clock.now(),
                         },
                     ) {
@@ -300,22 +261,14 @@ impl Turn {
                             .with_run(self.run_id.clone())
                             .with_detail(json!({"ask_id": ask_id, "calls": count})),
                     );
-                    let delivered = if let Some(progress) = &live.progress {
+                    let delivered = live.progress.as_ref().is_some_and(|progress| {
                         progress
                             .send(Progress::Approval {
                                 ask_id: ask_id.clone(),
                                 calls: request.calls,
                             })
                             .is_ok()
-                    } else {
-                        live.emit(Event::Ask {
-                            session: self.session.clone(),
-                            run_id: self.run_id.clone(),
-                            ask_id: ask_id.clone(),
-                            calls,
-                        });
-                        !live.subscribers.is_empty()
-                    };
+                    });
                     if !delivered {
                         live.settle_ask(&ask_id, ledger);
                     }
@@ -328,7 +281,7 @@ impl Turn {
                 content,
                 exit_code,
                 record,
-                detail,
+                mut detail,
                 elapsed,
             } => {
                 ledger.returned(exit_code, record.as_deref());
@@ -344,13 +297,18 @@ impl Turn {
                             "elapsed_ms": elapsed.as_millis() as u64,
                         })),
                 );
+                let presentation = if live.chat.is_some() {
+                    detail.clone()
+                } else {
+                    detail.take()
+                };
                 live.recorder.tool_result(
                     &call_id,
                     &tool,
                     &output,
                     &content,
                     exit_code,
-                    ahi_durable::ToolPresentation::new(detail.clone(), elapsed),
+                    ahi_durable::ToolPresentation::new(presentation, elapsed),
                 );
                 if let Some(record) = record.as_deref() {
                     live.recorder.skill_load(record);
@@ -384,7 +342,6 @@ impl Turn {
                         exit_code,
                     });
                 }
-                live.fan_out_fresh(&self.session);
             }
             ResponseEvent::Usage {
                 input_tokens,
@@ -407,7 +364,12 @@ impl Turn {
                     "cost_usd": cost_usd,
                 }));
             }
-            ResponseEvent::ContextWindow(window) => *context_window = Some(window),
+            ResponseEvent::ContextWindow(window) => {
+                *context_window = Some(window);
+                if let Some(chat) = &live.chat {
+                    let _ = chat.send(ResponseEvent::ContextWindow(window));
+                }
+            }
             ResponseEvent::ToolCallReturned | ResponseEvent::Reconnecting { .. } => {
                 if let Some(chat) = &live.chat {
                     let _ = chat.send(event);
@@ -420,25 +382,18 @@ impl Turn {
 }
 
 impl Turn {
-    /// Answer `Unattended` for every ask no client will answer: all of them
-    /// once the last subscriber has left, and any older than `ASK_CEILING`.
-    fn settle_asks(&self, ledger: &mut Ledger, probe_at: &mut Instant) {
+    fn settle_asks(&self, ledger: &mut Ledger) {
         let mut live = lock(&self.live);
         if live.turn.asks().is_none() {
             return;
         }
         let now = self.runtime.clock.now();
-        if now >= *probe_at {
-            live.emit(Event::Keepalive);
-            *probe_at = now + ASK_PROBE;
-        }
-        let orphaned = live.progress.is_none() && live.subscribers.is_empty();
         let settled: Vec<String> = live
             .turn
             .asks()
             .into_iter()
             .flatten()
-            .filter(|(_, ask)| orphaned || now.duration_since(ask.since) >= ASK_CEILING)
+            .filter(|(_, ask)| now.duration_since(ask.since) >= ASK_CEILING)
             .map(|(id, _)| id.clone())
             .collect();
         for ask_id in settled {
@@ -487,13 +442,12 @@ pub(super) fn close_failed(live: &Arc<Mutex<Live>>, session: &str, run_id: &str,
         }
     }
     live.recorder.finish_turn(Status::Failed, doc.clone());
-    live.fan_out_fresh(session);
     if let Some(error) = live.recorder.failure() {
         doc["recording_error"] = json!(error);
         doc["error"] = json!({"kind": "session", "message": error});
         live.recording_failure = Some(doc.clone());
     }
-    live.finish(session, run_id, Status::Failed, doc);
+    live.finish(doc);
 }
 
 /// The result document's name for an engine failure.

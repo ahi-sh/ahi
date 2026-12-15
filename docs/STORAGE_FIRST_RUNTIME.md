@@ -1,10 +1,10 @@
 # Storage-first execution in ahi
 
-Design audit and rewrite plan, December 2026. Stages 1 through 4 are implemented locally. Chat, exec and child sessions share a runtime. Next [remove the service](#5-delete-the-session-service). The comparison below describes the two original revisions.
+Design audit and implementation record, December 2026. All five stages are implemented in this checkout. Chat, exec and foreground children share one runtime. See [migration instructions](../MIGRATING.md#local-execution) before upgrading. The comparison below describes the two original revisions.
 
-**Build the smallest complete local agent runtime first.** Remove `ahi serve` entirely. A chat, a headless turn and a local child each call the same Rust runtime directly. The running process owns execution. The session file holds the facts needed to resume. No session server, local RPC, background coordinator or remote adapter remains in the target.
+**Build the smallest complete local agent runtime first.** A chat, a headless turn and a local child each call the same Rust runtime directly. The running process owns execution. The session file holds the facts needed to resume. No session server, local RPC, background coordinator or remote adapter is required.
 
-Start from main. Use the draft for recovery cases and discard its separate runtime and routing switch. Each stage of the [rewrite](#rewrite-sequence) has an acceptance criterion. The [domain package plan](TOOLS_AND_IP_ARCHITECTURE.md#after-the-local-runtime) keeps IP, signal and HDL outside the rewrite. Plugin development starts only after the local runtime passes the [completion criteria](#when-the-foundation-is-complete).
+The rewrite started from main and retained the draft’s recovery cases. Each stage of the [rewrite](#rewrite-sequence) has an acceptance criterion. The [domain package plan](TOOLS_AND_IP_ARCHITECTURE.md#after-the-local-runtime) keeps IP, signal and HDL outside the rewrite. Plugin development starts only after the local runtime passes the [completion criteria](#when-the-foundation-is-complete).
 
 The first complete workflow is small. Open a session, accept a prompt, ask a model, authorize and execute tools, commit the answer, exit and reopen by ID. Interrupt it at any step. The record must show what completed, what can safely continue and what needs inspection. Reopening a session alone must cause no inference or tool execution.
 
@@ -58,7 +58,7 @@ ahi tui             ahi exec             local child
 
 The data model needs four kinds of information. Keep immutable messages on the conversation tree. Keep accepted submissions, generation attempts and call states addressable by ID. Keep the operator's current selection and child links outside provider history. Treat streamed text, spinners and terminal rows as replaceable views. Recovery reads the latest committed work state. It never plays UI events back through an executor.
 
-Follow the [module boundaries](MODULE_STRUCTURE.md#dependency-rules). Keep turn transitions in `src/agent` and conversion to durable records in `src/session`. Keep HTTP and terminal types out of the transition logic. The existing [local service transport](https://github.com/ahi-sh/ahi/blob/85cafc1/src/service/client.rs#L224-L251) already avoids a socket but still constructs a wire request. Bypass that dispatcher. An internal function call can return a typed result or error. A local progress channel can carry display updates. Neither needs a session protocol.
+Follow the [module boundaries](MODULE_STRUCTURE.md#dependency-rules). Keep turn transitions in `src/agent` and conversion to durable records in `src/session`. Keep HTTP and terminal types out of the transition logic. The [original local transport](https://github.com/ahi-sh/ahi/blob/85cafc1/src/service/client.rs#L224-L251) still built wire requests. The runtime now takes typed requests directly. Local channels carry approvals, progress and completion.
 
 ### Hosting and session identity
 
@@ -158,7 +158,7 @@ Measure cold and warm local start, first useful frame, resume and first request 
 
 ## Rewrite sequence
 
-Each stage has a condition for moving on. Keep the existing service usable during the transition. Remove it as soon as its local responsibilities have moved. Freeze the wire protocol during the transition. Do not add a replacement transport or preserve a hidden server mode.
+The transition kept existing service callers until the local runtime could take over their work. Stage 5 removed the transport and its commands.
 
 ### 1. Make a recorded edit safe
 
@@ -188,7 +188,7 @@ Run `ahi session show <id>` before deciding how to recover. It shows unfinished 
 
 **Implemented for [exec](../src/exec.rs) and headless runs.** Both call [Runtime::execute](../src/agent/runtime/mod.rs) with a typed request. The runtime takes the session writer, checks the selected model and resolves run identity under that lock. [Admission](../src/agent/runtime/admission.rs) checks settings, workspace, policy, skill IDs and session limits. A settled retry returns before provider setup. A new run commits its submission before work starts.
 
-The [turn owner](../src/agent/runtime/turn.rs) handles approvals, deadlines, cancellation, the effect ledger and settlement. Local exec receives tool progress, approval requests and the final document directly. It does not subscribe to serialized session entries. Only [explicit connections](../src/exec/connected.rs) use the wire. The service calls the same runtime for explicit exec connections.
+The [turn owner](../src/agent/runtime/turn.rs) handles approvals, deadlines, cancellation, the effect ledger and settlement. Local exec receives tool progress, approval requests and the final document directly. It does not subscribe to serialized session entries.
 
 The [iteration loop](../src/agent/backend/iteration.rs) loads explicit skills before inference and passes model calls through the same ordered tool loop. Commands and edits wait for confirmation. Independent reads can share a barrier. After request serialization, the [HTTP adapter](../src/agent/backend/http.rs) waits for a synchronized `provider_attempt` before dispatch. Each entry identifies the run, ordinal and previous input through its parent. It excludes credentials and provider payloads. A transport reconnect or credential renewal within that generation does not create another ordinal. A crash or cancellation between recording and transmission can leave an attempt with no corresponding provider request.
 
@@ -204,21 +204,23 @@ The [terminal checks](../scripts/smoke-model-picker.py) compared TUI and exec re
 
 ### 5. Delete the session service
 
-| Remove | Preserve or replace |
+**Implemented.** The [command parser](../src/cli/mod.rs) exposes only local session operations. Each caller owns a runtime for the lifetime of the operation. The writer lock protects admission, tool recording and settlement. A child update reaches the screen after its parent record commits.
+
+| Removed | Current behavior |
 | --- | --- |
 | `ahi serve` including start, stop and version, `ahi connect`, `ahi version protocol` | Keep release version reporting and `ahi session list/show/export/import`. |
 | Session `--socket`, `--via`, `--standalone`, implicit socket discovery, startup checks and reconnect | Keep `ahi`, `ahi tui`, `ahi exec`, `--session`, `--state-dir` and terminal resume by session ID. Reject obsolete routing options. Never execute a remote request locally by accident. |
 | `src/serve.rs`, `src/service/`, `src/agent/backend/service.rs`, wire dispatch and subscription handlers | Keep local supervision and a single writer in the runtime. Remove service-only imports, configuration, diagnostics and protocol version checks. |
-| `AHI_DELEGATE_VIA`, remote session delegation, cross-process approval and live steering | Reject obsolete connector configuration for delegation. Do not reinterpret a remote worker label as a local grant. Preserve independent policy-gated SSH commands and model provider connections. |
+| `AHI_DELEGATE_VIA`, `AHI_DELEGATE_REX_SERVER`, remote session delegation, cross-process approval and live steering | Reject obsolete connector configuration for delegation. Do not reinterpret a remote worker label as a local grant. Preserve independent policy-gated SSH commands and model provider connections. |
 | Service-mediated Rex launch, claim and follow-up | Preserve operator terminal control, child history and lineage. Defer detached agent supervision. Do not silently downgrade an existing detached request to an in-process child. |
 
-Publish migration instructions with the breaking change. Operators must finish or explicitly cancel old jobs using the old binary before retirement. Never kill a running daemon or remove its files during upgrade. Update the README, CLI help, `just tui-dev`, terminal resume arguments, smoke scripts, skills and examples. Move the applicable [turn invariants](../specs/README.md) and [state-machine checks](../tests/dst.rs) onto the local owner before retiring service-specific coverage.
+Use the [old binary to retire any running service](../MIGRATING.md#local-execution). The new binary does not touch its socket or stop other processes. Use [workspace delegation](../README.md#local-child-sessions) only for tasks that may run in the same checkout.
 
-**Pass when** TUI and exec start directly in all three cases. Test with no socket, a stale socket and an unrelated listener in the old location. The listener receives no connection. Removed commands and flags fail before any effect. The deployed binary exposes no session listener or bridge.
+The [terminal probe](../scripts/smoke-model-picker.py) exercised the old socket location when absent, stale and listening. The listener received no connection. [CLI checks](../tests/exec.rs) reject retired commands and flags before session creation. They also check that stale connector settings cannot start a local child. The [local turn model](../specs/README.md) describes the writer and cancellation rules. The [seeded simulation](../tests/dst.rs) checks interruption and writer handoff.
 
 ## When the foundation is complete
 
-All five stages must pass. Verify the ordinary local workflow on a build without domain packages. Keep the full workspace checks to catch regressions in the existing distribution.
+Repeat the [local workflow checks](../.agents/skills/verify-live-harness/SKILL.md#local-chat-and-child-sessions) on a build without domain packages. Keep the full workspace checks to catch regressions in the existing distribution.
 
 ```sh
 cargo build --locked --no-default-features --bin ahi
@@ -246,7 +248,7 @@ The [recording check](../.agents/skills/verify-live-harness/scripts/verify_recor
 
 All three failures returned a session error and left the turn open on disk. The same checks passed with all features enabled and with default features disabled. Inspect the workspace before deciding what to retry.
 
-A manual terminal check injected the same length conflict before a write in both standalone and service chat. Both displayed the failure, left the target absent and stopped after one provider request. A separate check disconnected the provider after a successful write. Neither engine repeated the write on blank Enter or resume.
+Before service removal, a manual terminal check injected the same length conflict before a write in both standalone and service chat. Both displayed the failure, left the target absent and stopped after one provider request. A separate check disconnected the provider after a successful write. Neither engine repeated the write on blank Enter or resume.
 
 Run these checks from the draft source tree. The harness test filter is specific to the draft.
 

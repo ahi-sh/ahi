@@ -49,9 +49,6 @@ struct AttachedSession {
     session: HeldSession,
     /// Where the next entry hangs.
     parent: Option<u64>,
-    /// Next entry to publish to service subscribers. Standalone TUI sessions
-    /// do not need a second in-memory copy of the journal.
-    published: usize,
     /// Active turn buffering assistant text and checkpoints. Dropping this
     /// clears `segment`, `checkpointed`, and `checkpoint_due` automatically.
     turn: Option<ActiveRecordTurn>,
@@ -105,7 +102,7 @@ impl AttachedSession {
     }
 
     /// Record a session-wide entry off `active_parent()` without moving
-    /// `self.parent`, so background worker updates never splice into an
+    /// `self.parent`, so child task updates never splice into an
     /// active parent turn's branch chain.
     fn record_detached(&mut self, kind: Kind) {
         if self.failure.is_some() {
@@ -134,16 +131,14 @@ impl Recorder {
     }
 
     /// Continues an existing session: new turns hang off its active parent.
-    pub(crate) fn resumed(session: HeldSession, _origin: Origin) -> Self {
+    pub(crate) fn resumed(session: HeldSession) -> Self {
         let parent = session.active_parent();
-        let published = session.entries().len();
         Self {
             #[cfg(test)]
-            origin: _origin,
+            origin: Origin::Tui,
             state: RecorderState::Attached(Box::new(AttachedSession {
                 session,
                 parent,
-                published,
                 turn: None,
                 failure: None,
             })),
@@ -173,22 +168,6 @@ impl Recorder {
     /// The session being written, for readers that share the recorder.
     pub(crate) fn session(&self) -> Option<&ReadSession> {
         self.attached().map(|a| &*a.session)
-    }
-
-    /// Un-flushed assistant text accumulated in the active turn's current segment.
-    pub(crate) fn current_segment(&self) -> &str {
-        self.attached()
-            .and_then(|a| a.turn.as_ref())
-            .map_or("", |turn| turn.segment.as_str())
-    }
-
-    pub(crate) fn take_fresh(&mut self) -> &[super::Entry] {
-        let Some(attached) = self.attached_mut() else {
-            return &[];
-        };
-        let entries = attached.session.entries();
-        let start = std::mem::replace(&mut attached.published, entries.len());
-        &entries[start..]
     }
 
     /// `/clear`: the next turn starts a new session.
@@ -272,7 +251,6 @@ impl Recorder {
                 self.state = RecorderState::Attached(Box::new(AttachedSession {
                     session,
                     parent: None,
-                    published: 0,
                     turn: None,
                     failure: None,
                 }));
@@ -630,7 +608,7 @@ mod tests {
 
         // Parent session completes Turn 1, starts Turn 2, records a detached
         // ChildTask mid-turn, then completes Turn 2 cleanly.
-        let mut recorder = Recorder::new(true, Origin::Serve);
+        let mut recorder = Recorder::new(true, Origin::Tui);
         recorder.begin_turn(
             &store,
             &dir,
@@ -823,7 +801,7 @@ mod tests {
         off.end_turn();
         assert_eq!(store.list().unwrap().0.len(), 2);
 
-        let mut resumed = Recorder::resumed(store.hold(&id).unwrap(), Origin::Tui);
+        let mut resumed = Recorder::resumed(store.hold(&id).unwrap());
         resumed.begin_turn(&store, &dir, &selection("m2"), "low", "q4", json!({}));
         resumed.end_turn();
         let session = store.open(&id).unwrap();

@@ -1,7 +1,4 @@
-//! `ahi exec` and `ahi serve` through the shipped binary against a loopback
-//! gateway: prompt sources, the result document, exit codes, tools under
-//! policy, run_id replay, timeouts, and a turn over the socket. No real
-//! credentials, no external network.
+//! Local execution against a loopback provider with disposable state and workspaces.
 
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -72,6 +69,12 @@ fn stream(body: &str) -> (&'static str, &'static str, String) {
 }
 
 fn serve_one(listener: &TcpListener, response: &str) -> String {
+    let (mut stream, request) = read_request(listener);
+    stream.write_all(response.as_bytes()).unwrap();
+    request
+}
+
+fn read_request(listener: &TcpListener) -> (std::net::TcpStream, String) {
     let deadline = Instant::now() + Duration::from_secs(45);
     let stream = loop {
         match listener.accept() {
@@ -109,9 +112,7 @@ fn serve_one(listener: &TcpListener, response: &str) -> String {
     let mut body = vec![0; length];
     reader.read_exact(&mut body).unwrap();
     request.push_str(std::str::from_utf8(&body).unwrap());
-    let mut stream = stream;
-    stream.write_all(response.as_bytes()).unwrap();
-    request
+    (stream, request)
 }
 
 /// A Chat Completions stream requesting `calls`, then one that answers.
@@ -144,6 +145,14 @@ fn tool_round(
 fn fixture(url: &str) -> PathBuf {
     let dir = fixture_directory::create_unique_fixture_directory("exec");
     fs::create_dir(dir.join("state")).unwrap();
+    set_gateway(&dir, url);
+    fs::create_dir_all(dir.join("work/src")).unwrap();
+    fs::write(dir.join("work/src/a.rs"), "fn a() {}\n").unwrap();
+    fs::create_dir(dir.join("ops")).unwrap();
+    dir
+}
+
+fn set_gateway(dir: &Path, url: &str) {
     fs::write(
         dir.join("state/models.json"),
         format!(
@@ -151,15 +160,13 @@ fn fixture(url: &str) -> PathBuf {
         ),
     )
     .unwrap();
-    fs::create_dir_all(dir.join("work/src")).unwrap();
-    fs::write(dir.join("work/src/a.rs"), "fn a() {}\n").unwrap();
-    fs::create_dir(dir.join("ops")).unwrap();
-    dir
 }
 
 fn ahi(dir: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_ahi"));
     command
+        .env_remove("AHI_DELEGATE_VIA")
+        .env_remove("AHI_DELEGATE_REX_SERVER")
         .arg("--state-dir")
         .arg(dir.join("state"))
         .current_dir(dir.join("work"))
@@ -169,7 +176,7 @@ fn ahi(dir: &Path) -> Command {
 
 fn exec(dir: &Path, args: &[&str]) -> Output {
     let mut command = ahi(dir);
-    command.args(["exec", "--model", "local/vendor/model", "--standalone"]);
+    command.args(["exec", "--model", "local/vendor/model"]);
     command.args(args);
     command.output().expect("ahi exec")
 }
@@ -223,13 +230,7 @@ fn a_prompt_turn_prints_the_answer_and_is_recorded() {
     // --format json prints the document; a second turn on the same session
     // sees the first exchange.
     let (url, gateway) = loopback(vec![stream(STREAM)]);
-    fs::write(
-        dir.join("state/models.json"),
-        format!(
-            r#"{{"providers":{{"local":{{"baseUrl":"{url}","api":"openai-completions","apiKey":"gateway","models":[{{"id":"vendor/model"}}]}}}}}}"#
-        ),
-    )
-    .unwrap();
+    set_gateway(&dir, &url);
     let id = rows[0]["id"].as_str().unwrap();
     let output = exec(
         &dir,
@@ -565,7 +566,7 @@ fn a_timeout_closes_the_turn_as_timeout_with_exit_6_and_check_validates() {
     assert_eq!(code(&ok), 0, "{}", err(&ok));
     assert!(err(&ok).contains("ok:"));
     let unknown = ahi(&dir)
-        .args(["exec", "--model", "local/other", "--standalone", "--check"])
+        .args(["exec", "--model", "local/other", "--check"])
         .output()
         .unwrap();
     assert_eq!(code(&unknown), 3, "{}", err(&unknown));
@@ -579,705 +580,317 @@ fn a_timeout_closes_the_turn_as_timeout_with_exit_6_and_check_validates() {
     fs::remove_dir_all(dir).unwrap();
 }
 
-#[cfg(unix)]
 #[test]
-fn serve_version_fields_report_the_peer_not_the_client() {
-    use serde_json::json;
-    use std::os::unix::net::UnixListener;
-    let dir = fixture("http://127.0.0.1:1/");
-    let socket = dir.join("v.sock");
-    let listener = UnixListener::bind(&socket).unwrap();
-    let responder = thread::spawn(move || {
-        for health in [
-            json!({"version":"0.27.2"}),
-            json!({"version":"0.27.2"}),
-            json!({"version":"0.99.0", "protocol_version":42}),
-        ] {
-            let (mut conn, _) = listener.accept().unwrap();
-            let mut line = String::new();
-            BufReader::new(&conn).read_line(&mut line).unwrap();
-            let req: serde_json::Value = serde_json::from_str(&line).unwrap();
-            assert_eq!(req["method"], "health");
-            writeln!(conn, "{}", json!({"id":req["id"], "result":health})).unwrap();
-        }
-    });
-    for (field, status, expected) in [
-        ("release", 0, "0.27.2\n"),
-        ("protocol", 1, ""),
-        ("protocol", 0, "42\n"),
-    ] {
-        let output = ahi(&dir)
-            .args(["serve", "version", field, "--socket"])
-            .arg(&socket)
-            .output()
-            .unwrap();
-        assert_eq!(code(&output), status, "{}", err(&output));
-        assert_eq!(out(&output), expected);
-        if status != 0 {
-            assert!(err(&output).contains("did not report a protocol_version"));
-        }
-    }
-    responder.join().unwrap();
-    fs::remove_dir_all(dir).unwrap();
-}
-
-#[cfg(unix)]
-#[test]
-fn the_server_runs_a_turn_over_the_socket_and_connect_bridges_stdio() {
-    let (url, gateway) = loopback(vec![stream(STREAM)]);
-    let dir = fixture(&url);
-    let socket = std::env::temp_dir().join(format!("ahi-test-{}.sock", std::process::id()));
-    let _ = fs::remove_file(&socket);
-    let mut server = ahi(&dir)
-        .args(["serve", "--socket", socket.to_str().unwrap()])
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while std::os::unix::net::UnixStream::connect(&socket).is_err() {
-        assert!(Instant::now() < deadline, "the server did not come up");
-        thread::sleep(Duration::from_millis(20));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        assert_eq!(
-            fs::metadata(&socket).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
-    }
-
-    let version = ahi(&dir)
-        .args(["serve", "version", "--socket"])
-        .arg(&socket)
-        .output()
-        .unwrap();
-    assert_eq!(code(&version), 0, "{}", err(&version));
-    let release = env!("CARGO_PKG_VERSION");
-    assert_eq!(out(&version), format!("Client: ahi {release} (service protocol 1)\nServer: ahi {release} (service protocol 1)\n"));
-
-    // A second server on the same socket is refused.
-    let second = ahi(&dir)
-        .args(["serve", "--socket", socket.to_str().unwrap()])
-        .output()
-        .unwrap();
-    assert_eq!(code(&second), 1);
-    assert!(err(&second).contains("already runs"), "{}", err(&second));
-    assert!(
-        socket.with_extension("lock").exists(),
-        "the lock sits beside the socket"
-    );
-
-    // exec finds the server and runs its turn there.
-    let output = ahi(&dir)
-        .args([
+fn retired_commands_and_routes_fail_before_session_creation() {
+    let dir = fixture("http://127.0.0.1:1/v1");
+    for arguments in [
+        &["serve", "--help"][..],
+        &["serve", "start"],
+        &["serve", "stop"],
+        &["serve", "version"],
+        &["connect"],
+        &["version", "protocol"],
+        &["tui", "--socket", "retired.sock"],
+        &["tui", "--via", "retired-connector"],
+        &["tui", "--standalone"],
+        &[
             "exec",
             "--model",
             "local/vendor/model",
             "-p",
-            "over the socket",
-            "-v",
+            "hello",
             "--socket",
+            "retired.sock",
+        ],
+        &[
+            "exec",
+            "--model",
+            "local/vendor/model",
+            "-p",
+            "hello",
+            "--via",
+            "retired-connector",
+        ],
+        &[
+            "exec",
+            "--model",
+            "local/vendor/model",
+            "-p",
+            "hello",
+            "--standalone",
+        ],
+    ] {
+        let output = ahi(&dir).args(arguments).output().unwrap();
+        assert_eq!(code(&output), 2, "{arguments:?}: {output:?}");
+        assert!(output.stdout.is_empty(), "{arguments:?}");
+    }
+    assert!(!dir.join("state/sessions").exists());
+    assert!(!dir.join("state/run").exists());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn an_interrupted_request_remains_pending_after_writer_handoff() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let dir = fixture(&format!("http://{}/v1", listener.local_addr().unwrap()));
+    let mut writer = ahi(&dir)
+        .args([
+            "exec",
+            "--model",
+            "local/vendor/model",
+            "--run-id",
+            "pending",
+            "-p",
+            "review",
+            "--timeout",
+            "15",
         ])
-        .arg(&socket)
-        .output()
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
         .unwrap();
-    assert_eq!(code(&output), 0, "{}", err(&output));
-    assert_eq!(out(&output), "Hello 世界\n");
-    assert!(
-        err(&output).contains("using the server"),
-        "{}",
-        err(&output)
-    );
-    gateway.join().unwrap();
+    let (_connection, request) = read_request(&listener);
+    assert!(request.contains("review"));
     let rows = sessions(&dir);
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0]["last_status"], "ok");
-    let turned = rows[0]["id"].as_str().unwrap().to_string();
+    assert_eq!(rows[0]["turns"], 0);
+    let id = rows[0]["id"].as_str().unwrap();
+    let path = dir.join("state/sessions").join(format!("{id}.jsonl"));
+    let before = fs::read(&path).unwrap();
+    let repeated = [
+        "--session",
+        id,
+        "--run-id",
+        "pending",
+        "-p",
+        "review",
+        "--timeout",
+        "15",
+        "--format",
+        "json",
+    ];
+    let contender = exec(&dir, &repeated);
+    writer.kill().unwrap();
+    writer.wait().unwrap();
+    assert_eq!(code(&contender), 7, "{contender:?}");
+    assert!(err(&contender).contains("held"));
 
-    // Caps: 64 connections, then a refusal; 16 subscriptions per connection.
-    // The kernel accepts every connect at once; the server seats them in
-    // order and refuses the one past the cap, which may be any of them if a
-    // seat from the exec above is still being given back, so each is read
-    // with a short timeout and exactly one carries the refusal.
-    let seats: Vec<std::os::unix::net::UnixStream> = (0..65)
-        .map(|_| {
-            let stream = std::os::unix::net::UnixStream::connect(&socket).unwrap();
-            stream
-                .set_read_timeout(Some(Duration::from_millis(100)))
-                .unwrap();
-            stream
-        })
-        .collect();
-    let mut refusals = 0;
-    for seat in &seats {
-        let mut line = String::new();
-        if BufReader::new(seat).read_line(&mut line).is_ok() && !line.is_empty() {
-            let refusal: serde_json::Value = serde_json::from_str(&line).unwrap();
-            assert_eq!(refusal["error"]["kind"], "limit", "{line}");
-            refusals += 1;
-        }
-    }
-    assert_eq!(refusals, 1, "one connection past the cap is refused");
-    drop(seats);
-    let mut one = std::os::unix::net::UnixStream::connect(&socket).unwrap();
-    let mut lines = BufReader::new(one.try_clone().unwrap()).lines();
-    let mut kinds = Vec::new();
-    for n in 0..17 {
-        writeln!(
-            one,
-            r#"{{"id": 1, "method": "session.create", "params": {{"cwd": "{}", "gateway": "local", "model": "vendor/model", "thinking": "off"}}}}"#,
-            dir.join("work").display()
-        )
-        .unwrap();
-        let created: serde_json::Value = loop {
-            let msg: serde_json::Value =
-                serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
-            if msg.get("event").is_none() {
-                break msg;
-            }
-        };
-        let sid = created["result"]["id"].as_str().unwrap();
-        writeln!(
-            one,
-            r#"{{"id": {n}, "method": "session.subscribe", "params": {{"session": "{sid}", "after": 0}}}}"#
-        )
-        .unwrap();
-        loop {
-            let v: serde_json::Value =
-                serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
-            if v.get("event").is_none() {
-                kinds.push(v["error"]["kind"].as_str().map(str::to_string));
-                break;
-            }
-        }
-    }
-    assert!(kinds[..16].iter().all(Option::is_none), "{kinds:?}");
-    assert_eq!(kinds[16].as_deref(), Some("limit"));
-    drop(lines);
-    drop(one);
-
-    // connect bridges stdin and stdout to the socket: one request, one answer,
-    // then a subscription whose replayed entries arrive as events.
-    let id = turned.as_str();
-    let mut bridge = ahi(&dir)
-        .args(["connect", "--socket", socket.to_str().unwrap()])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut stdin = bridge.stdin.take().unwrap();
-    writeln!(stdin, r#"{{"id": 7, "method": "health", "params": {{}}}}"#).unwrap();
-    writeln!(
-        stdin,
-        r#"{{"id": 8, "method": "session.subscribe", "params": {{"session": "{id}", "after": 0}}}}"#
-    )
-    .unwrap();
-    let mut lines = BufReader::new(bridge.stdout.take().unwrap()).lines();
-    let health: serde_json::Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
-    assert_eq!(health["id"], 7);
-    assert_eq!(health["result"]["version"], env!("CARGO_PKG_VERSION"));
-    assert_eq!(health["result"]["protocol_version"], 1);
-    assert_eq!(health["result"]["open_turns"], 0);
-    let mut kinds = Vec::new();
-    let mut acknowledgments = 0;
-    for _ in 0..5 {
-        let message: serde_json::Value =
-            serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
-        if message.get("id").is_some() {
-            assert_eq!(message["id"], 8);
-            assert_eq!(message["result"], serde_json::json!({}));
-            acknowledgments += 1;
-        } else {
-            assert_eq!(message["event"], "entry");
-            kinds.push(message["entry"]["type"].as_str().unwrap().to_string());
-        }
-    }
-    assert_eq!(acknowledgments, 1);
-    assert_eq!(kinds, ["message", "provider_attempt", "message", "turn"]);
-    drop(stdin);
-    assert!(bridge.wait().unwrap().success());
-
-    // A bridge still attached when the server stops exits 3, so a
-    // coordinator can tell "my stdin ended" from "the server went away".
-    let mut attached = ahi(&dir)
-        .args(["connect", "--socket", socket.to_str().unwrap()])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut attached_stdin = attached.stdin.take().unwrap();
-    writeln!(
-        attached_stdin,
-        r#"{{"id": 1, "method": "health", "params": {{}}}}"#
-    )
-    .unwrap();
-    let mut attached_lines = BufReader::new(attached.stdout.take().unwrap()).lines();
-    let answered: serde_json::Value =
-        serde_json::from_str(&attached_lines.next().unwrap().unwrap()).unwrap();
-    assert_eq!(answered["id"], 1);
-
-    // stop ends the server cleanly and removes the socket.
-    let stop = ahi(&dir)
-        .args(["serve", "stop", "--socket", socket.to_str().unwrap()])
-        .output()
-        .unwrap();
-    assert_eq!(code(&stop), 0, "{}", err(&stop));
-    let attached_status = attached.wait().unwrap();
-    assert_eq!(attached_status.code(), Some(3), "the server closed first");
-    drop(attached_stdin);
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let status = loop {
-        if let Some(status) = server.try_wait().unwrap() {
-            break status;
-        }
-        assert!(Instant::now() < deadline, "the server did not stop");
-        thread::sleep(Duration::from_millis(20));
-    };
-    assert!(status.success());
-    assert!(!socket.exists());
-    let mut log = String::new();
-    server
-        .stderr
-        .take()
-        .unwrap()
-        .read_to_string(&mut log)
-        .unwrap();
-    assert!(
-        log.contains("listening on") && log.contains("stopping on shutdown request"),
-        "{log}"
-    );
-    let gone = ahi(&dir)
-        .args(["serve", "stop", "--socket", socket.to_str().unwrap()])
-        .output()
-        .unwrap();
-    assert_eq!(code(&gone), 1);
-    fs::remove_dir_all(dir).unwrap();
-}
-
-#[cfg(unix)]
-#[test]
-fn serve_start_brings_up_one_detached_server_that_exec_then_uses() {
-    let (url, gateway) = loopback(vec![stream(STREAM)]);
-    let dir = fixture(&url);
-    let socket = std::env::temp_dir().join(format!("ahi-start-{}.sock", std::process::id()));
-    let _ = fs::remove_file(&socket);
-    let started = ahi(&dir)
-        .args(["serve", "start", "--socket", socket.to_str().unwrap()])
-        .output()
-        .unwrap();
-    assert_eq!(code(&started), 0, "{}", err(&started));
-    assert_eq!(out(&started).trim(), socket.to_str().unwrap());
-    assert!(std::os::unix::net::UnixStream::connect(&socket).is_ok());
-    let again = ahi(&dir)
-        .args(["serve", "start", "--socket", socket.to_str().unwrap()])
-        .output()
-        .unwrap();
-    assert_eq!(code(&again), 0);
-    assert_eq!(out(&again), out(&started), "the running server is reused");
-    let log = fs::read_to_string(dir.join("state/serve.log")).unwrap();
-    assert_eq!(log.matches("listening on").count(), 1, "{log}");
-
-    let output = ahi(&dir)
-        .args([
-            "exec",
-            "--model",
-            "local/vendor/model",
+    let reopened = exec(&dir, &repeated);
+    assert_eq!(code(&reopened), 7, "{reopened:?}");
+    let result: serde_json::Value = serde_json::from_slice(&reopened.stdout).unwrap();
+    assert_eq!(result["run_id"], "pending");
+    assert_eq!(result["status"], "failed");
+    assert_eq!(result["effects"], "unknown");
+    assert_eq!(result["error"]["kind"], "session");
+    let another = exec(
+        &dir,
+        &[
+            "--session",
+            id,
+            "--run-id",
+            "next",
             "-p",
-            "hi",
-            "--socket",
-        ])
-        .arg(&socket)
-        .output()
-        .unwrap();
-    assert_eq!(code(&output), 0, "{}", err(&output));
-    assert_eq!(out(&output), "Hello 世界\n");
-    gateway.join().unwrap();
-
-    let stop = ahi(&dir)
-        .args(["serve", "stop", "--socket", socket.to_str().unwrap()])
-        .output()
-        .unwrap();
-    assert_eq!(code(&stop), 0);
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while socket.exists() {
-        assert!(Instant::now() < deadline, "the server did not stop");
-        thread::sleep(Duration::from_millis(20));
-    }
-    fs::remove_dir_all(dir).unwrap();
-}
-
-/// A coordinator's turn hands a task to a worker: the worker is another
-/// `ahi serve` reached through the connect command `AHI_DELEGATE_VIA`
-/// names, here `ahi connect` to its socket.
-#[cfg(unix)]
-#[test]
-fn a_coordinator_delegates_a_task_to_a_worker_server() {
-    // One gateway, three turns in order: the coordinator asks to delegate,
-    // the worker answers, the coordinator concludes.
-    let (url, gateway) = loopback(
-        tool_round(
-            &[(
-                "c1",
-                "delegate",
-                serde_json::json!({"worker": "docs", "prompt": "write the summary"}),
-            )],
-            "delegated and done",
-        )
-        .into_iter()
-        .take(1)
-        .chain(vec![
-            stream(STREAM),
-            tool_round(&[], "delegated and done").pop().unwrap(),
-        ])
-        .collect(),
-    );
-    let coordinator = fixture(&url);
-    let worker = fixture(&url);
-    fs::write(worker.join("state/selection"), "local/vendor/model\n").unwrap();
-    let socket = std::env::temp_dir().join(format!("ahi-worker-{}.sock", std::process::id()));
-    let _ = fs::remove_file(&socket);
-    let mut server = Command::new(env!("CARGO_BIN_EXE_ahi"))
-        .arg("--state-dir")
-        .arg(worker.join("state"))
-        .args(["serve", "--socket", socket.to_str().unwrap()])
-        .current_dir(worker.join("work"))
-        .stdin(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while std::os::unix::net::UnixStream::connect(&socket).is_err() {
-        assert!(
-            Instant::now() < deadline,
-            "the worker server did not come up"
-        );
-        thread::sleep(Duration::from_millis(20));
-    }
-
-    let policy = coordinator.join("ops/tools.yaml");
-    fs::write(
-        &policy,
-        "version: 1\nrules:\n- {id: docs, action: delegate, match: {worker: docs}, effect: approve}\n",
-    )
-    .unwrap();
-    let prompt = coordinator.join("ops/task.md");
-    fs::write(&prompt, "get the docs written").unwrap();
-    let result = coordinator.join("ops/result.json");
-    let via = format!(
-        "{} --state-dir {} connect --socket {}",
-        env!("CARGO_BIN_EXE_ahi"),
-        worker.join("state").display(),
-        socket.display()
-    );
-    let output = ahi(&coordinator)
-        .env("AHI_DELEGATE_VIA", &via)
-        .args([
-            "exec",
-            "--model",
-            "local/vendor/model",
-            "--standalone",
-            "--headless",
-            "--prompt-file",
-            prompt.to_str().unwrap(),
-            "--result-file",
-            result.to_str().unwrap(),
-            "--tools",
-            policy.to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
-    assert_eq!(code(&output), 0, "{}", err(&output));
-    assert_eq!(out(&output), "delegated and done\n");
-    assert!(
-        err(&output).contains("tool delegate docs exit 0"),
-        "{}",
-        err(&output)
-    );
-    let requests = gateway.join().unwrap();
-    assert!(
-        requests[1].contains("write the summary"),
-        "the worker got the task"
-    );
-    assert!(
-        requests[2].contains("task ")
-            && requests[2].contains("on docs: ok")
-            && requests[2].contains("effects: none"),
-        "the coordinator's model sees the worker's answer and effects: {}",
-        requests[2]
-    );
-    assert!(requests[2].contains("Hello 世界"));
-    let doc: serde_json::Value =
-        serde_json::from_str(&fs::read_to_string(&result).unwrap()).unwrap();
-    assert_eq!(doc["tools"]["calls"], 1);
-    assert_eq!(doc["effects"], "none", "the worker changed nothing");
-    assert_eq!(doc["ledger"][0]["tool"], "delegate");
-    assert_eq!(doc["ledger"][0]["worker"], "docs");
-    assert_eq!(doc["ledger"][0]["status"], "ok");
-    let worker_sessions = Command::new(env!("CARGO_BIN_EXE_ahi"))
-        .arg("--state-dir")
-        .arg(worker.join("state"))
-        .args(["session", "list", "--json"])
-        .output()
-        .unwrap();
-    let row: serde_json::Value = serde_json::from_str(out(&worker_sessions).trim()).unwrap();
-    assert_eq!(
-        row["id"], doc["ledger"][0]["session"],
-        "the task id is the worker session"
-    );
-    assert_eq!(
-        row["cwd"],
-        worker
-            .join("work")
-            .canonicalize()
-            .unwrap()
-            .display()
-            .to_string(),
-        "the worker session lives where its server runs"
-    );
-    let audit = fs::read_to_string(coordinator.join("state/audit.log")).unwrap();
-    assert!(audit.contains("\"tool\":\"delegate\"") && audit.contains("\"worker\":\"docs\""));
-    assert!(
-        !audit.contains("write the summary"),
-        "the task text is not logged"
-    );
-
-    let stop = Command::new(env!("CARGO_BIN_EXE_ahi"))
-        .arg("--state-dir")
-        .arg(worker.join("state"))
-        .args(["serve", "stop", "--socket", socket.to_str().unwrap()])
-        .output()
-        .unwrap();
-    assert_eq!(code(&stop), 0);
-    server.wait().unwrap();
-    fs::remove_dir_all(coordinator).unwrap();
-    fs::remove_dir_all(worker).unwrap();
-}
-
-#[cfg(unix)]
-#[test]
-fn an_ask_nobody_hears_is_answered_unattended_and_the_turn_closes() {
-    use std::os::unix::net::UnixStream;
-    let (url, gateway) = loopback(tool_round(
-        &[(
-            "c1",
-            "write_file",
-            serde_json::json!({"path": "src/new.rs", "content": "// new\n"}),
-        )],
-        "done",
-    ));
-    let dir = fixture(&url);
-    let policy = dir.join("ops/ask.tools.yaml");
-    fs::write(
-        &policy,
-        "version: 1\nrules:\n\
-         - {id: writes, action: file_write, match: {tool: write_file, path: src}, effect: approve, ask: true}\n",
-    )
-    .unwrap();
-    let socket = std::env::temp_dir().join(format!("ahi-ask-{}.sock", std::process::id()));
-    let _ = fs::remove_file(&socket);
-    let mut server = ahi(&dir)
-        .args(["serve", "--socket", socket.to_str().unwrap()])
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while UnixStream::connect(&socket).is_err() {
-        assert!(Instant::now() < deadline, "the server did not come up");
-        thread::sleep(Duration::from_millis(20));
-    }
-    let call = |stream: &mut UnixStream,
-                lines: &mut std::io::Lines<BufReader<UnixStream>>,
-                method: &str,
-                params: serde_json::Value|
-     -> serde_json::Value {
-        writeln!(
-            stream,
-            "{}",
-            serde_json::json!({"id": 1, "method": method, "params": params})
-        )
-        .unwrap();
-        loop {
-            let line: serde_json::Value =
-                serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
-            if line.get("event").is_none() {
-                assert!(line["error"].is_null(), "{line}");
-                return line["result"].clone();
-            }
-        }
-    };
-
-    // An attended client subscribes, submits a turn that asks, hears the ask,
-    // and goes away without answering.
-    let mut stream = UnixStream::connect(&socket).unwrap();
-    let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
-    let work = dir.join("work").display().to_string();
-    let header = call(
-        &mut stream,
-        &mut lines,
-        "session.create",
-        serde_json::json!({"cwd": work, "gateway": "local", "model": "vendor/model", "thinking": "off"}),
-    );
-    let session = header["id"].as_str().unwrap().to_string();
-    call(
-        &mut stream,
-        &mut lines,
-        "session.subscribe",
-        serde_json::json!({"session": session, "after": 0}),
-    );
-    let request = serde_json::json!({
-        "session": session, "prompt": "write it", "run_id": "ask-1", "workdir": work,
-        "tools": policy.to_str().unwrap(), "timeout": 30, "unattended": false,
-        "origin": "exec", "client": "test",
-    });
-    let submitted = call(&mut stream, &mut lines, "turn.submit", request.clone());
-    assert_eq!(submitted["status"], "running");
-    loop {
-        let line: serde_json::Value =
-            serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
-        if line["event"] == "ask" {
-            assert_eq!(line["run_id"], "ask-1");
-            assert_eq!(line["calls"][0]["tool"], "write_file");
-            break;
-        }
-    }
-    let repeated = call(&mut stream, &mut lines, "turn.submit", request);
-    assert_eq!(
-        repeated, submitted,
-        "retry must follow the same pending ask"
-    );
-    drop(lines);
-    drop(stream);
-
-    // Another client sees the turn close on its own, denied as unattended.
-    let mut other = UnixStream::connect(&socket).unwrap();
-    let mut other_lines = BufReader::new(other.try_clone().unwrap()).lines();
-    let deadline = Instant::now() + Duration::from_secs(15);
-    let doc = loop {
-        let found = call(
-            &mut other,
-            &mut other_lines,
-            "turn.get",
-            serde_json::json!({"session": session, "run_id": "ask-1"}),
-        );
-        if found["status"] != "running" {
-            break found;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "the turn stayed open with nobody to ask"
-        );
-        thread::sleep(Duration::from_millis(100));
-    };
-    assert_eq!(doc["status"], "ok", "{doc}");
-    assert_eq!(doc["tools"]["ask_denied"], 1, "{doc}");
-    assert!(!dir.join("work/src/new.rs").exists(), "the ask was denied");
-    gateway.join().unwrap();
-    let info = call(
-        &mut other,
-        &mut other_lines,
-        "session.get",
-        serde_json::json!({"session": session}),
-    );
-    assert!(info["open_run_id"].is_null(), "{info}");
-
-    // The server holds the session file: export reads it, import is refused.
-    let exported = dir.join("ops/held.jsonl");
-    let export = ahi(&dir)
-        .args([
-            "session",
-            "export",
-            &session,
-            "--to",
-            exported.to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
-    assert_eq!(code(&export), 0, "{}", err(&export));
-    let import = ahi(&dir)
-        .args(["session", "import", exported.to_str().unwrap()])
-        .output()
-        .unwrap();
-    assert_ne!(code(&import), 0);
-    assert!(
-        err(&import).contains("held by another process"),
-        "{}",
-        err(&import)
-    );
-
-    let stop = ahi(&dir)
-        .args(["serve", "stop", "--socket", socket.to_str().unwrap()])
-        .output()
-        .unwrap();
-    assert_eq!(code(&stop), 0, "{}", err(&stop));
-    assert!(server.wait().unwrap().success());
-    fs::remove_dir_all(dir).unwrap();
-}
-
-#[cfg(unix)]
-#[test]
-fn exec_exits_6_when_the_service_never_reports_the_turn() {
-    use std::os::unix::net::UnixListener;
-    let dir = fixture("http://127.0.0.1:1/");
-    let socket = std::env::temp_dir().join(format!("ahi-silent-{}.sock", std::process::id()));
-    let _ = fs::remove_file(&socket);
-    let listener = UnixListener::bind(&socket).unwrap();
-    // A server that accepts the turn and then says nothing more.
-    let fake = thread::spawn(move || {
-        let (stream, _) = listener.accept().unwrap();
-        let mut writer = stream.try_clone().unwrap();
-        let mut methods = Vec::new();
-        for line in BufReader::new(stream).lines() {
-            let Ok(line) = line else { break };
-            let request: serde_json::Value = serde_json::from_str(&line).unwrap();
-            let method = request["method"].as_str().unwrap_or_default().to_string();
-            let result = match method.as_str() {
-                "health" => {
-                    serde_json::json!({"version": "different-release", "protocol_version": 1, "open_turns": 0})
-                }
-                "session.create" => serde_json::json!({"id": "fake-session"}),
-                "session.get" => serde_json::json!({"id": "fake-session", "tip": 0}),
-                "turn.submit" => serde_json::json!({"status": "running", "run_id": "silent-1"}),
-                _ => serde_json::json!({}),
-            };
-            methods.push(method);
-            writeln!(
-                writer,
-                "{}",
-                serde_json::json!({"id": request["id"], "result": result})
-            )
-            .unwrap();
-        }
-        methods
-    });
-    let started = Instant::now();
-    let output = ahi(&dir)
-        .args([
-            "exec",
-            "--model",
-            "local/vendor/model",
+            "continue",
             "--timeout",
-            "1",
+            "2",
+        ],
+    );
+    assert_eq!(code(&another), 7);
+    assert!(err(&another).contains("pending"));
+    assert_eq!(fs::read(&path).unwrap(), before);
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+fn request_body(request: &str) -> serde_json::Value {
+    serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap()
+}
+
+fn local_task(task: Option<&str>) -> serde_json::Value {
+    let mut arguments =
+        serde_json::json!({"local_profile":"workspace","prompt":"summarize the source"});
+    if let Some(task) = task {
+        arguments["task"] = task.into();
+    }
+    arguments
+}
+
+fn delegate_task(
+    dir: &Path,
+    parent: Option<&str>,
+    task: Option<&str>,
+    approved: bool,
+) -> (serde_json::Value, Vec<serde_json::Value>) {
+    let mut turns = tool_round(
+        &[("assign", "delegate", local_task(task))],
+        "delegated and done",
+    );
+    turns.splice(
+        1..1,
+        tool_round(
+            &[("read", "read_file", serde_json::json!({"path":"src/a.rs"}))],
+            "child answer",
+        ),
+    );
+    let (url, gateway) = loopback(turns);
+    set_gateway(dir, &url);
+    let policy = dir.join("ops/tools.yaml");
+    let effect = if approved { "approve" } else { "deny" };
+    fs::write(&policy, format!(
+        "version: 1\nrules:\n\
+        - {{id: work, action: delegate, match: {{local_profile: workspace}}, effect: approve}}\n\
+        - {{id: source, action: tool_call, match: {{tool: read_file, path: src/a.rs}}, effect: {effect}}}\n\
+        - {{id: list, action: tool_call, match: {{tool: list_dir}}, effect: approve}}\n"
+    )).unwrap();
+    let mut arguments = vec![
+        "exec",
+        "--model",
+        "local/vendor/model",
+        "--format",
+        "json",
+        "--tools",
+        policy.to_str().unwrap(),
+        "-p",
+        "request a summary",
+    ];
+    if let Some(id) = parent {
+        arguments.extend(["--session", id]);
+    }
+    let output = ahi(dir).args(arguments).output().unwrap();
+    assert_eq!(code(&output), 0, "{output:?}");
+    let document: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(document["status"], "ok");
+    assert_eq!(document["effects"], "none");
+    assert_eq!(document["tools"]["calls"], 1);
+    assert_eq!(document["ledger"][0]["tool"], "delegate");
+    assert_eq!(document["ledger"][0]["worker"], "local:workspace");
+    assert_eq!(document["ledger"][0]["status"], "ok");
+    let requests: Vec<_> = gateway
+        .join()
+        .unwrap()
+        .iter()
+        .map(|wire| request_body(wire))
+        .collect();
+    assert!(requests[1]["messages"]
+        .to_string()
+        .contains("summarize the source"));
+    assert!(requests[1]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|tool| tool["function"]["name"] != "delegate"));
+    let parent_result = requests[3]["messages"].as_array().unwrap().last().unwrap();
+    assert_eq!(parent_result["tool_call_id"], "assign");
+    assert!(parent_result["content"]
+        .as_str()
+        .unwrap()
+        .contains("child answer"));
+    assert!(parent_result["content"]
+        .as_str()
+        .unwrap()
+        .contains("effects: none"));
+    (document, requests)
+}
+
+#[test]
+fn a_local_child_reopens_under_the_current_parent_policy() {
+    let dir = fixture("http://127.0.0.1:1/v1");
+    let (first, requests) = delegate_task(&dir, None, None, true);
+    let parent = first["session"].as_str().unwrap();
+    let child = first["ledger"][0]["session"].as_str().unwrap();
+    assert_ne!(parent, child);
+    let read = requests[2]["messages"].as_array().unwrap().last().unwrap();
+    assert_eq!(read["tool_call_id"], "read");
+    assert!(read["content"].as_str().unwrap().contains("fn a()"));
+    fs::write(dir.join("work/src/a.rs"), "private after revocation").unwrap();
+    let (second, requests) = delegate_task(&dir, Some(parent), Some(child), false);
+    assert_eq!(second["ledger"][0]["session"], child);
+    let read = requests[2]["messages"].as_array().unwrap().last().unwrap();
+    assert_eq!(read["tool_call_id"], "read");
+    assert!(read["content"].as_str().unwrap().contains("denied"));
+    assert!(!requests[2].to_string().contains("private after revocation"));
+    assert!(requests[1]["messages"].to_string().contains("child answer"));
+    let rows = sessions(&dir);
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|row| row["turns"] == 2));
+    let audit = fs::read_to_string(dir.join("state/audit.log")).unwrap();
+    assert!(audit.contains("\"tool\":\"delegate\""));
+    assert!(!audit.contains("summarize the source"));
+
+    let path = dir.join("state/sessions").join(format!("{child}.jsonl"));
+    let before = fs::read(&path).unwrap();
+    let direct = exec(&dir, &["--session", child, "-p", "independent turn"]);
+    assert_eq!(code(&direct), 7, "{direct:?}");
+    assert!(err(&direct).contains("through its parent"));
+
+    let (url, gateway) = loopback(tool_round(
+        &[("assign", "delegate", local_task(Some(child)))],
+        "refused",
+    ));
+    set_gateway(&dir, &url);
+    let unrelated = ahi(&dir)
+        .args([
+            "exec",
+            "--model",
+            "local/vendor/model",
             "-p",
-            "anyone there",
-            "--socket",
+            "try another parent",
+            "--tools",
         ])
-        .arg(&socket)
+        .arg(dir.join("ops/tools.yaml"))
         .output()
         .unwrap();
-    assert_eq!(code(&output), 6, "{}", err(&output));
-    assert!(
-        err(&output).contains("run silent-1 did not close in time"),
-        "{}",
-        err(&output)
-    );
-    // The turn's timeout plus the service's two graces, and not much more.
-    assert!(started.elapsed() >= Duration::from_secs(9));
-    assert!(started.elapsed() < Duration::from_secs(20));
-    let methods = fake.join().unwrap();
-    assert!(methods.contains(&"turn.submit".to_string()), "{methods:?}");
-    let _ = fs::remove_file(&socket);
+    assert_eq!(code(&unrelated), 0, "{unrelated:?}");
+    let requests = gateway.join().unwrap();
+    assert!(requests[1].contains("does not belong to this parent session"));
+    assert_eq!(fs::read(path).unwrap(), before);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn legacy_delegation_cannot_create_a_local_worker() {
+    let dir = fixture("http://127.0.0.1:1/v1");
+    let policy = dir.join("ops/tools.yaml");
+
+    let arguments = [
+        "--tools",
+        policy.to_str().unwrap(),
+        "-p",
+        "request a summary",
+    ];
+    for selector in ["worker: docs", "local_profile: rex-scratch"] {
+        let legacy = format!(
+            "version: 1\nrules:\n- {{id: legacy, action: delegate, match: {{{selector}}}, effect: approve}}\n"
+        );
+        fs::write(&policy, legacy).unwrap();
+        let rejected = exec(&dir, &arguments);
+        assert_eq!(code(&rejected), 5, "{selector}: {rejected:?}");
+        assert!(sessions(&dir).is_empty());
+    }
+
+    let local = "version: 1\nrules:\n- {id: work, action: delegate, match: {local_profile: workspace}, effect: approve}\n";
+    fs::write(&policy, local).unwrap();
+    for variable in ["AHI_DELEGATE_VIA", "AHI_DELEGATE_REX_SERVER"] {
+        let (url, gateway) = loopback(tool_round(
+            &[("assign", "delegate", local_task(None))],
+            "refused",
+        ));
+        set_gateway(&dir, &url);
+        let output = ahi(&dir)
+            .env(variable, "retired-connector")
+            .args(["exec", "--model", "local/vendor/model"])
+            .args(arguments)
+            .output()
+            .unwrap();
+        assert_eq!(code(&output), 0, "{output:?}");
+        let requests = gateway.join().unwrap();
+        assert!(requests[1].contains(&format!("{variable} is incompatible with local delegation")));
+    }
+    assert_eq!(sessions(&dir).len(), 2);
     fs::remove_dir_all(dir).unwrap();
 }
 
@@ -1341,7 +954,6 @@ fn skill_command_wildcards_execute_only_real_bundled_scripts() {
         .env("HOME", &home)
         .args([
             "exec",
-            "--standalone",
             "--model",
             "local/vendor/model",
             "-p",
@@ -1433,7 +1045,6 @@ fn headless_explicit_skill_loads_before_inference_and_reads_nested_support() {
         .env("USERPROFILE", &home)
         .args([
             "exec",
-            "--standalone",
             "--model",
             "local/vendor/model",
             "--headless",

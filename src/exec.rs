@@ -1,7 +1,5 @@
 //! One local turn with optional operator files and a stable exit status.
 
-mod connected;
-
 use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::RecvTimeoutError;
@@ -101,10 +99,6 @@ pub struct Options {
     pub format: Format,
     pub thinking: Option<String>,
     pub check: bool,
-    pub socket: Option<PathBuf>,
-    pub standalone: bool,
-    /// A command whose stdio carries the protocol to a server elsewhere.
-    pub via: Option<String>,
     pub verbose: bool,
 }
 
@@ -128,12 +122,6 @@ fn usage(message: impl Into<String>) -> (Exit, String) {
 }
 
 fn execute(state: &Directories, options: &Options) -> Outcome<Exit> {
-    if options.via.is_some() && (options.standalone || options.socket.is_some()) {
-        return Err(usage("--via contradicts --standalone and --socket"));
-    }
-    if options.standalone && options.socket.is_some() {
-        return Err(usage("--standalone and --socket contradict each other"));
-    }
     let seconds = options.timeout_secs.unwrap_or(DEFAULT_TIMEOUT_SECS);
     if !(1..=MAX_TIMEOUT_SECS).contains(&seconds) {
         return Err(usage(format!(
@@ -263,11 +251,7 @@ fn execute(state: &Directories, options: &Options) -> Outcome<Exit> {
         origin: crate::agent::Origin::Exec,
         client: "ahi exec".to_string(),
     };
-    let doc = if options.via.is_some() || options.socket.is_some() {
-        connected::execute(state, options, &selection, &workdir, request)?
-    } else {
-        execute_local(state, options, &selection, request)?
-    };
+    let doc = execute_local(state, options, &selection, request)?;
 
     let exit = Exit::for_result(&doc);
     if let Some(path) = &options.result_file {

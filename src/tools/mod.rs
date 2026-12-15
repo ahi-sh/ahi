@@ -231,10 +231,8 @@ pub(super) enum Arguments {
         name: Vec<String>,
         file: Option<String>,
     },
-    /// A task for a worker. `worker` holds the one label, as a list so
-    /// policy matches it the way it matches an argv prefix.
     Delegate {
-        worker: Vec<String>,
+        selector: [String; 1],
         prompt: String,
         /// The worker session to continue, from an earlier result.
         task: Option<String>,
@@ -267,7 +265,7 @@ impl PreparedCall {
             return &destination.name;
         }
         match &self.arguments {
-            Arguments::Delegate { worker, .. } => return &worker[0],
+            Arguments::Delegate { selector, .. } => return &selector[0],
             Arguments::Skill { name, .. } => return &name[0],
             _ => {}
         }
@@ -278,13 +276,13 @@ impl PreparedCall {
         }
     }
 
-    /// The argv of a `run_command` call, the worker label of a `delegate`
+    /// The argv of a `run_command` call, the profile selector of a `delegate`
     /// call, empty for every other tool. This is what command and delegate
     /// rules and session grants match.
     pub(super) fn argv(&self) -> &[String] {
         match &self.arguments {
             Arguments::Command { argv, .. } | Arguments::SkillCommand { argv, .. } => argv,
-            Arguments::Delegate { worker, .. } => worker,
+            Arguments::Delegate { selector, .. } => selector,
             Arguments::Skill { name, .. } => name,
             _ => &[],
         }
@@ -748,17 +746,16 @@ pub(super) fn schemas(
             }),
             BuiltinTool::Delegate => Some(ToolSchema {
                 name: DELEGATE,
-                description: "Delegate one task and wait for its answer, status and effects. Choose local_profile workspace for an unattended child in this workspace, or worker for an explicitly configured remote label. Pass the returned session ID as task to continue the same conversation.".into(),
+                description: "Run an unattended child in the current workspace and wait for its answer, status and effects. The child cannot delegate. Calls that need a human are denied. Set local_profile to workspace. Pass the returned session ID as task to continue that child.".into(),
                 parameters: json!({
                     "type": "object",
                     "properties": {
-                        "worker": string("A remote label approved by policy"),
                         "local_profile": {"type": "string", "enum": ["workspace"]},
                         "prompt": string("The task, verbatim"),
                         "task": string("A task id from an earlier delegate result, to continue that conversation"),
                         "timeout": integer("Seconds to wait for the worker", 1)
                     },
-                    "required": ["prompt"],
+                    "required": ["local_profile", "prompt"],
                     "additionalProperties": false
                 }),
             }),
@@ -871,7 +868,6 @@ struct RawArguments {
     timeout: Option<u64>,
     structured_output: Option<bool>,
     diagnostics: Option<diagnostics::Request>,
-    worker: Option<String>,
     local_profile: Option<String>,
     prompt: Option<String>,
     task: Option<String>,
@@ -1013,10 +1009,7 @@ pub(super) fn prepare_with_targets(
         && raw.script.is_none()
         && raw.args.is_none()
         && (raw.timeout.is_none() || tool == DELEGATE);
-    let no_delegate = raw.worker.is_none()
-        && raw.local_profile.is_none()
-        && raw.prompt.is_none()
-        && raw.task.is_none();
+    let no_delegate = raw.local_profile.is_none() && raw.prompt.is_none() && raw.task.is_none();
     if tool != RUN_COMMAND {
         only(no_command)?;
     }
@@ -1037,7 +1030,6 @@ pub(super) fn prepare_with_targets(
                     && raw.overwrite.is_none()
                     && raw.argv.is_none()
                     && raw.timeout.is_none()
-                    && raw.worker.is_none()
                     && raw.prompt.is_none()
                     && raw.task.is_none(),
             )?;
@@ -1060,14 +1052,7 @@ pub(super) fn prepare_with_targets(
         }
         BuiltinTool::Delegate => {
             only(path.is_empty() && no_paging && no_search && no_write)?;
-            let worker = match (raw.worker, raw.local_profile.as_deref()) {
-                (Some(worker), None) if crate::util::rule_id::valid_rule_id(&worker) => worker,
-                (None, None) => return Err(INVALID),
-                (None, Some("workspace")) => {
-                    crate::tool_policy::WORKSPACE_DELEGATION_SELECTOR.to_owned()
-                }
-                _ => return Err("select one remote worker label or local_profile workspace"),
-            };
+            only(raw.local_profile.as_deref() == Some("workspace"))?;
             let prompt = raw.prompt.ok_or(INVALID)?;
             if prompt.trim().is_empty() {
                 return Err("prompt must not be empty");
@@ -1086,7 +1071,7 @@ pub(super) fn prepare_with_targets(
                 Some(secs) => secs.min(delegate::MAX_TIMEOUT_SECS),
             };
             Arguments::Delegate {
-                worker: vec![worker],
+                selector: [crate::tool_policy::WORKSPACE_DELEGATION_SELECTOR.to_owned()],
                 prompt,
                 task: raw.task,
                 timeout_secs,
@@ -1541,14 +1526,13 @@ pub(super) fn execute(
         }
         Arguments::Skill { name, file } => load_skill::run(name, file, skills),
         Arguments::Delegate {
-            worker,
             prompt,
             task,
             timeout_secs,
+            ..
         } => {
-            let outcome = delegate::run_with_local(
+            let outcome = delegate::run(
                 workspace.local_delegator.as_deref(),
-                &worker[0],
                 prompt,
                 task.as_deref(),
                 *timeout_secs,
@@ -3262,15 +3246,15 @@ mod tests {
     }
 
     #[test]
-    fn delegate_arguments_name_a_label_a_prompt_and_an_optional_task() {
+    fn delegate_arguments_require_a_workspace_profile_and_an_optional_child_session() {
         let ok = prepare(&call(
             "c",
             DELEGATE,
-            json!({"worker": "rust-ci", "prompt": "run the tests\nreport", "timeout": 9999}),
+            json!({"local_profile": "workspace", "prompt": "run the tests\nreport", "timeout": 9999}),
         ))
         .unwrap();
-        assert_eq!(ok.target(), "rust-ci");
-        assert_eq!(ok.argv(), ["rust-ci"]);
+        assert_eq!(ok.target(), "local:workspace");
+        assert_eq!(ok.argv(), ["local:workspace"]);
         assert_eq!(ok.detail(), "2 lines");
         assert_eq!(ok.grant_prefix(), "");
         assert!(matches!(
@@ -3281,7 +3265,7 @@ mod tests {
         let continued = prepare(&call(
             "c",
             DELEGATE,
-            json!({"worker": "docs", "prompt": "more", "task": task}),
+            json!({"local_profile": "workspace", "prompt": "more", "task": task}),
         ))
         .unwrap();
         assert_eq!(
@@ -3289,14 +3273,25 @@ mod tests {
             format!("1 lines, continuing task {task}")
         );
         for (bad, message) in [
-            (json!({"worker": "a b", "prompt": "x"}), "label"),
-            (json!({"worker": "w", "prompt": "  "}), "empty"),
+            (json!({"worker": "docs", "prompt": "x"}), INVALID),
             (
-                json!({"worker": "w", "prompt": "x", "task": "nope"}),
+                json!({"local_profile": "rex-scratch", "prompt": "x"}),
+                INVALID,
+            ),
+            (
+                json!({"worker":"docs", "local_profile":"workspace", "prompt":"x"}),
+                INVALID,
+            ),
+            (
+                json!({"local_profile": "workspace", "prompt": "  "}),
+                "empty",
+            ),
+            (
+                json!({"local_profile": "workspace", "prompt": "x", "task": "nope"}),
                 "session id",
             ),
             (
-                json!({"worker": "w", "prompt": "x", "path": "src"}),
+                json!({"local_profile": "workspace", "prompt": "x", "path": "src"}),
                 INVALID,
             ),
             (json!({"prompt": "x"}), INVALID),
@@ -3308,7 +3303,7 @@ mod tests {
             prepare(&call(
                 "c",
                 RUN_COMMAND,
-                json!({"argv": ["true"], "worker": "w"})
+                json!({"argv": ["true"], "local_profile": "workspace"})
             ))
             .unwrap_err(),
             INVALID,

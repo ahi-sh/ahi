@@ -69,7 +69,7 @@ def verify(binary: Path, case: str, root: Path, attempt_limit: int = 0) -> int:
             elif case == "result":
                 resource.setrlimit(resource.RLIMIT_FSIZE, (4096, limits[1]))
             process = subprocess.run(
-                [binary, "--state-dir", state, "exec", "--standalone", "--format", "json",
+                [binary, "--state-dir", state, "exec", "--format", "json",
                  "--model", "eval/fixture", "--tools", policy, "--workdir", work,
                  "-p", "Apply the two edits."],
                 cwd=work, env={"HOME": str(root), "PATH": "/usr/bin:/bin"},

@@ -25,7 +25,7 @@ const GLOBAL: &str = "Global options";
     disable_version_flag = true,
     arg(clap::Arg::new("version")
         .short('V').long("version").action(clap::ArgAction::Version)
-        .help("Print the client version. For the number alone, use `ahi version release`.")),
+        .help("Print the installed version. For the number alone, use `ahi version release`.")),
     about = "Offline pre-commit runner, terminal chat, and development container launcher.",
     long_about = "Offline pre-commit runner, terminal chat, and development container launcher.\n\n\
         Hooks run only from this binary or from an approved local command; nothing is fetched or \
@@ -81,9 +81,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Show this client's version without contacting a server. Select a field for scripts.
+    /// Show the installed version. Select a field for scripts.
     Version(VersionArgs),
-    /// Control an external Rex or hc terminal host (not ahi's TUI or session protocol).
+    /// Control an external Rex or hc terminal host.
     TerminalHost(terminal_host::Options),
     /// Run precommit checks, inspect configuration, and manage Git hook integration.
     Precommit {
@@ -151,15 +151,6 @@ enum Command {
         /// Keep this chat in memory. Cannot be used with --session.
         #[arg(long)]
         no_history: bool,
-        /// Use the default local runtime.
-        #[arg(long)]
-        standalone: bool,
-        /// Legacy routing option. Chat runs locally and rejects this option.
-        #[arg(long, value_name = "PATH")]
-        socket: Option<PathBuf>,
-        /// Legacy routing option. Chat runs locally and rejects this option.
-        #[arg(long, value_name = "COMMAND")]
-        via: Option<String>,
     },
     /// Run one local model turn and exit.
     ///
@@ -167,37 +158,12 @@ enum Command {
     /// --workdir (default: the current directory) and governed by its
     /// ahi.tools.yaml or an explicit --tools file; --headless answers every
     /// `ask` as denied, takes the prompt only from a file, and writes a
-    /// result document to --result-file. Both forms run in this process by
-    /// default. Only --socket and --via connect to a session service.
+    /// result document to --result-file. Both forms run in this process.
     /// The answer is on stdout, progress on stderr, and the exit code says
     /// how the turn ended: 0 ok, 1 turn failed, 2 usage, 3 configuration,
     /// 4 credential, 5 policy file, 6 cancelled or timed out, 7 session, 8
     /// result file not written.
     Exec(Box<ExecArgs>),
-    /// Serve ahi's session protocol on a Unix socket for front ends and explicit connectors; `stop` ends it.
-    ///
-    /// One process per user per host owns the session store and runs every
-    /// turn. The socket is $XDG_RUNTIME_DIR/ahi/serve.sock (or
-    /// <state>/run/serve.sock), mode 600. There is no network listener and no
-    /// token: the filesystem authenticates locally and ssh does across
-    /// machines (`ssh host ahi connect`). The server never idles out; it
-    /// stops on `ahi serve stop`, SIGTERM, or SIGINT.
-    Serve {
-        /// Socket path instead of the default.
-        #[arg(long, global = true, value_name = "PATH")]
-        socket: Option<PathBuf>,
-        /// Log each request's method on stderr.
-        #[arg(short, long)]
-        verbose: bool,
-        #[command(subcommand)]
-        command: Option<ServeCommand>,
-    },
-    /// Bridge stdin and stdout to the local `ahi serve` socket; what `ssh host ahi connect` runs.
-    Connect {
-        /// Socket path instead of the default.
-        #[arg(long, value_name = "PATH")]
-        socket: Option<PathBuf>,
-    },
     /// List, show, export, and import recorded chat sessions.
     ///
     /// Every chat is recorded as one file of JSON lines under the state
@@ -238,21 +204,11 @@ enum Command {
     },
 }
 
-#[derive(Subcommand)]
-enum ServeCommand {
-    /// Compare client and running server versions. Select a field for just the server's value.
-    Version(VersionArgs),
-    /// Start the server detached when none answers, then print the socket path.
-    Start,
-    /// Ask the running server to cancel open turns and exit.
-    Stop,
-}
-
 #[derive(clap::Args)]
 struct VersionArgs {
     /// Print only this field, without a label.
-    #[arg(value_enum)]
-    field: Option<crate::serve::VersionField>,
+    #[arg(value_parser = ["release"])]
+    field: Option<String>,
 }
 
 #[derive(clap::Args)]
@@ -302,15 +258,6 @@ struct ExecArgs {
     /// Validate the arguments, files, model, and credential, then exit without a turn.
     #[arg(long)]
     check: bool,
-    /// Use the server on this socket; fail if none answers.
-    #[arg(long, value_name = "PATH")]
-    socket: Option<PathBuf>,
-    /// Use the default local runtime. Retained for existing scripts.
-    #[arg(long)]
-    standalone: bool,
-    /// Reach a server through this command's stdio, e.g. "ssh host ahi connect".
-    #[arg(long, value_name = "COMMAND")]
-    via: Option<String>,
     /// Progress lines on stderr (always on with --headless).
     #[arg(short, long)]
     verbose: bool,
@@ -492,19 +439,13 @@ pub fn run() -> ExitCode {
         tools: None,
         resume: cli.session.clone(),
         no_history: false,
-        standalone: false,
-        socket: None,
-        via: None,
     });
     precommit::warn_deprecated(&command);
     match &command {
         Command::Version(args) => {
             match args.field {
                 None => println!("ahi {VERSION}"),
-                Some(crate::serve::VersionField::Release) => println!("{VERSION}"),
-                Some(crate::serve::VersionField::Protocol) => {
-                    println!("{}", crate::service::wire::PROTOCOL_VERSION)
-                }
+                Some(_) => println!("{VERSION}"),
             }
             ExitCode::SUCCESS
         }
@@ -536,40 +477,15 @@ pub fn run() -> ExitCode {
             tools,
             resume,
             no_history,
-            standalone,
-            socket,
-            via,
         } => tui(
             &cli,
             *refresh,
             tools.as_deref(),
             resume.as_deref(),
             !no_history,
-            *standalone,
-            socket.as_deref(),
-            via.as_deref(),
         ),
         Command::Session { command } => session(&cli, command),
         Command::Exec(args) => exec(&cli, args),
-        Command::Serve {
-            socket,
-            verbose,
-            command,
-        } => with_directories(&cli, |state| match command {
-            Some(ServeCommand::Version(args)) => {
-                crate::serve::version(&state, socket.as_deref(), args.field)
-            }
-            Some(ServeCommand::Stop) => crate::serve::stop(&state, socket.as_deref()),
-            Some(ServeCommand::Start) => {
-                let path = crate::serve::ensure_running(&state, socket.as_deref())?;
-                println!("{}", path.display());
-                Ok(0)
-            }
-            None => crate::serve::run(&state, socket.as_deref(), *verbose),
-        }),
-        Command::Connect { socket } => with_directories(&cli, |state| {
-            crate::serve::connect(&state, socket.as_deref())
-        }),
         Command::Tools { command } => match command {
             ToolsCommand::Setup => {
                 print!("{}", include_str!("../../docs/ANALYSIS_TOOLS.md"));
@@ -788,16 +704,12 @@ fn directories(cli: &Cli) -> crate::Result<Directories> {
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn tui(
     cli: &Cli,
     refresh: bool,
     actions: Option<&std::path::Path>,
     resume: Option<&str>,
     record: bool,
-    standalone: bool,
-    socket: Option<&std::path::Path>,
-    via: Option<&str>,
 ) -> ExitCode {
     let state = match directories(cli) {
         Ok(dirs) => dirs,
@@ -806,9 +718,7 @@ fn tui(
             return ExitCode::from(1);
         }
     };
-    match crate::tui::run(
-        &state, refresh, actions, resume, record, standalone, socket, via,
-    ) {
+    match crate::tui::run(&state, refresh, actions, resume, record) {
         Ok(output) => {
             if !output.text.is_empty() {
                 println!("{}", output.text);
@@ -868,9 +778,6 @@ fn exec(cli: &Cli, args: &ExecArgs) -> ExitCode {
         },
         thinking: args.thinking.clone(),
         check: args.check,
-        socket: args.socket.clone(),
-        standalone: args.standalone,
-        via: args.via.clone(),
         verbose: args.verbose,
     };
     ExitCode::from(crate::exec::run(&state, &options))

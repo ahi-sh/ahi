@@ -1,9 +1,3 @@
-# Reads anywhere; tasks may be handed to the workers labeled rust-ci and docs,
-# the first after a prompt; the worker labeled prod is denied. A label names
-# an operator-routed worker, never a host: `delegate` requires an explicit
-# AHI_DELEGATE_VIA connector speaking ahi's session protocol (for example,
-# `ssh -- {worker} ahi connect`). There is no default; hc connect speaks a
-# different protocol. This policy file cannot configure the connector.
 version: 1
 default: deny
 rules:
@@ -19,16 +13,8 @@ rules:
     action: tool_call
     match: {tool: search_files}
     effect: approve
-  - id: ci
+  - id: review
     action: delegate
-    match: {worker: rust-ci}
+    match: {local_profile: workspace}
     effect: approve
     ask: true
-  - id: docs
-    action: delegate
-    match: {worker: docs}
-    effect: approve
-  - id: no-prod
-    action: delegate
-    match: {worker: prod}
-    effect: deny

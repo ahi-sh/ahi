@@ -7,7 +7,7 @@ This describes a target layout, not an approved bulk migration.
 
 The first implementation slice establishes `tools`, `tool_policy`, `cli::tool_policy`, and `precommit`, adds the canonical `ahi precommit` CLI with temporary deprecated aliases, and stores typed tool-omission reasons with legacy-string read compatibility. Tool implementations have one file per tool name; common lexical argument preparation and schema construction remain centralized in `tools::mod` for now. CLI entry wiring has moved out of `main.rs`, with precommit-specific handling in `cli::precommit`.
 
-The checkout includes `terminal_host::{rex,hc}`, the operator-only `ahi terminal-host` CLI and the session store in `ahi-durable`. The [exec adapter](../src/exec.rs) calls the [local runtime](../src/agent/runtime/mod.rs) directly. The [chat adapter](../src/agent/runtime/chat.rs) and local children use the same owner. Explicit exec connections still use the session service. The [local runtime rewrite plan](STORAGE_FIRST_RUNTIME.md#rewrite-sequence) moves execution into one local runtime and removes `ahi serve` entirely. The layout below describes that target. See [MIGRATING.md](../MIGRATING.md) for current public-command and stored-record compatibility.
+The checkout includes `terminal_host::{rex,hc}`, the operator-only `ahi terminal-host` CLI and the session store in `ahi-durable`. The [exec adapter](../src/exec.rs) calls the [local runtime](../src/agent/runtime/mod.rs) directly. The [chat adapter](../src/agent/runtime/chat.rs) and local children use the same owner. The [local runtime](STORAGE_FIRST_RUNTIME.md#rewrite-sequence) owns turn execution. The session store coordinates writers across processes. See [MIGRATING.md](../MIGRATING.md) for current public-command and stored-record compatibility.
 
 ## Design decisions
 
@@ -276,7 +276,7 @@ Session extraction does not choose a new database or introduce automatic replay,
 Three boundaries stay separate:
 
 1. **Terminal control:** `terminal_host::{rex,hc}` starts programs, inspects process evidence, captures bounded snapshots, sends input/keys, interrupts, and requests termination. Handles include the backend and execution namespace; native terminal IDs are distinct from ahi session IDs. Native Windows and WSL require separately selected targets. Local hc handles must not be moved to another machine's core.
-2. **Local delegation.** The runtime admits a child under the parent's permission ceiling and records its session ID. The rewrite retires the current `ahi connect` bridge and remote session delegation. Terminal handles cannot authorize or identify an agent run.
+2. **Local delegation.** The runtime admits a child under the parent's permission ceiling and records its session ID. A follow-up requires the original parent and a new permission check. Terminal handles cannot authorize or identify an agent run.
 3. **Advisory reporting:** `program_status` emits OSC 7501 without backend-specific adapters or negotiation. Reports do not authorize actions or prove process completion. Live receipt by either backend remains to be checked separately.
 
 The implemented operator command defaults to Rex; hc requires `--backend hc`. Every call explicitly selects a server/core and session. There is no availability fallback or target configuration file in this slice. Calls do not retry, including after uncertain creation or partial submission. `--dry-run` validates and prints native requests without launching a process. Model tools and their authorization remain unchanged; terminal hosting is not exposed to the model.
@@ -359,13 +359,13 @@ ahi precommit migrate                 → cli::precommit
 | Precommit dispatch and command logic in `main.rs` | `src/cli/precommit.rs` |
 | `src/chat/` presentation and interaction | `src/tui/chat/` |
 | `src/program_status.rs` | Remains backend-neutral; no terminal-host dependency |
-| Worker connectors inside delegation | Remove remote session delegation. Admit local children through the runtime. |
+| Worker connectors inside delegation | Removed. The runtime admits local children in the parent workspace. |
 | External terminal control | Implemented in `src/terminal_host/`, operator CLI in `src/cli/terminal_host.rs` |
 | Persistent types/store in `src/session/` | `crates/ahi-durable/` |
 | Session recorder and runtime conversion | `src/session/` |
 | Turn supervision, approvals and child admission | Implemented in `src/agent/runtime/` with recording in `src/session/`. |
 | Model and tool iteration | `src/agent/backend/iteration.rs` controls rounds. The HTTP adapter serializes each request and decodes its response. |
-| Service wire, client, bridge and `src/serve.rs` | Remove after local callers and verification have migrated. |
+| Service wire, client, bridge and `src/serve.rs` | Removed. Chat and exec call the same runtime directly. |
 | Headless command behavior in `src/exec.rs` | CLI adapter; shared execution remains in `agent` |
 | `src/sandbox.rs` | `src/execution/sandbox.rs` |
 | `src/dev.rs` | `src/dev/`, with CLI handling separated |

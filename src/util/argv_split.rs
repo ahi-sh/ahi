@@ -1,4 +1,4 @@
-//! Split a configured command string (hook `entry`, `AHI_DELEGATE_VIA`,
+//! Split a configured command string (hook `entry`,
 //! external editor/picker template) into literal argv tokens without a shell.
 //!
 //! `$VAR`, backticks, `$(...)`, `#`, and operators such as `|`, `>`, and `;`

@@ -53,7 +53,7 @@ pub const EXAMPLES: [Example; 11] = [
     Example {
         name: "delegate",
         text: include_str!("../../examples/tools/delegate.yaml"),
-        summary: "read the whole working directory; hand tasks to the workers labeled rust-ci (after a prompt) and docs; prod denied",
+        summary: "read the working directory and request approval for each local child task",
     },
     Example {
         name: "skills",

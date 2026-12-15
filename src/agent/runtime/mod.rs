@@ -1,22 +1,20 @@
-//! Session ownership and execution shared by direct callers and the session protocol.
+//! Session ownership and execution for chat, exec, and local child turns.
 
 mod admission;
 mod chat;
 mod children;
-pub(crate) use chat::ChatSession;
-mod observation;
 #[cfg(test)]
 mod tests;
 mod turn;
 
 pub(crate) use admission::{Submitted, TurnRequest, MAX_TIMEOUT_SECS};
+pub(crate) use chat::ChatSession;
 use children::ChildLauncher;
-pub(crate) use observation::Event;
 use turn::{close_failed, Turn};
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -41,9 +39,6 @@ pub(crate) const GRACE: Duration = Duration::from_secs(5);
 pub(crate) const CANCEL_GRACE: Duration = Duration::from_secs(3);
 /// The longest an `ask` waits for a client before it is answered `Unattended`.
 const ASK_CEILING: Duration = Duration::from_secs(600);
-/// While an `ask` waits, how often the subscribers are probed with a
-/// keepalive: only a send finds one whose connection has ended.
-const ASK_PROBE: Duration = Duration::from_secs(1);
 /// The answer text kept in a result document.
 const TEXT_CAP: usize = 64 * 1024;
 
@@ -126,13 +121,12 @@ struct Live {
     scratch: crate::tools::Scratch,
     recorder: Recorder,
     turn: LiveTurn,
-    subscribers: Vec<SyncSender<Event>>,
     /// A failed recorder cannot persist its own error report.
     recording_failure: Option<Value>,
 }
 
 /// Single-session turn concurrency statechart mirroring
-/// `specs/ServiceTurnProtocol.tla` 1-to-1:
+/// `specs/LocalTurn.tla` 1-to-1:
 /// - `Idle`: no active turn and no pending asks (orphaned asks are unrepresentable).
 /// - `Running`: turn executing with zero pending asks.
 /// - `AwaitingAsk`: turn paused waiting on one or more pending asks (`asks` is
@@ -276,7 +270,6 @@ struct OpenTurn {
 struct PendingAsk {
     reply: ApprovalReply,
     calls: usize,
-    calls_json: Vec<Value>,
     since: Instant,
 }
 
@@ -315,12 +308,7 @@ impl Runtime {
         }
     }
 
-    /// Where sessions live, for `health`.
-    pub(crate) fn store_dir(&self) -> &Path {
-        self.inner.store.dir()
-    }
-
-    /// Sessions with a turn running.
+    #[cfg(test)]
     pub(crate) fn open_turns(&self) -> usize {
         lock(&self.inner.lives)
             .values()
@@ -328,14 +316,11 @@ impl Runtime {
             .count()
     }
 
-    /// A session in `cwd`, or in the directory this process runs in, which
-    /// is how a worker started by hc inside a checkout gets that checkout.
-    /// `gateway` and `model` default to the process's saved selection.
-    pub(crate) fn create_session(
+    fn create_session(
         &self,
         cwd: Option<&Path>,
-        gateway: Option<&str>,
-        model: Option<&str>,
+        gateway: &str,
+        model: &str,
         thinking: &str,
     ) -> RuntimeResult<Header> {
         if ThinkingLevel::parse(thinking).is_none() {
@@ -350,28 +335,12 @@ impl Runtime {
                 RuntimeError::new("config", format!("no working directory: {err}"))
             })?,
         };
-        let (gateway, model) = match (gateway, model) {
-            (Some(gateway), Some(model)) => (gateway.to_string(), model.to_string()),
-            _ => {
-                let saved = crate::agent::saved_selection(&self.inner.state).ok_or_else(|| {
-                    RuntimeError::new(
-                        "config",
-                        "no model named and none selected on this host; run `ahi tui` once or name gateway and model",
-                    )
-                })?;
-                let selection = crate::agent::backend::parse_selection(&saved);
-                (selection.gateway, selection.model)
-            }
-        };
         let header =
-            crate::session::new_header(&cwd.display().to_string(), &gateway, &model, thinking);
+            crate::session::new_header(&cwd.display().to_string(), gateway, model, thinking);
         let session = self.inner.store.create(header.clone())?;
         lock(&self.inner.lives).insert(
             header.id.clone(),
-            Arc::new(Mutex::new(Live::new(Recorder::resumed(
-                session,
-                crate::agent::Origin::Serve,
-            )))),
+            Arc::new(Mutex::new(Live::new(Recorder::resumed(session)))),
         );
         self.inner.emit_trace(
             self.inner
@@ -420,20 +389,7 @@ impl Runtime {
         if let Some(error) = live.recorder.failure() {
             return Err(RuntimeError::new("session", error.to_owned()));
         }
-        live.fan_out_fresh(id);
         Ok(live.session().settings())
-    }
-
-    /// The result document of a closed turn, or `None` while it runs.
-    pub(crate) fn turn(&self, id: &str, run_id: &str) -> RuntimeResult<Option<Value>> {
-        let live = self.live(id)?;
-        let live = lock(&live);
-        if live.turn.is_run_open(run_id) {
-            return Ok(None);
-        }
-        live.result_of(run_id).map(Some).ok_or_else(|| {
-            RuntimeError::new("not_found", format!("no turn {run_id} on session {id}"))
-        })
     }
 
     /// Stop the running turn. It closes as `cancelled`.
@@ -477,25 +433,6 @@ impl Runtime {
         Ok(())
     }
 
-    /// Let go of sessions nobody is using: no open turn and no subscriber.
-    /// Each idle session's subscribers are probed with a keepalive first,
-    /// since only a send finds one whose connection has ended. Dropping a
-    /// session releases its file for `import`, a standalone chat, or
-    /// another server. Returns how many were released.
-    pub(crate) fn release_idle(&self) -> usize {
-        let mut lives = lock(&self.inner.lives);
-        let before = lives.len();
-        lives.retain(|_, live| {
-            let mut live = lock(live);
-            if live.turn.is_open() {
-                return true;
-            }
-            live.emit(Event::Keepalive);
-            !live.subscribers.is_empty()
-        });
-        before - lives.len()
-    }
-
     /// Cancel every open turn and wait up to `grace` for them to close.
     pub(crate) fn shutdown(&self, grace: Duration) {
         let lives: Vec<Arc<Mutex<Live>>> = lock(&self.inner.lives).values().cloned().collect();
@@ -509,7 +446,7 @@ impl Runtime {
         }
         self.inner.emit_trace(
             self.inner
-                .trace_event("service.shutdown")
+                .trace_event("runtime.shutdown")
                 .with_detail(json!({"cancelled_turns": cancelled_turns})),
         );
         let deadline = self.inner.clock.now() + grace;
@@ -533,10 +470,6 @@ impl Runtime {
         }
     }
 
-    pub(crate) fn summaries(&self) -> RuntimeResult<Vec<ahi_durable::Summary>> {
-        Ok(self.inner.store.list()?.0)
-    }
-
     fn existing_live(&self, id: &str) -> Option<Arc<Mutex<Live>>> {
         lock(&self.inner.lives).get(id).cloned()
     }
@@ -547,10 +480,7 @@ impl Runtime {
             return Ok(Arc::clone(live));
         }
         let session = self.inner.store.hold(id)?;
-        let live = Arc::new(Mutex::new(Live::new(Recorder::resumed(
-            session,
-            crate::agent::Origin::Serve,
-        ))));
+        let live = Arc::new(Mutex::new(Live::new(Recorder::resumed(session))));
         lives.insert(id.to_string(), Arc::clone(&live));
         Ok(live)
     }
@@ -562,7 +492,6 @@ impl Live {
             recorder,
             scratch: Default::default(),
             turn: LiveTurn::Idle,
-            subscribers: Vec::new(),
             progress: None,
             delegation_revoked: false,
             chat: None,
@@ -656,43 +585,11 @@ impl Live {
         Some(doc)
     }
 
-    fn finish(&mut self, session: &str, run_id: &str, status: Status, result: Value) {
+    fn finish(&mut self, result: Value) {
         if let Some(chat) = self.chat.take() {
             let _ = chat.send(chat::completion(&result));
         } else if let Some(progress) = self.progress.take() {
             let _ = progress.send(Progress::Finished(result));
-        } else {
-            self.emit(Event::Turn {
-                session: session.to_owned(),
-                run_id: run_id.to_owned(),
-                status,
-                result,
-            });
-        }
-    }
-
-    fn emit(&mut self, event: Event) {
-        self.subscribers
-            .retain(|subscriber| subscriber.try_send(event.clone()).is_ok());
-    }
-
-    fn fan_out_fresh(&mut self, session: &str) {
-        let entries = self.recorder.take_fresh();
-        for entry in entries {
-            if let (Some(updates), crate::session::Kind::ChildTask(task)) =
-                (&self.task_updates, &entry.kind)
-            {
-                let _ = updates.send(task.clone());
-            }
-            if self.subscribers.is_empty() {
-                continue;
-            }
-            let event = Event::Entry {
-                session: session.to_owned(),
-                entry: entry.to_json(),
-            };
-            self.subscribers
-                .retain(|subscriber| subscriber.try_send(event.clone()).is_ok());
         }
     }
 }
@@ -740,20 +637,15 @@ impl Runtime {
                 request.validate()?;
                 self.create_session(
                     request.workdir.as_deref(),
-                    Some(&selection.gateway),
-                    Some(&selection.model),
+                    &selection.gateway,
+                    &selection.model,
                     request.thinking.as_deref().unwrap_or("off"),
                 )?
                 .id
             }
         };
         let (sender, progress) = mpsc::channel();
-        match self.submit_inner(
-            &id,
-            request,
-            None,
-            Some((selection, Delivery::Exec(sender))),
-        )? {
+        match self.submit_inner(&id, request, None, (selection, Delivery::Exec(sender)))? {
             Submitted::Replayed(result) => Ok(Execution::Replayed(result)),
             Submitted::Running { run_id } => Ok(Execution::Running {
                 session: id,

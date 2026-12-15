@@ -163,7 +163,7 @@ def run(binary, arm, case, model, endpoint, out, fact, diagnostic):
         runner = Thread(target=server.serve_forever)
         runner.start()
         try:
-            proc = subprocess.run([binary, '--state-dir', state, 'exec', '--standalone', '--format', 'json',
+            proc = subprocess.run([binary, '--state-dir', state, 'exec', '--format', 'json',
                                    '--timeout', '75', '--model', f'eval/{model}', '--thinking', 'high' if case == 'merges' else 'off', '--tools', policy,
                                    '--workdir', work, *(['--skill', 'repo/cobalt'] if case == 'preload' else []),
                                    '-p', QUESTIONS[case]], cwd=work, env={'HOME': str(root), 'PATH': str(bins)},

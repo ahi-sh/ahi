@@ -59,6 +59,6 @@ uv run scripts/smoke-model-picker.py \
   --capture-directory target/chat-queue-captures
 ```
 
-The workflow uses disposable session data and a loopback HTTP fixture. It exercises both standalone and service-backed chat. It verifies the actual model request order and saved operator messages after edits and reordering. Terminal captures cover 80×24 and 40×12 layouts. No external model service or personal credentials are required. The host must permit local HTTP listeners, Unix sockets, and pseudo-terminals.
+The workflow uses disposable session data and a loopback HTTP fixture. It exercises both `ahi tui --session <id>` and `ahi --session <id>`. It verifies the actual model request order and saved operator messages after edits and reordering. Terminal captures cover 80×24 and 40×12 layouts. No external model service or personal credentials are required. The host must permit local HTTP listeners and pseudo-terminals.
 
-Queue interaction and drawing are in [queue.rs](../src/chat/queue.rs). Admission, turn completion, and dispatch are in [chat/mod.rs](../src/chat/mod.rs). The terminal workflow is maintained in [smoke-model-picker.py](../scripts/smoke-model-picker.py).
+The [queue](../src/chat/queue.rs) displays editable drafts. [Chat](../src/chat/mod.rs) dispatches the next prompt when the queue is ready. The local runtime [admits each turn](../src/agent/runtime/admission.rs) and [records the result](../src/agent/runtime/turn.rs). The terminal workflow is maintained in [smoke-model-picker.py](../scripts/smoke-model-picker.py).

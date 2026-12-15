@@ -25,7 +25,6 @@ pub(crate) struct TurnRequest {
     pub(crate) unattended: bool,
     /// The front end, for the result and the audit log.
     pub(crate) origin: crate::agent::Origin,
-    /// A client-supplied name, for telling a space from a shell.
     pub(crate) client: String,
 }
 
@@ -157,19 +156,12 @@ pub(crate) enum Submitted {
 }
 
 impl Runtime {
-    /// Run a turn on the session, or answer a repeated `run_id` from the
-    /// record. The turn runs on its own thread; follow it with `subscribe`
-    /// or poll `turn`.
-    pub(crate) fn submit(&self, id: &str, request: TurnRequest) -> RuntimeResult<Submitted> {
-        self.submit_inner(id, request, None, None)
-    }
-
     pub(super) fn submit_inner(
         &self,
         id: &str,
         request: TurnRequest,
         policy_override: Option<crate::tool_policy::ActionPolicy>,
-        direct: Option<(&Selection, Delivery)>,
+        (selection, delivery): (&Selection, Delivery),
     ) -> RuntimeResult<Submitted> {
         request.validate()?;
         let live_arc = self.live(id)?;
@@ -189,7 +181,7 @@ impl Runtime {
         let settings = match live.recorder.session() {
             Some(session) => session.settings(),
             None => {
-                let Some((selection, Delivery::Chat(_, Some(_)))) = &direct else {
+                let Delivery::Chat(_, Some(_)) = &delivery else {
                     return Err(RuntimeError::new(
                         "session",
                         "missing in-memory chat history",
@@ -202,22 +194,20 @@ impl Runtime {
                 }
             }
         };
-        if let Some((selection, _)) = &direct {
-            if live.turn.is_open() {
-                return Err(RuntimeError::new(
-                    "conflict",
-                    "a turn is running on this session",
-                ));
-            }
-            if settings.gateway != selection.gateway || settings.model != selection.model {
-                return Err(RuntimeError::new(
-                    "session",
-                    format!(
-                        "session {id} uses a different model than --model {}/{}",
-                        selection.gateway, selection.model
-                    ),
-                ));
-            }
+        if live.turn.is_open() {
+            return Err(RuntimeError::new(
+                "conflict",
+                "a turn is running on this session",
+            ));
+        }
+        if settings.gateway != selection.gateway || settings.model != selection.model {
+            return Err(RuntimeError::new(
+                "session",
+                format!(
+                    "session {id} uses a different model than --model {}/{}",
+                    selection.gateway, selection.model
+                ),
+            ));
         }
         let digest = crate::session::sha256_hex(request.prompt.as_bytes());
         if request
@@ -233,11 +223,6 @@ impl Runtime {
         if let Some(run_id) = request.run_id.as_deref().filter(|_| recorded) {
             if let Some(submission) = live.session().submission(run_id) {
                 request.check_retry(submission, &digest, &settings)?;
-                if live.turn.is_run_open(run_id) {
-                    return Ok(Submitted::Running {
-                        run_id: run_id.to_owned(),
-                    });
-                }
                 return live
                     .result_of(run_id)
                     .map(Submitted::Replayed)
@@ -282,18 +267,6 @@ impl Runtime {
                 }
                 return Ok(Submitted::Replayed(found));
             }
-            if live.turn.is_run_open(run_id) {
-                return Err(RuntimeError::new(
-                    "conflict",
-                    format!("run_id {run_id} is running"),
-                ));
-            }
-        }
-        if live.turn.is_open() {
-            return Err(RuntimeError::new(
-                "conflict",
-                "a turn is running on this session",
-            ));
         }
         if recorded {
             live.check_interruption()?;
@@ -397,7 +370,7 @@ impl Runtime {
         let deadline = request
             .timeout
             .map(|timeout| self.inner.clock.now() + timeout);
-        if matches!(direct, Some((_, Delivery::Chat(..)))) {
+        if matches!(delivery, Delivery::Chat(..)) {
             let scope = (policy.clone(), request.mode.clone(), workdir.clone());
             if live.grant_scope.as_ref() != Some(&scope) {
                 live.grants = Default::default();
@@ -426,16 +399,16 @@ impl Runtime {
                 .confirm()
                 .map_err(|message| RuntimeError::new("session", message))?;
         }
-        let mut messages = None;
-        match direct {
-            Some((_, Delivery::Exec(sender))) => live.progress = Some(sender),
-            Some((_, Delivery::Chat(sender, history))) => {
-                live.chat = Some(sender);
-                messages = history;
+        let messages = match delivery {
+            Delivery::Exec(sender) => {
+                live.progress = Some(sender);
+                None
             }
-            None => {}
-        }
-        live.fan_out_fresh(id);
+            Delivery::Chat(sender, history) => {
+                live.chat = Some(sender);
+                history
+            }
+        };
         live.delegation_revoked = false;
         live.turn.start(OpenTurn {
             run_id: run_id.clone(),

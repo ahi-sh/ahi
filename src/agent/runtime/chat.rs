@@ -90,8 +90,8 @@ impl ChatSession {
             self.runtime
                 .create_session(
                     Some(&self.workdir),
-                    Some(&selection.gateway),
-                    Some(&selection.model),
+                    &selection.gateway,
+                    &selection.model,
                     thinking,
                 )?
                 .id
@@ -144,7 +144,7 @@ impl ChatSession {
         };
         let delivery = Delivery::Chat(sender, (!self.recorded).then_some(request.messages));
         self.runtime
-            .submit_inner(&id, turn, None, Some((&request.selection, delivery)))?;
+            .submit_inner(&id, turn, None, (&request.selection, delivery))?;
         Ok(())
     }
 }

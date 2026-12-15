@@ -1,6 +1,6 @@
 # Model instructions and capabilities
 
-ahi prepares one instruction snapshot for each turn. Standalone chat, service-backed chat, and `ahi exec` use the same backend. A queued prompt starts a new turn and receives a new snapshot.
+ahi prepares one instruction snapshot for each turn. Chat and `ahi exec` use the same local runtime. A queued prompt starts a new turn and receives a new snapshot.
 
 The request contains the compiled core instructions, a summary of the effective capabilities, operator instructions, repository instructions, and conversation history. Tools remain structured provider definitions. Loaded skills remain tool results.
 
@@ -80,7 +80,7 @@ Chat Completions receives the combined text as its first system message. Respons
 
 The instruction snapshot is not appended to durable conversation history. Resuming a session loads instructions for the current workspace and execution process. Existing skill loads remain recorded tool exchanges. See [Shared skill runtime](SKILLS.md).
 
-For service-backed turns, the daemon's binary and home directory supply the instructions. Upgrading only the client does not replace a running daemon's compiled core instructions.
+The running binary supplies the compiled instructions. Restart the command after a binary upgrade to load the new core instructions.
 
 ## Verification and troubleshooting
 
@@ -94,8 +94,8 @@ uv run --no-project --offline scripts/smoke-model-picker.py \
   --capture-directory target/model-instruction-captures
 ```
 
-The fixture uses disposable home, state, and repository directories with loopback HTTP. It checks both chat engines, all three provider encodings, instruction refresh, skill-independent context, real permitted effects, runtime denials, and exclusion from durable history. It does not require an external model service or personal credentials. The host must permit pseudo-terminals, local HTTP listeners, and Unix sockets.
+The fixture uses disposable home, state, and repository directories with loopback HTTP. It checks both chat resume commands, all three provider encodings, instruction refresh, skill-independent context, real permitted effects, runtime denials, and exclusion from durable history. It does not require an external model service or personal credentials. The host must permit pseudo-terminals and local HTTP listeners.
 
-If a turn fails while loading instructions, inspect the path and reason in the error. Replace an invalid repository link with a regular file. Correct the encoding or reduce a file to 64 KiB. A missing optional file needs no replacement. In service-backed chat, check the daemon's home and requested working directory when a file is absent from the request.
+If a turn fails while loading instructions, inspect the path and reason in the error. Replace an invalid repository link with a regular file. Correct the encoding or reduce a file to 64 KiB. A missing optional file needs no replacement. If expected instructions are absent, check the process home directory and the worktree that contains the selected workspace.
 
-The implementation lives in [system_prompt](../src/system_prompt.rs), [instruction loading](../src/system_prompt/instructions.rs), [capability rendering](../crates/ahi-policy/src/capabilities.rs), and the [shared turn loop](../src/agent/backend/http.rs).
+The implementation lives in [system_prompt](../src/system_prompt.rs), [instruction loading](../src/system_prompt/instructions.rs), [capability rendering](../crates/ahi-policy/src/capabilities.rs), and the [shared turn loop](../src/agent/backend/iteration.rs).

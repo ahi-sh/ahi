@@ -37,23 +37,13 @@ pub struct RunOutput {
 ///
 /// `resume` names a stored session to continue instead of opening the
 /// picker; `record` is false for `--no-history`.
-///
-#[allow(clippy::too_many_arguments)]
 pub fn run(
     state: &Directories,
     refresh: bool,
     actions: Option<&Path>,
     resume: Option<&str>,
     record: bool,
-    _standalone: bool,
-    socket: Option<&Path>,
-    via: Option<&str>,
 ) -> Result<RunOutput> {
-    if socket.is_some() || via.is_some() {
-        return Err(Error::new(
-            "session service routing is no longer supported by chat",
-        ));
-    }
     if !record && resume.is_some() {
         return Err(Error::new("--no-history cannot be combined with --session"));
     }
