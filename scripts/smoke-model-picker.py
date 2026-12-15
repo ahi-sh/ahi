@@ -1561,7 +1561,7 @@ def main() -> None:
                 ]:
                     session = Session(state, columns=100, rows=60, command=command)
                     try:
-                        session.expect("edit_file src/a.rs · +1 -1 · 0.4s")
+                        session.expect("edit_file src/a.rs · +1 -1 · 400ms")
                         session.absent("assertion failed")
                         session.send("\x0f")
                         session.expect("1   -old")

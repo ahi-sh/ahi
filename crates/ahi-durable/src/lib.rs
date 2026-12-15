@@ -7,6 +7,9 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
 mod ledger;
+mod ownership;
+mod transaction;
+pub use transaction::{Submission, UnresolvedCall};
 pub mod session;
 pub mod store;
 mod tool_presentation;

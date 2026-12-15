@@ -82,6 +82,82 @@ pub(crate) struct TurnRequest {
     pub(crate) client: String,
 }
 
+impl TurnRequest {
+    fn submission_settings(
+        &self,
+        settings: &Settings,
+        thinking: ThinkingLevel,
+        workdir: &Path,
+    ) -> Value {
+        json!({
+            "workdir": workdir.display().to_string(),
+            "mode": self.mode,
+            "skills": self.skills,
+            "gateway": settings.gateway,
+            "model": settings.model,
+            "thinking": thinking.as_str(),
+            "tools": self.tools.as_ref().map(|path| path.display().to_string()),
+            "timeout": self.timeout.map(|limit| limit.as_secs()),
+            "unattended": self.unattended,
+            "origin": self.origin,
+        })
+    }
+
+    fn check_retry(
+        &self,
+        submission: &ahi_durable::Submission,
+        digest: &str,
+        settings: &Settings,
+    ) -> ServiceResult<()> {
+        let recorded = &submission.settings;
+        let conflict = |field: &str| {
+            ServiceError::new(
+                "conflict",
+                format!("run_id {} was already used with {field}", submission.run_id),
+            )
+        };
+        if submission.prompt_sha256 != digest {
+            return Err(conflict("a different prompt"));
+        }
+        if recorded["mode"] != json!(self.mode) {
+            return Err(conflict("a different execution mode"));
+        }
+        if recorded["skills"] != json!(self.skills) {
+            return Err(conflict("different skill selections"));
+        }
+        if let Some(path) = &self.workdir {
+            let workdir = path.canonicalize().unwrap_or_else(|_| path.clone());
+            if recorded["workdir"] != workdir.display().to_string() {
+                return Err(conflict("a different workdir"));
+            }
+        }
+        if recorded["gateway"] != settings.gateway || recorded["model"] != settings.model {
+            return Err(conflict("a different model"));
+        }
+        if self
+            .thinking
+            .as_ref()
+            .is_some_and(|level| recorded["thinking"] != *level)
+        {
+            return Err(conflict("a different thinking level"));
+        }
+        if self
+            .tools
+            .as_ref()
+            .is_some_and(|path| recorded["tools"] != path.display().to_string())
+        {
+            return Err(conflict("a different policy path"));
+        }
+        if recorded["timeout"] != json!(self.timeout.map(|limit| limit.as_secs()))
+            || recorded["unattended"] != self.unattended
+            || recorded["origin"] != json!(self.origin)
+        {
+            return Err(conflict("different execution settings"));
+        }
+        Ok(())
+    }
+}
+
 /// The answer to `submit`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Submitted {
@@ -202,8 +278,8 @@ struct Live {
     recorder: Recorder,
     turn: LiveTurn,
     subscribers: Vec<SyncSender<Event>>,
-    /// Result documents of turns this process closed, by run id.
-    results: HashMap<String, Value>,
+    /// A failed recorder cannot persist its own error report.
+    recording_failure: Option<Value>,
 }
 
 /// Single-session turn concurrency statechart mirroring
@@ -738,6 +814,7 @@ impl Service {
                 "a turn is running; settings change between turns",
             ));
         }
+        live.check_interruption()?;
         if let Some((gateway, model)) = gateway_model {
             live.recorder.model_changed(&Selection {
                 gateway: gateway.to_string(),
@@ -752,6 +829,9 @@ impl Service {
                 ));
             }
             live.recorder.thinking_changed(level);
+        }
+        if let Some(error) = live.recorder.failure() {
+            return Err(ServiceError::new("session", error.to_owned()));
         }
         live.fan_out_fresh(id);
         Ok(live.session().settings())
@@ -784,9 +864,26 @@ impl Service {
             ));
         }
         if let Some(run_id) = request.run_id.as_deref() {
+            if let Some(submission) = live.session().submission(run_id) {
+                request.check_retry(submission, &digest, &live.session().settings())?;
+                if live.turn.is_run_open(run_id) {
+                    return Ok(Submitted::Running {
+                        run_id: run_id.to_owned(),
+                    });
+                }
+                return live
+                    .result_of(run_id)
+                    .map(Submitted::Replayed)
+                    .ok_or_else(|| {
+                        ServiceError::new(
+                            "session",
+                            format!("run {run_id} has no recorded outcome"),
+                        )
+                    });
+            }
             if let Some(found) = live.result_of(run_id) {
                 let recorded = found["prompt_sha256"].as_str().unwrap_or_default();
-                if !recorded.is_empty() && recorded != digest {
+                if recorded != digest {
                     return Err(ServiceError::new(
                         "conflict",
                         format!("run_id {run_id} was already used for a different prompt"),
@@ -831,6 +928,7 @@ impl Service {
                 "a turn is running on this session",
             ));
         }
+        live.check_interruption()?;
         if live.session().over_budget() {
             return Err(ServiceError::new(
                 "limit",
@@ -905,6 +1003,7 @@ impl Service {
             )
             .map_err(|e| ServiceError::new("policy", e.to_string()))?,
         };
+        let identity = request.submission_settings(&settings, thinking, &workdir);
         let mut backend = HttpBackend::new(self.inner.state.clone(), true)
             .with_frozen_policy(policy.clone())
             .with_scratch(live.scratch.clone())
@@ -940,7 +1039,8 @@ impl Service {
         let backend = Arc::new(Mutex::new(backend));
         // Persist the operator prompt before returning `Running` so any client
         // attaching immediately sees the prompt on disk at `<= snapshot_tip`.
-        live.recorder.begin_turn_as(run_id.clone(), &request.prompt);
+        live.recorder
+            .begin_turn_as(run_id.clone(), &request.prompt, identity);
         live.recorder
             .confirm()
             .map_err(|message| ServiceError::new("session", message))?;
@@ -973,10 +1073,17 @@ impl Service {
                 .with_run(run_id.clone())
                 .with_detail(json!({"origin": origin.as_str()})),
         );
-        std::thread::Builder::new()
+        if let Err(err) = std::thread::Builder::new()
             .name(format!("turn-{run_id}"))
             .spawn(move || turn.run())
-            .map_err(|err| ServiceError::new("session", format!("cannot start the turn: {err}")))?;
+        {
+            let message = format!("cannot start the turn: {err}");
+            close_failed(&live_arc, id, &run_id, &message);
+            return lock(&live_arc)
+                .result_of(&run_id)
+                .map(Submitted::Replayed)
+                .ok_or_else(|| ServiceError::new("session", message));
+        }
         Ok(Submitted::Running { run_id })
     }
 
@@ -1102,7 +1209,7 @@ impl Live {
             scratch: Default::default(),
             turn: LiveTurn::Idle,
             subscribers: Vec::new(),
-            results: HashMap::new(),
+            recording_failure: None,
         }
     }
 
@@ -1112,22 +1219,80 @@ impl Live {
             .expect("a live session always holds its store")
     }
 
-    /// A closed turn's document: from this process, or rebuilt from the
-    /// record (the `turn` entry's result plus the answer before it).
+    fn check_interruption(&self) -> ServiceResult<()> {
+        if let Some(submission) = self.session().pending_submission() {
+            return Err(ServiceError::new(
+                "session",
+                format!(
+                    "run {} is unresolved. Inspect its effects before starting a new session",
+                    submission.run_id
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     fn result_of(&self, run_id: &str) -> Option<Value> {
-        if let Some(found) = self.results.get(run_id) {
+        if let Some(found) = self
+            .recording_failure
+            .as_ref()
+            .filter(|doc| doc["run_id"] == run_id)
+        {
             return Some(found.clone());
         }
         let session = self.session();
+        if let Some(pending) = session
+            .pending_submission()
+            .filter(|run| run.run_id == run_id)
+        {
+            return Some(json!({
+                "schema": 1,
+                "session": session.id(),
+                "run_id": run_id,
+                "prompt_sha256": pending.prompt_sha256,
+                "status": "failed",
+                "effects": "unknown",
+                "error": {
+                    "kind": "session",
+                    "message": "The run was interrupted before its result was recorded. Inspect its effects before starting a new session."
+                },
+            }));
+        }
         let entry = session.find_turn(run_id)?;
         let crate::session::Kind::Turn(turn) = &entry.kind else {
             return None;
         };
         let mut doc = turn.result.clone();
+        if session.submission(run_id).is_some() {
+            return Some(doc);
+        }
+        if !doc.is_object() {
+            doc = json!({});
+        }
+        doc["run_id"] = json!(run_id);
+        doc["session"] = json!(session.id());
+        doc["status"] = json!(turn.status.as_str());
         if turn.status == Status::Ok {
             doc["text"] = json!(session.answer_of(entry.seq).unwrap_or_default());
         }
-        doc["prompt_sha256"] = json!(turn.prompt_sha256);
+        doc["prompt_sha256"] = if turn.prompt_sha256.is_empty() {
+            session
+                .path_to_root(entry.parent)
+                .into_iter()
+                .rev()
+                .take_while(|prior| !matches!(prior.kind, crate::session::Kind::Turn(_)))
+                .find_map(|prior| match &prior.kind {
+                    crate::session::Kind::Message(message)
+                        if message.role == crate::session::Role::Operator =>
+                    {
+                        Some(json!(crate::session::sha256_hex(message.text.as_bytes())))
+                    }
+                    _ => None,
+                })
+                .unwrap_or(Value::Null)
+        } else {
+            json!(turn.prompt_sha256)
+        };
         Some(doc)
     }
 
@@ -1168,10 +1333,9 @@ impl Turn {
         let live = Arc::clone(&self.live);
         let session = self.session.clone();
         let run_id = self.run_id.clone();
-        let skills = self.request.skills.clone();
         let drove = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.drive()));
         if drove.is_err() {
-            close_panicked(&live, &session, &run_id, &skills);
+            close_failed(&live, &session, &run_id, "the turn thread panicked");
         }
     }
 
@@ -1289,10 +1453,18 @@ impl Turn {
         if !self.request.skills.is_empty() {
             doc["requested_skills"] = json!(self.request.skills);
         }
-        // The record holds the document without the text, which is the
-        // assistant message before the turn line.
+        if status == Status::Ok {
+            let truncated = cap(&mut text);
+            doc["text"] = json!(text);
+            doc["text_truncated"] = json!(truncated);
+        }
+        doc["prompt_sha256"] = json!(self.digest);
         live.recorder.finish_turn(status, doc.clone());
         let status = if let Some(error) = live.recorder.failure() {
+            if let Some(result) = doc.as_object_mut() {
+                result.remove("text");
+                result.remove("text_truncated");
+            }
             doc["recording_error"] = json!(error);
             doc["status"] = json!(Status::Failed.as_str());
             doc["error"] =
@@ -1300,19 +1472,12 @@ impl Turn {
             if ledger.effects() != "none" {
                 doc["effects"] = json!("unknown");
             }
+            live.recording_failure = Some(doc.clone());
             Status::Failed
         } else {
             status
         };
         live.fan_out_fresh(&self.session);
-        if status == Status::Ok {
-            let mut answer = text;
-            let truncated = cap(&mut answer);
-            doc["text"] = json!(answer);
-            doc["text_truncated"] = json!(truncated);
-        }
-        doc["prompt_sha256"] = json!(self.digest);
-        live.results.insert(self.run_id.clone(), doc.clone());
         let _ = live.turn.close();
         live.emit(Event::Turn {
             session: self.session.clone(),
@@ -1343,7 +1508,7 @@ impl Turn {
             ResponseEvent::TextDelta(delta) => {
                 live.recorder.text(&delta);
                 live.fan_out_fresh(&self.session);
-                if text.len() < TEXT_CAP {
+                if text.len() <= TEXT_CAP {
                     text.push_str(&delta);
                 }
                 live.emit(Event::Text {
@@ -1523,9 +1688,7 @@ impl Live {
     }
 }
 
-/// Close the open turn `run_id` as `failed` after its thread panicked, so the
-/// session takes the next turn. Waiting asks are answered `Unattended`.
-fn close_panicked(live: &Arc<Mutex<Live>>, session: &str, run_id: &str, skills: &[String]) {
+fn close_failed(live: &Arc<Mutex<Live>>, session: &str, run_id: &str, message: &str) {
     let mut live = lock(live);
     if !live.turn.is_run_open(run_id) {
         return;
@@ -1539,22 +1702,28 @@ fn close_panicked(live: &Arc<Mutex<Live>>, session: &str, run_id: &str, skills: 
         "run_id": run_id,
         "session": session,
         "status": Status::Failed.as_str(),
+        "effects": "unknown",
         "error": {
             "kind": "turn",
-            "message": "the turn thread panicked",
+            "message": message,
         },
     });
-    if !skills.is_empty() {
-        doc["requested_skills"] = json!(skills);
+    if let Some(submission) = live.session().submission(run_id) {
+        doc["prompt_sha256"] = json!(submission.prompt_sha256);
+        if let Some(skills) = submission.settings["skills"]
+            .as_array()
+            .filter(|skills| !skills.is_empty())
+        {
+            doc["requested_skills"] = json!(skills);
+        }
     }
     live.recorder.finish_turn(Status::Failed, doc.clone());
     live.fan_out_fresh(session);
-    if let Some(found) = live.session().find_turn(run_id) {
-        if let crate::session::Kind::Turn(turn) = &found.kind {
-            doc["prompt_sha256"] = json!(turn.prompt_sha256);
-        }
+    if let Some(error) = live.recorder.failure() {
+        doc["recording_error"] = json!(error);
+        doc["error"] = json!({"kind": "session", "message": error});
+        live.recording_failure = Some(doc.clone());
     }
-    live.results.insert(run_id.to_string(), doc.clone());
     live.emit(Event::Turn {
         session: session.to_string(),
         run_id: run_id.to_string(),
@@ -1905,7 +2074,8 @@ mod tests {
         let (reply, decisions) = mpsc::channel();
         {
             let mut live = lock(&live);
-            live.recorder.begin_turn_as("r1".into(), "hello");
+            live.recorder
+                .begin_turn_as("r1".into(), "hello", serde_json::json!({}));
             live.turn.start(OpenTurn {
                 run_id: "r1".into(),
                 backend: Arc::new(Mutex::new(HttpBackend::new(state.clone(), true))),
@@ -1922,7 +2092,7 @@ mod tests {
         }
         assert_eq!(service.open_turns(), 1);
 
-        close_panicked(&live, &header.id, "r1", &[]);
+        close_failed(&live, &header.id, "r1", "the turn thread panicked");
 
         assert_eq!(
             decisions.recv().unwrap(),
@@ -2133,7 +2303,11 @@ mod tests {
                                 next_run += 1;
                                 let live = service.live(&header.id).unwrap();
                                 let mut live = lock(&live);
-                                live.recorder.begin_turn_as(run_id.clone(), "prompt");
+                                live.recorder.begin_turn_as(
+                                    run_id.clone(),
+                                    "prompt",
+                                    serde_json::json!({}),
+                                );
                                 live.turn.start(OpenTurn {
                                     run_id: run_id.clone(),
                                     backend: Arc::new(Mutex::new(HttpBackend::new(
@@ -2232,7 +2406,12 @@ mod tests {
                         SvcOp::PanicTurn => {
                             if let Some(run_id) = ref_phase.run_id().map(str::to_string) {
                                 let live = service.live(&header.id).unwrap();
-                                close_panicked(&live, &header.id, &run_id, &[]);
+                                close_failed(
+                                    &live,
+                                    &header.id,
+                                    &run_id,
+                                    "the turn thread panicked",
+                                );
                                 if let RefPhase::AwaitingAsk(_, asks) = &ref_phase {
                                     for ask_id in asks {
                                         let rx = ask_rxs.remove(ask_id).unwrap();
@@ -2353,7 +2532,8 @@ mod tests {
         let (reply_tx, _reply_rx) = mpsc::channel();
         {
             let mut live = lock(&live);
-            live.recorder.begin_turn_as("r1".into(), "check status");
+            live.recorder
+                .begin_turn_as("r1".into(), "check status", serde_json::json!({}));
             live.recorder.text("halfway through");
             live.turn.start(OpenTurn {
                 run_id: "r1".into(),
@@ -2410,7 +2590,7 @@ mod tests {
         }
 
         // Once the turn closes, subscribe_attach reports open=false without stale replays.
-        close_panicked(&live, &header.id, "r1", &[]);
+        close_failed(&live, &header.id, "r1", "the turn thread panicked");
         let (rx2, reply2) = service.subscribe_attach(&header.id, "r1").unwrap();
         assert_eq!(reply2["attached"], json!(true));
         assert_eq!(reply2["open"], json!(false));

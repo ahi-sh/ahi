@@ -1126,16 +1126,12 @@ fn an_ask_nobody_hears_is_answered_unattended_and_the_turn_closes() {
         "session.subscribe",
         serde_json::json!({"session": session, "after": 0}),
     );
-    let submitted = call(
-        &mut stream,
-        &mut lines,
-        "turn.submit",
-        serde_json::json!({
-            "session": session, "prompt": "write it", "run_id": "ask-1", "workdir": work,
-            "tools": policy.to_str().unwrap(), "timeout": 30, "unattended": false,
-            "origin": "exec", "client": "test",
-        }),
-    );
+    let request = serde_json::json!({
+        "session": session, "prompt": "write it", "run_id": "ask-1", "workdir": work,
+        "tools": policy.to_str().unwrap(), "timeout": 30, "unattended": false,
+        "origin": "exec", "client": "test",
+    });
+    let submitted = call(&mut stream, &mut lines, "turn.submit", request.clone());
     assert_eq!(submitted["status"], "running");
     loop {
         let line: serde_json::Value =
@@ -1146,6 +1142,11 @@ fn an_ask_nobody_hears_is_answered_unattended_and_the_turn_closes() {
             break;
         }
     }
+    let repeated = call(&mut stream, &mut lines, "turn.submit", request);
+    assert_eq!(
+        repeated, submitted,
+        "retry must follow the same pending ask"
+    );
     drop(lines);
     drop(stream);
 

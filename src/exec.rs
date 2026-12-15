@@ -298,6 +298,16 @@ fn execute(state: &Directories, options: &Options) -> Outcome<Exit> {
     let (session, tip) = match &options.session {
         Some(id) => {
             let info = call("session.get", json!({"session": id}))?;
+            let settings = &info["settings"];
+            if settings["gateway"] != selection.gateway || settings["model"] != selection.model {
+                return Err((
+                    Exit::Session,
+                    format!(
+                        "session {id} uses a different model than --model {}",
+                        options.model
+                    ),
+                ));
+            }
             (id.clone(), info["tip"].as_u64().unwrap_or(0))
         }
         None => {

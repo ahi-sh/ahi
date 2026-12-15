@@ -1,6 +1,6 @@
 # Storage-first execution in ahi
 
-Design audit and rewrite plan, December 2026. The current release still includes the session service. The first [recording fix](#1-make-a-recorded-edit-safe) is implemented locally. The next step is the durable session boundary. The comparison below describes the two original revisions.
+Design audit and rewrite plan, December 2026. Stages 1 and 2 are implemented locally. The current engines still include the session service. The next step is [local exec](#3-give-local-exec-one-complete-turn). The comparison below describes the two original revisions.
 
 **Build the smallest complete local agent runtime first.** Remove `ahi serve` entirely. A chat, a headless turn and a local child each call the same Rust runtime directly. The running process owns execution. The session file holds the facts needed to resume. No session server, local RPC, background coordinator or remote adapter remains in the target.
 
@@ -164,13 +164,25 @@ Each stage has a condition for moving on. Keep the existing service usable durin
 
 **Implemented and [verified with local exec](#verification-evidence-and-next-checks).** The recorder synchronizes the prompt before the first provider request. The [tool loop](../src/agent/backend/tool_loop.rs) sends a confirmation request through the ordered event channel. It waits for the [recorder](../src/session/recorder.rs) to confirm the proposed batch before asking for approval or executing tools. It checks again after operator input, after each serial result and after each parallel read group. A failed confirmation or a lost reply stops the loop. Explicit unrecorded chat bypasses this exchange.
 
-This is a transitional mechanism for the existing engines. The schema still records a proposal for the whole batch. It cannot prove which individual calls started after a crash. Stage 2 must make related records recoverable together. The local owner can then obtain a commit result directly from the store.
+This is a transitional mechanism for the existing engines. The local owner can eventually obtain a commit result directly from the store. A proposal for a batch cannot prove which individual calls started after a crash.
 
 ### 2. Establish the durable session boundary
 
-Implement the [commit contract](#commit-contract) in `ahi-durable`. Enforce the writer lock on each supported platform or refuse a write when exclusivity cannot be established. Commit input and request identity together. Bind completion to the active run and store its exact outcome. Keep schema 1 readable. Convert into a distinct versioned location and preserve the original. Reject incompatible writers. Update published member versions, exact pins, the lockfile and migration notes together.
+**Implemented in [ahi-durable](../crates/ahi-durable/README.md).** The active file stays at `sessions/<id>.jsonl` so existing tooling has one lookup path. Conversion preserves the original under `sessions/v1/`. A schema 2 header causes older binaries to refuse the active file. See [migration and rollback](../MIGRATING.md#session-transactions).
 
-**Pass when** a second writer cannot enter, a retry of the same ID and input returns the same work, different input conflicts, and a competing submission cannot replace the active run. Terminate at each boundary and reopen. Verify torn UTF-8 tails, interior corruption, interrupted effects, unknown entries, branches and export/import. Revert to an old file only before new work starts. Preserve the new history after it diverges.
+The [transaction reader](../crates/ahi-durable/src/transaction.rs) tracks the last complete revision. A transaction can span multiple lines. All of its lines must be present, ordered and intact before the revision advances. An operator entry includes its run ID, prompt digest and execution settings. The final assistant segment and turn result share a revision. The service saves the exact capped result, including text from before tool calls and truncation state. This duplicates at most 64 KiB of answer text per turn. It avoids reconstructing a different answer after restart.
+
+| Request on the same session | Current behavior |
+| --- | --- |
+| Same run and input while running | Follow the existing run. An outstanding approval stays with that run. |
+| Same run and input after settlement | Return the stored document. No provider or tool call occurs. |
+| Changed input or different run during execution | Refuse the conflict. Preserve the admitted work. |
+| Writer died before settlement | Retain the pending request. A matching retry reports a session failure and unknown effects. Another submission cannot displace it. |
+| Session has a writer | Another process can inspect or export complete revisions. A second writer or competing import fails. |
+
+The [request checks](../src/service/mod.rs) compare the prompt, resolved workspace, execution mode, ordered skills, model, reasoning level and execution settings. A retry can omit the original policy path or thinking override. An explicit change conflicts. A session model switch also causes a conservative conflict on resubmission. The stored result remains accessible by run ID. An old session without a recorded request has limited replay information.
+
+Run `ahi session show <id>` before deciding how to recover. It shows unfinished runs and calls without paired results. A command start is evidence on the same call. A cancellation does not erase this evidence. Inspect the workspace and any external effects. Use a new session for further work after an interruption. No automatic continuation, approval replay or inference occurs. The detailed retry rules above remain a design for later runtime work.
 
 ### 3. Give local exec one complete turn
 
@@ -237,4 +249,8 @@ cargo test --release --locked --offline --all-features --lib runtime::harness::t
 cargo test --release --locked --offline --all-features --lib measure_parallel_read_batch -- --ignored --nocapture
 ```
 
-For the [offline verification procedure](../.agents/skills/verify-live-harness/SKILL.md#session-recording-failures), use disposable state only. Instrumented file cuts and writer conflicts do not simulate a power outage. Process termination, filesystem sync failures, competing writers, interactive parity and service removal still require verification during the rewrite. No live model was used.
+The [offline recovery check](../.agents/skills/verify-live-harness/scripts/verify_recovery.py) killed a standalone process during its first provider request and again during the request after a real edit. Reopening and retrying produced no extra requests. The edit remained on disk in the second case. A competing process could inspect the file and could not acquire the writer. Export and import preserved settled and interrupted outcomes. The check also covered a torn multibyte character, a cut between complete lines, a changed interior record, and schema 1 migration with an unknown entry.
+
+A separate local check cut a two-entry terminal transaction at all 491 byte offsets. Each incomplete prefix left the run pending. A mismatched run, wrong parent, duplicate settlement and stale file descriptor all failed. The terminal checks covered cancellation, interruption, legacy tool details and resume in both engines. See the [verification procedure](../.agents/skills/verify-live-harness/SKILL.md#session-recording-failures).
+
+These results cover local process failure on macOS. Windows locking, network filesystems, actual device sync failures and power loss remain unverified. No live model was used.

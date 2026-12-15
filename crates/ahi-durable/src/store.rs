@@ -2,21 +2,22 @@
 //! read-only ([`ReadSession`]) vs exclusively lock-held ([`HeldSession`]) handles.
 //!
 //! `<dir>/<id>.jsonl`, owner-only on Unix. A session is appended to only while
-//! held under an advisory lock (`hold` / `create`), truncating any torn last
-//! line before the first append and syncing data at durability commit
-//! boundaries (`create`, `Kind::Turn`, and `import`).
+//! held under an exclusive writer lock. Readers expose complete transactions.
+//! Schema 1 files migrate on first append, preserving the original in v1/.
 
+use crate::{
+    ownership::{self, Staged},
+    transaction::{self, Checksum, History},
+    Submission, SCHEMA,
+};
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use crate::session::{
     valid_id, ChildTask, Entry, Header, Kind, Role, Settings, Status, StoreError, StoredMessage,
     Turn,
 };
-
-/// How long `hold` keeps trying a lock another description still has.
-const LOCK_PATIENCE: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// A session file at or past this size takes no new turn: the next
 /// `turn.submit` is refused with `limit` and a new session is the answer.
@@ -40,72 +41,10 @@ pub struct Summary {
 }
 
 impl Summary {
-    /// The summary of a session file, read line by line: the header is
-    /// parsed, each entry line is parsed only for its type and, for a turn,
-    /// its run id and status, and nothing is kept. A torn last line is
-    /// skipped as [`ReadSession::read`] skips it; a bad line is the file's problem.
-    /// Deserializes only the small summary fields (`type`, `run_id`, `status`)
-    /// after the header line so multi-MiB tool/replay payloads are skipped
-    /// directly by serde without building a `serde_json::Value` DOM.
+    /// Verify framing and count complete transactions without materializing tool payloads.
     pub fn scan(path: &Path) -> Result<Self, StoreError> {
-        #[derive(serde::Deserialize)]
-        struct ScanLine<'a> {
-            #[serde(rename = "type", borrow)]
-            kind: Option<&'a str>,
-            #[serde(borrow)]
-            run_id: Option<&'a str>,
-            #[serde(borrow)]
-            status: Option<&'a str>,
-        }
-
         let file = File::open(path).map_err(|err| io(path, "cannot read", err))?;
-        let mut reader = BufReader::new(file);
-        let mut line = String::new();
-        let mut header = None;
-        let mut entries = 0usize;
-        let mut turns = 0usize;
-        let mut last_turn = None;
-        let mut bytes = 0u64;
-        loop {
-            line.clear();
-            let read = reader
-                .read_line(&mut line)
-                .map_err(|err| io(path, "cannot read", err))?;
-            if read == 0 || !line.ends_with('\n') {
-                break;
-            }
-            bytes += read as u64;
-            if line.trim().is_empty() {
-                continue;
-            }
-            if header.is_none() {
-                let value = parse_line(path, &line)?;
-                header = Some(Header::from_json(&value)?);
-                continue;
-            }
-            let parsed: ScanLine<'_> = serde_json::from_str(&line).map_err(|err| {
-                StoreError::Corrupt(format!("{}: invalid json ({err})", path.display()))
-            })?;
-            entries += 1;
-            if parsed.kind == Some("turn") {
-                turns += 1;
-                let run_id = parsed.run_id.unwrap_or_default().to_string();
-                let status = parsed.status.and_then(Status::parse).ok_or_else(|| {
-                    StoreError::Corrupt(format!("{}: a turn without a status", path.display()))
-                })?;
-                last_turn = Some((run_id, status));
-            }
-        }
-        let header = header.ok_or_else(|| {
-            StoreError::Corrupt(format!("{}: no complete header line", path.display()))
-        })?;
-        Ok(Self {
-            header,
-            entries,
-            turns,
-            last_turn,
-            bytes,
-        })
+        Ok(transaction::scan(path, file, true)?.summary)
     }
 }
 
@@ -126,46 +65,57 @@ impl Store {
 
     /// A new session file with `header` as its first line.
     pub fn create(&self, header: Header) -> Result<HeldSession, StoreError> {
-        create_private_dir(&self.dir)
-            .map_err(|err| io(&self.dir, "cannot create the session directory", err))?;
-        let path = self.path(&header.id);
-        let mut file = private_file()
-            .read(true)
-            .create_new(true)
-            .open(&path)
-            .map_err(|err| io(&path, "cannot create", err))?;
-        if !ahi_unix::try_lock_exclusive(&file).map_err(|err| io(&path, "cannot lock", err))? {
-            return Err(StoreError::Conflict(format!(
-                "session {} is held by another process",
-                header.id
-            )));
+        if header.schema != SCHEMA || Header::from_json(&header.to_json())? != header {
+            return Err(StoreError::Schema(
+                "invalid header for a new session".into(),
+            ));
         }
-        let line = format!("{}\n", header.to_json());
-        file.write_all(line.as_bytes())
-            .and_then(|()| file.sync_data())
-            .map_err(|err| io(&path, "cannot write", err))?;
-        sync_dir(&self.dir).map_err(|err| io(&self.dir, "cannot sync session directory", err))?;
+        self.install(
+            &self.path(&header.id),
+            &transaction::header_bytes(&header)?,
+            None,
+        )
+    }
+
+    fn install(
+        &self,
+        path: &Path,
+        bytes: &[u8],
+        previous: Option<&HeldSession>,
+    ) -> Result<HeldSession, StoreError> {
+        create_private_dir(&self.dir)
+            .map_err(|err| io(&self.dir, "cannot create session directory", err))?;
+        let staged = Staged::new(path, bytes)?;
+        let session = ReadSession::decode(path, bytes)?;
+        if session.complete != bytes.len() as u64 || self.path(session.id()) != path {
+            return Err(StoreError::Corrupt(
+                "incomplete or misidentified session".into(),
+            ));
+        }
+        if let Some(old) = previous {
+            old.check_length()?;
+        }
+        let writer = staged.publish(path, previous.is_some())?;
         Ok(HeldSession {
-            session: ReadSession {
-                path,
-                header,
-                entries: Vec::new(),
-                complete: line.len() as u64,
-            },
-            writer: file,
+            session,
+            writer,
+            poisoned: false,
+            unsynced: false,
         })
     }
 
     /// The session with `id`, to read. It cannot be appended to.
     pub fn open(&self, id: &str) -> Result<ReadSession, StoreError> {
-        ReadSession::read(&self.existing(id)?)
+        let session = ReadSession::read(&self.existing(id)?)?;
+        session.check_id(id)?;
+        Ok(session)
     }
 
     /// The session with `id`, to write: held under an advisory lock until
     /// it is dropped. `Conflict` when another process holds it. A torn
     /// last line is cut off so the first append starts a whole line.
     pub fn hold(&self, id: &str) -> Result<HeldSession, StoreError> {
-        HeldSession::hold(&self.existing(id)?)
+        HeldSession::hold(&self.existing(id)?, id)
     }
 
     fn existing(&self, id: &str) -> Result<PathBuf, StoreError> {
@@ -175,11 +125,20 @@ impl Store {
             )));
         }
         let path = self.path(id);
-        if fs::symlink_metadata(&path).is_err() {
-            return Err(StoreError::NotFound(format!(
-                "no session {id} in {}",
-                self.dir.display()
-            )));
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_file() => {}
+            Ok(_) => {
+                return Err(StoreError::Conflict(
+                    "session must be a regular file".into(),
+                ))
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Err(StoreError::NotFound(format!(
+                    "no session {id} in {}",
+                    self.dir.display()
+                )))
+            }
+            Err(err) => return Err(io(&path, "cannot inspect", err)),
         }
         Ok(path)
     }
@@ -201,8 +160,16 @@ impl Store {
             if path.extension().is_none_or(|ext| ext != "jsonl") {
                 continue;
             }
+            if !fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file()) {
+                skipped.push(format!("{} is not a regular session file", path.display()));
+                continue;
+            }
             match Summary::scan(&path) {
-                Ok(summary) => rows.push(summary),
+                Ok(summary) if path == self.path(&summary.header.id) => rows.push(summary),
+                Ok(_) => skipped.push(format!(
+                    "{} has a mismatched session identifier",
+                    path.display()
+                )),
                 Err(err) => skipped.push(format!("{}: {err}", path.display())),
             }
         }
@@ -212,55 +179,86 @@ impl Store {
 
     /// Copy the session `id` to `to`, which must not exist.
     pub fn export(&self, id: &str, to: &Path) -> Result<ReadSession, StoreError> {
-        let session = self.open(id)?;
-        if fs::symlink_metadata(to).is_ok() {
-            return Err(StoreError::Conflict(format!(
-                "{} already exists; remove it or name another path",
-                to.display()
-            )));
-        }
-        let mut src =
-            File::open(&session.path).map_err(|err| io(&session.path, "cannot read", err))?;
-        let mut file = private_file()
-            .create_new(true)
-            .open(to)
-            .map_err(|err| io(to, "cannot create", err))?;
-        std::io::copy(&mut src, &mut file)
-            .and_then(|_| file.sync_all())
-            .map_err(|err| io(to, "cannot write", err))?;
+        let path = self.existing(id)?;
+        let mut source = File::open(&path).map_err(|err| io(&path, "cannot open", err))?;
+        let session = ReadSession::decode(&path, &mut source)?;
+        session.check_id(id)?;
+        let bytes = prefix(&mut source, &path, session.complete)?;
+        let directory = to
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let destination = directory.join(
+            to.file_name()
+                .ok_or_else(|| StoreError::Conflict("missing export filename".into()))?,
+        );
+        Staged::new(&destination, &bytes)?.publish(&destination, false)?;
         Ok(session)
     }
 
-    /// Bring a session file written elsewhere into the store. A new id is
-    /// copied whole; a known id is extended by the file's new tail when the
-    /// stored session is a prefix of it, and refused when the two differ.
-    /// Returns the session and how many entries were added.
+    /// Publish only validated committed history. Replace a prefix under both writer locks.
     pub fn import(&self, from: &Path) -> Result<(HeldSession, usize), StoreError> {
-        let incoming = ReadSession::read(from)?;
-        let path = self.path(&incoming.header.id);
-        if fs::symlink_metadata(&path).is_err() {
-            let mut session = self.create(incoming.header.clone())?;
-            let added = incoming.entries.len();
-            session.write_lines(&incoming.entries, true)?;
-            session.session.entries = incoming.entries;
-            return Ok((session, added));
+        let mut source = File::open(from).map_err(|err| io(from, "cannot read", err))?;
+        let incoming = ReadSession::decode(from, &mut source)?;
+        let path = self.path(incoming.id());
+        let existing = match self.hold(incoming.id()) {
+            Ok(session) => Some(session),
+            Err(StoreError::NotFound(_)) => None,
+            Err(err) => return Err(err),
+        };
+        let bytes = prefix(&mut source, from, incoming.complete)?;
+        let mut added = incoming.entries.len();
+        if let Some(mut stored) = existing {
+            let mut header = stored.header.clone();
+            header.schema = incoming.header.schema;
+            if header != incoming.header
+                || !incoming.entries.starts_with(&stored.entries)
+                || !stored
+                    .history
+                    .submissions
+                    .iter()
+                    .all(|(id, request)| incoming.submission(id) == Some(request))
+            {
+                return Err(StoreError::Conflict(format!(
+                    "session {} has a different history",
+                    incoming.id()
+                )));
+            }
+            added -= stored.entries.len();
+            if stored.header.schema == SCHEMA && incoming.header.schema == SCHEMA {
+                let length = stored.complete;
+                if !bytes.starts_with(&prefix(&mut stored.writer, &path, length)?) {
+                    return Err(StoreError::Conflict(
+                        "transaction boundaries or history differ".into(),
+                    ));
+                }
+            }
+            if added == 0 {
+                return Ok((stored, 0));
+            }
+            if stored.header.schema == SCHEMA && incoming.header.schema != SCHEMA {
+                return Err(StoreError::Conflict(
+                    "cannot extend a versioned session with legacy data".into(),
+                ));
+            }
+            if stored.header.schema == 1 && incoming.header.schema == SCHEMA {
+                stored.archive_legacy()?;
+            }
+            return Ok((self.install(&path, &bytes, Some(&stored))?, added));
         }
-        let mut stored = HeldSession::hold(&path)?;
-        if stored.header != incoming.header
-            || incoming.entries.len() < stored.entries.len()
-            || incoming.entries[..stored.entries.len()] != stored.entries[..]
-        {
-            return Err(StoreError::Conflict(format!(
-                "session {} is already in the store with a different history; nothing was written",
-                incoming.header.id
-            )));
-        }
-        let tail = &incoming.entries[stored.entries.len()..];
-        stored.write_lines(tail, true)?;
-        let added = tail.len();
-        stored.session.entries.extend_from_slice(tail);
-        Ok((stored, added))
+        Ok((self.install(&path, &bytes, None)?, added))
     }
+}
+
+fn prefix(file: &mut File, path: &Path, size: u64) -> Result<Vec<u8>, StoreError> {
+    let mut bytes = Vec::new();
+    file.rewind()
+        .and_then(|()| file.take(size).read_to_end(&mut bytes))
+        .map_err(|err| io(path, "cannot read", err))?;
+    if bytes.len() as u64 != size {
+        return Err(StoreError::Conflict("session changed during copy".into()));
+    }
+    Ok(bytes)
 }
 
 /// Read-only view of a session file. Exposes queries and restore, never `append`.
@@ -270,6 +268,8 @@ pub struct ReadSession {
     entries: Vec<Entry>,
     /// Bytes of whole lines: where the next line goes.
     complete: u64,
+    checksum: Checksum,
+    history: History,
 }
 
 /// Exclusively lock-held session handle that may append entries in place.
@@ -277,6 +277,8 @@ pub struct ReadSession {
 pub struct HeldSession {
     session: ReadSession,
     writer: File,
+    poisoned: bool,
+    unsynced: bool,
 }
 
 impl std::ops::Deref for HeldSession {
@@ -290,41 +292,124 @@ impl std::ops::Deref for HeldSession {
 impl HeldSession {
     /// Read `path` for writing: lock first, then read what the lock
     /// guarantees is settled, then cut a torn last line.
-    fn hold(path: &Path) -> Result<Self, StoreError> {
-        let file = private_file()
-            .read(true)
-            .open(path)
-            .map_err(|err| io(path, "cannot open", err))?;
-        let deadline = std::time::Instant::now() + LOCK_PATIENCE;
-        loop {
-            if ahi_unix::try_lock_exclusive(&file).map_err(|err| io(path, "cannot lock", err))? {
-                break;
-            }
-            if std::time::Instant::now() >= deadline {
-                return Err(StoreError::Conflict(format!(
-                    "{} is held by another process (a server or a chat)",
-                    path.display()
-                )));
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        let session = ReadSession::read(path)?;
-        file.set_len(session.complete)
-            .map_err(|err| io(path, "cannot cut the torn line", err))?;
-        Ok(Self {
+    fn hold(path: &Path, id: &str) -> Result<Self, StoreError> {
+        let mut writer = ownership::acquire(path)?;
+        let session = ReadSession::decode(path, &mut writer)?;
+        session.check_id(id)?;
+        let mut held = Self {
             session,
-            writer: file,
-        })
+            writer,
+            poisoned: false,
+            unsynced: false,
+        };
+        let length = held
+            .writer
+            .metadata()
+            .map_err(|err| io(path, "cannot inspect", err))?
+            .len();
+        if length != held.complete {
+            if held.header.schema == 1 {
+                held.archive_legacy()?;
+            }
+            held.writer
+                .set_len(held.complete)
+                .and_then(|()| held.writer.sync_data())
+                .map_err(|err| io(path, "cannot repair incomplete transaction", err))?;
+        }
+        Ok(held)
     }
 
-    /// Append `kinds` as one write with caller-supplied `timestamp`, each
-    /// under the previous and the first under `parent`. Syncs data when any
-    /// appended entry closes a turn (`Kind::Turn`).
+    fn archive_legacy(&mut self) -> Result<(), StoreError> {
+        let path = self.path().to_owned();
+        let directory = path
+            .parent()
+            .ok_or_else(|| StoreError::Io("missing session directory".into()))?
+            .join("v1");
+        create_private_dir(&directory)
+            .map_err(|err| io(&directory, "cannot create archive", err))?;
+        let destination = directory.join(format!("{}.jsonl", self.id()));
+        let size = self
+            .writer
+            .metadata()
+            .map_err(|err| io(&path, "cannot inspect", err))?
+            .len();
+        let bytes = prefix(&mut self.writer, &path, size)?;
+        if destination
+            .try_exists()
+            .map_err(|err| io(&destination, "cannot check archive", err))?
+        {
+            let archived = fs::read(&destination)
+                .map_err(|err| io(&destination, "cannot verify archive", err))?;
+            if archived != bytes
+                && !(bytes.len() as u64 == self.complete
+                    && archived.starts_with(&bytes)
+                    && !archived[bytes.len()..].contains(&b'\n'))
+            {
+                return Err(StoreError::Conflict(
+                    "the schema 1 archive differs from this session".into(),
+                ));
+            }
+        } else {
+            Staged::new(&destination, &bytes)?.publish(&destination, false)?;
+        }
+        Ok(())
+    }
+
+    fn migrate(&mut self) -> Result<(), StoreError> {
+        self.archive_legacy()?;
+        let mut header = self.header.clone();
+        header.schema = SCHEMA;
+        let mut bytes = transaction::header_bytes(&header)?;
+        let mut checksum = ReadSession::decode(self.path(), &bytes[..])?.checksum;
+        for entry in &self.entries {
+            let (encoded, next) = transaction::encode(std::slice::from_ref(entry), None, checksum)?;
+            bytes.extend(encoded);
+            checksum = next;
+        }
+        let dir = self
+            .path()
+            .parent()
+            .ok_or_else(|| StoreError::Io("missing session directory".into()))?;
+        *self = Store::open_dir(dir).install(self.path(), &bytes, Some(self))?;
+        Ok(())
+    }
+
+    /// Commit an operator message and its immutable request identity together.
+    pub fn submit_at(
+        &mut self,
+        parent: Option<u64>,
+        timestamp: String,
+        submission: Submission,
+        prompt: String,
+    ) -> Result<&[Entry], StoreError> {
+        if self.over_budget() {
+            return Err(StoreError::Conflict("session size limit reached".into()));
+        }
+        let operator = Kind::Message(StoredMessage {
+            role: Role::Operator,
+            text: prompt,
+            tool: None,
+            presentation: None,
+        });
+        self.commit(parent, timestamp, vec![operator], Some(submission))
+    }
+
+    /// Append one transaction. Text checkpoints may wait for the next synchronization.
     pub fn append_at(
         &mut self,
         parent: Option<u64>,
         timestamp: String,
         kinds: Vec<Kind>,
+    ) -> Result<&[Entry], StoreError> {
+        self.commit(parent, timestamp, kinds, None)
+    }
+
+    fn commit(
+        &mut self,
+        parent: Option<u64>,
+        timestamp: String,
+        kinds: Vec<Kind>,
+        submission: Option<Submission>,
     ) -> Result<&[Entry], StoreError> {
         let first = self.session.entries.len();
         if kinds.is_empty() {
@@ -342,21 +427,42 @@ impl HeldSession {
             });
             previous = Some(seq);
         }
-        let durable_boundary = new
+        self.session
+            .history
+            .validate(self.id(), self.entries(), &new, submission.as_ref())?;
+        if self.header.schema == 1 {
+            self.migrate()?;
+        }
+        let (bytes, checksum) = transaction::encode(&new, submission.as_ref(), self.checksum)?;
+        self.check_length()?;
+        self.poisoned = true;
+        self.writer
+            .seek(SeekFrom::End(0))
+            .and_then(|_| self.writer.write_all(&bytes))
+            .map_err(|err| io(self.path(), "cannot write", err))?;
+        self.unsynced = new
             .iter()
-            .any(|entry| matches!(entry.kind, Kind::Turn(_) | Kind::ChildTask(_)));
-        debug_assert!(
-            new.iter()
-                .enumerate()
-                .all(|(i, e)| e.seq == (first + i) as u64 + 1),
-            "appended session entries must have contiguous monotonic sequence numbers"
-        );
-        self.write_lines(&new, durable_boundary)?;
+            .all(|e| matches!(e.kind, Kind::TextCheckpoint { .. }));
+        if !self.unsynced {
+            self.writer
+                .sync_data()
+                .map_err(|err| io(self.path(), "cannot sync", err))?;
+        }
+        self.session.complete += bytes.len() as u64;
+        self.session.checksum = checksum;
+        self.session.history.apply(&new, submission);
         self.session.entries.extend(new);
+        self.poisoned = false;
         Ok(&self.session.entries[first..])
     }
 
     fn check_length(&self) -> Result<(), StoreError> {
+        if self.poisoned {
+            return Err(StoreError::Conflict(
+                "previous write failed, reopen the session".into(),
+            ));
+        }
+        ownership::check_path(&self.writer, self.path())?;
         let length = self
             .writer
             .metadata()
@@ -372,79 +478,63 @@ impl HeldSession {
     }
 
     /// Confirm all preceding appends before the caller releases dependent work.
-    pub fn sync_data(&self) -> Result<(), StoreError> {
+    pub fn sync_data(&mut self) -> Result<(), StoreError> {
         self.check_length()?;
+        if !self.unsynced {
+            return Ok(());
+        }
+        self.poisoned = true;
         self.writer
             .sync_data()
-            .map_err(|err| io(&self.session.path, "cannot sync", err))
-    }
-
-    fn write_lines(&mut self, entries: &[Entry], sync: bool) -> Result<(), StoreError> {
-        let mut bytes = Vec::new();
-        for entry in entries {
-            bytes.extend_from_slice(entry.to_json().to_string().as_bytes());
-            bytes.push(b'\n');
-        }
-        self.check_length()?;
-        self.writer
-            .seek(SeekFrom::End(0))
-            .map_err(|err| io(&self.session.path, "cannot seek", err))?;
-        self.writer
-            .write_all(&bytes)
-            .map_err(|err| io(&self.session.path, "cannot write", err))?;
-        if sync {
-            self.writer
-                .sync_data()
-                .map_err(|err| io(&self.session.path, "cannot sync", err))?;
-        }
-        self.session.complete += bytes.len() as u64;
+            .map_err(|err| io(self.path(), "cannot sync", err))?;
+        self.poisoned = false;
+        self.unsynced = false;
         Ok(())
     }
 }
 
 impl ReadSession {
-    /// Read any session file. A final line without its newline is a write
-    /// that was cut short and is skipped; the lines before it are whole.
     pub fn read(path: &Path) -> Result<Self, StoreError> {
-        let text = fs::read_to_string(path).map_err(|err| io(path, "cannot read", err))?;
-        let complete = match text.rfind('\n') {
-            Some(end) => &text[..=end],
-            None => "",
-        };
-        let mut lines = complete.lines().filter(|line| !line.trim().is_empty());
-        let first = lines.next().ok_or_else(|| {
-            StoreError::Corrupt(format!("{}: no complete header line", path.display()))
-        })?;
-        let header = Header::from_json(&parse_line(path, first)?)?;
-        let mut entries = Vec::new();
-        for line in lines {
-            let entry = Entry::from_json(&parse_line(path, line)?)?;
-            let expected = entries.len() as u64 + 1;
-            if entry.seq != expected {
-                return Err(StoreError::Corrupt(format!(
-                    "{}: entry {} is out of order (expected seq {expected})",
-                    path.display(),
-                    entry.seq
-                )));
-            }
-            if entry
-                .parent
-                .is_some_and(|parent| parent == 0 || parent >= entry.seq)
-            {
-                return Err(StoreError::Corrupt(format!(
-                    "{}: entry {} names a parent that is not before it",
-                    path.display(),
-                    entry.seq
-                )));
-            }
-            entries.push(entry);
-        }
+        Self::decode(
+            path,
+            File::open(path).map_err(|err| io(path, "cannot read", err))?,
+        )
+    }
+
+    fn decode(path: &Path, input: impl Read) -> Result<Self, StoreError> {
+        let snapshot = transaction::scan(path, input, false)?;
         Ok(Self {
-            path: path.to_path_buf(),
-            header,
-            entries,
-            complete: complete.len() as u64,
+            path: path.to_owned(),
+            header: snapshot.summary.header,
+            entries: snapshot.entries,
+            complete: snapshot.summary.bytes,
+            checksum: snapshot.checksum,
+            history: snapshot.history,
         })
+    }
+
+    fn check_id(&self, id: &str) -> Result<(), StoreError> {
+        if self.id() != id {
+            return Err(StoreError::Corrupt(
+                "session identifier does not match its filename".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn submission(&self, run_id: &str) -> Option<&Submission> {
+        self.history.submissions.get(run_id)
+    }
+
+    pub fn pending_submission(&self) -> Option<&Submission> {
+        self.history
+            .pending
+            .as_deref()
+            .and_then(|run| self.submission(run))
+    }
+
+    pub fn unresolved_calls(&self) -> &[crate::UnresolvedCall] {
+        &self.history.unresolved
     }
 
     pub fn path(&self) -> &Path {
@@ -478,18 +568,14 @@ impl ReadSession {
     /// The entry a new turn hangs off: the last `turn` that succeeded, or
     /// the root when none has. Other branches are left where they are.
     pub fn active_parent(&self) -> Option<u64> {
-        self.entries
-            .iter()
-            .rev()
-            .find(|entry| matches!(&entry.kind, Kind::Turn(turn) if turn.status == Status::Ok))
-            .map(|entry| entry.seq)
+        self.history.active
     }
 
     /// Entries from `from` back to the root, in conversation order.
     pub fn path_to_root(&self, from: Option<u64>) -> Vec<&Entry> {
         let mut path = Vec::new();
         let mut next = from;
-        while let Some(seq) = next {
+        while let Some(seq) = next.filter(|seq| *seq != 0) {
             let Some(entry) = self.entries.get(seq as usize - 1) else {
                 break;
             };
@@ -503,6 +589,33 @@ impl ReadSession {
     /// Display-only tail of the newest unfinished or cancelled turn. Never
     /// promote a partial turn to the successful branch used for inference.
     pub fn partial_notice(&self) -> Option<String> {
+        let mut notices = Vec::new();
+        if self.history.unidentified {
+            notices.push("An unfinished legacy turn has no request identity. Inspect its effects before starting a new session.".into());
+        }
+        if let Some(request) = self.pending_submission() {
+            notices.push(format!("Run {} has no recorded outcome. Inspect its effects before starting a new session.", request.run_id));
+        }
+        for call in self.unresolved_calls() {
+            let evidence = if call.command_started {
+                "command started"
+            } else {
+                "dispatch unconfirmed"
+            };
+            notices.push(format!(
+                "Entry {} call {} ({}) has no result, {evidence}. Effects unknown.",
+                call.proposal,
+                call.ordinal + 1,
+                call.name
+            ));
+        }
+        if let Some(text) = self.partial_text() {
+            notices.push(text);
+        }
+        (!notices.is_empty()).then(|| notices.join("\n"))
+    }
+
+    fn partial_text(&self) -> Option<String> {
         let last = self.entries.iter().rev().find(|entry| {
             !matches!(
                 entry.kind,
@@ -628,18 +741,18 @@ impl ReadSession {
 
     /// The `turn` entry written for `run_id`, if this session has one.
     pub fn find_turn(&self, run_id: &str) -> Option<&Entry> {
-        self.entries
-            .iter()
-            .find(|entry| matches!(&entry.kind, Kind::Turn(turn) if turn.run_id == run_id))
+        let seq = *self.history.completed.get(run_id)?;
+        self.entries.get(seq as usize - 1)
     }
 
     /// The last assistant text before the turn at `seq` on its branch: the
     /// answer that turn produced.
     pub fn answer_of(&self, seq: u64) -> Option<String> {
-        let turn = self.entries.get(seq as usize - 1)?;
+        let turn = self.entries.get(seq.checked_sub(1)? as usize)?;
         self.path_to_root(turn.parent)
             .into_iter()
             .rev()
+            .take_while(|entry| !matches!(entry.kind, Kind::Turn(_)))
             .find_map(|entry| match &entry.kind {
                 Kind::Message(StoredMessage {
                     role: Role::Assistant,
@@ -679,13 +792,14 @@ impl ReadSession {
     }
 }
 
-fn parse_line(path: &Path, line: &str) -> Result<serde_json::Value, StoreError> {
-    serde_json::from_str(line)
-        .map_err(|err| StoreError::Corrupt(format!("{}: not JSON: {err}", path.display())))
-}
-
 fn create_private_dir(path: &Path) -> std::io::Result<()> {
     if path.is_dir() {
+        if path.is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "session directory must not be a symlink",
+            ));
+        }
         return Ok(());
     }
     if let Some(parent) = path.parent() {
@@ -702,11 +816,16 @@ fn create_private_dir(path: &Path) -> std::io::Result<()> {
     let builder = fs::DirBuilder::new();
     match builder.create(path) {
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Ok(()) => sync_dir(
+            path.parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new(".")),
+        ),
         result => result,
     }
 }
 
-fn private_file() -> OpenOptions {
+pub(super) fn private_file() -> OpenOptions {
     let mut options = OpenOptions::new();
     options.write(true);
     #[cfg(unix)]
@@ -717,21 +836,10 @@ fn private_file() -> OpenOptions {
     options
 }
 
-fn sync_dir(dir: &Path) -> std::io::Result<()> {
+pub(super) fn sync_dir(dir: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
-        match File::open(dir)?.sync_all() {
-            Ok(()) => Ok(()),
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    std::io::ErrorKind::InvalidInput | std::io::ErrorKind::Unsupported
-                ) =>
-            {
-                Ok(())
-            }
-            Err(err) => Err(err),
-        }
+        File::open(dir)?.sync_all()
     }
     #[cfg(not(unix))]
     {
@@ -740,7 +848,7 @@ fn sync_dir(dir: &Path) -> std::io::Result<()> {
     }
 }
 
-fn io(path: &Path, what: &str, err: std::io::Error) -> StoreError {
+pub(super) fn io(path: &Path, what: &str, err: std::io::Error) -> StoreError {
     StoreError::Io(format!("{what} {}: {err}", path.display()))
 }
 

@@ -48,6 +48,7 @@ Use this check after changing session admission, recording, tool execution or pr
 ```sh
 cargo build --locked --bin ahi
 uv run --offline --no-project .agents/skills/verify-live-harness/scripts/verify_recording.py --binary target/debug/ahi
+uv run --offline --no-project .agents/skills/verify-live-harness/scripts/verify_recovery.py --binary target/debug/ahi
 ```
 
 The script runs local exec against a disposable provider. It creates a separate home, state, policy and workspace for each case. It allows only two proposed edits to one fixture file. Check all three outcomes.
@@ -57,6 +58,10 @@ The script runs local exec against a disposable provider. It creates a separate 
 - A 4096-byte file limit interrupts result recording after the first edit. The file contains only that edit and the result reports `effects=unknown`.
 
 Both failures must exit 7 after one request. A blocked listener or failed control is inconclusive. If the record size changes, verify that the limit still cuts the first tool result. Never inject a fault into a real session or repeat an uncertain edit. Temporary directories are removed on exit. This check covers neither interactive display nor power loss. See the [storage-first runtime audit](../../../docs/STORAGE_FIRST_RUNTIME.md#verification-evidence-and-next-checks).
+
+The second check requires Python 3.10 or newer. It kills only its own disposable exec subprocesses while the provider holds the first or second request. Expect a competing writer refusal, read-only inspection, no repeated inference, exact settled replay, unknown interrupted effects, and preserved outcomes after export and import. The fixture also cuts a terminal transaction, changes an interior record and migrates a legacy file. A failed assertion can indicate a changed format or a recovery regression. Check the reported boundary before changing the fixture. Never repair or replace operator history to run these checks.
+
+For terminal parity, run `scripts/smoke-model-picker.py` through `uv run --offline --no-project` with `--binary target/debug/ahi`. Run `--stream-recovery-only`, `--session-details-only` and `--post-tool-failure-only` separately. These checks require a POSIX terminal and disposable loopback sockets.
 
 ## Search and mode verification
 

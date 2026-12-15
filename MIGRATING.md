@@ -1,10 +1,18 @@
-# Session recording failures
+# Session transactions
 
-Run the updated binary wherever a turn executes. An older running service still applies its previous recording behavior. Use `ahi exec --standalone` to run with the local binary during the transition. Session files and the service protocol are unchanged.
+New sessions use schema 2. Read-only commands can still inspect schema 1. Before upgrading, finish or cancel active work with the old binary. Use the updated binary for every process that writes sessions. The service protocol is unchanged. An older running service still uses the previous recording behavior. Use `ahi exec --standalone` to run the local binary during the transition.
+
+The first append to a legacy session preserves the original file in `sessions/v1/<id>.jsonl`. A locked, validated replacement then takes its place at `sessions/<id>.jsonl`. The archive includes any torn tail. A conflicting archive stops conversion. Check both histories before taking further action. No repository operation migrates the operator's data at build time.
+
+Use `ahi session export <id> --to <new-file>` for a portable committed history. Keep the archive private. An older binary refuses schema 2. For rollback, use a copy of the archived history in an isolated state directory only before new work starts. Once the histories diverge, preserve the new history and use a schema 2 reader. Never overwrite it with the archive.
+
+Downstream Rust users must update the exact pins for `ahi-durable` 0.3.0 and `ahi-agent` 0.4.1. Use `HeldSession::submit_at` for recorded prompts. `HeldSession::sync_data` now requires mutable access so a failed sync can stop further writes through that handle. See the [storage contract](crates/ahi-durable/README.md).
+
+## Session recording failures
 
 Handle exit 7 for a session write failure. Check the workspace before repeating any operation with unknown effects. See [session recording](README.md#ahi-session).
 
-Consumers of `ahi-agent` 0.4.0 must handle `ResponseEvent::ConfirmRecording`. Process preceding events in order. Send `Ok(())` through the reply only after the active recorder confirms synchronization. Send a storage error on failure. Dropping the reply stops execution. `ahi-durable` 0.2.5 adds `HeldSession::sync_data` for this check.
+Consumers of `ahi-agent` must handle `ResponseEvent::ConfirmRecording`. Process preceding events in order. Send `Ok(())` through the reply only after the active recorder confirms synchronization. Send a storage error on failure. Dropping the reply stops execution.
 
 # One manual upgrade after the GitHub organization transfer
 

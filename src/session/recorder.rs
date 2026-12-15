@@ -16,7 +16,8 @@ use std::time::{Duration, Instant};
 const CHECKPOINT_INTERVAL: Duration = Duration::from_millis(500);
 const CHECKPOINT_BYTES: usize = 8 * 1024;
 
-use serde_json::json;
+use ahi_durable::Submission;
+use serde_json::{json, Value};
 
 use super::{HeldSession, Kind, ReadSession, Role, Status, Store, StoredMessage, Turn};
 use crate::agent::backend::Selection;
@@ -116,10 +117,14 @@ impl ActiveRecordTurn {
 
 impl AttachedSession {
     fn record(&mut self, kind: Kind) {
+        self.record_batch(vec![kind]);
+    }
+
+    fn record_batch(&mut self, kinds: Vec<Kind>) {
         if self.failure.is_failed() {
             return;
         }
-        match super::append_now(&mut self.session, self.parent, vec![kind]) {
+        match super::append_now(&mut self.session, self.parent, kinds) {
             Ok(entries) => {
                 self.parent = entries.last().map(|entry| entry.seq);
             }
@@ -268,9 +273,15 @@ impl Recorder {
         selection: &Selection,
         thinking: &str,
         prompt: &str,
+        mut settings: Value,
     ) {
         self.ensure_session(store, cwd, selection, thinking);
-        self.begin_turn_as(super::run_id(), prompt);
+        settings["origin"] = json!(self.origin);
+        settings["workdir"] = json!(cwd.display().to_string());
+        settings["gateway"] = json!(selection.gateway);
+        settings["model"] = json!(selection.model);
+        settings["thinking"] = json!(thinking);
+        self.begin_turn_as(super::run_id(), prompt, settings);
     }
 
     pub(crate) fn ensure_session(
@@ -308,23 +319,38 @@ impl Recorder {
 
     /// Open a turn with a caller's run id on a session that already exists.
     /// Nothing is written when there is no session or recording stopped.
-    pub(crate) fn begin_turn_as(&mut self, run_id: String, prompt: &str) {
+    pub(crate) fn begin_turn_as(&mut self, run_id: String, prompt: &str, settings: Value) {
         let Some(attached) = self.attached_mut() else {
             return;
         };
         if attached.failure.is_failed() {
             return;
         }
-        attached.turn = Some(ActiveRecordTurn::new(
-            run_id,
-            super::sha256_hex(prompt.as_bytes()),
-        ));
-        attached.record(Kind::Message(StoredMessage {
-            role: Role::Operator,
-            text: prompt.to_string(),
-            tool: None,
-            presentation: None,
-        }));
+        if let Some(pending) = attached.session.pending_submission() {
+            attached.failure = RecordFailure::Pending(format!(
+                "run {} is unresolved. Inspect its effects before starting a new session",
+                pending.run_id
+            ));
+            return;
+        }
+        let prompt_sha256 = super::sha256_hex(prompt.as_bytes());
+        let submission = Submission {
+            run_id: run_id.clone(),
+            prompt_sha256: prompt_sha256.clone(),
+            settings,
+        };
+        match attached.session.submit_at(
+            attached.parent,
+            crate::util::rfc3339::now(),
+            submission,
+            prompt.to_owned(),
+        ) {
+            Ok(entries) => {
+                attached.parent = entries.last().map(|entry| entry.seq);
+                attached.turn = Some(ActiveRecordTurn::new(run_id, prompt_sha256));
+            }
+            Err(err) => attached.failure = RecordFailure::Pending(err.to_string()),
+        }
     }
 
     pub(crate) fn text(&mut self, delta: &str) {
@@ -487,8 +513,7 @@ impl Recorder {
         );
     }
 
-    /// The turn ended as `status` with a caller-built result object (the
-    /// server's result document without its text).
+    /// The turn ended with the exact document returned to the caller.
     pub(crate) fn finish_turn(&mut self, status: Status, result: serde_json::Value) {
         self.close(status, result);
     }
@@ -500,20 +525,23 @@ impl Recorder {
         let Some(open) = attached.turn.take() else {
             return;
         };
+        let mut entries = Vec::with_capacity(2);
         if !open.segment.is_empty() {
-            attached.record(Kind::Message(StoredMessage {
+            entries.push(Kind::Message(StoredMessage {
                 role: Role::Assistant,
                 text: open.segment,
                 tool: None,
                 presentation: None,
             }));
         }
-        attached.record(Kind::Turn(Turn {
+        entries.push(Kind::Turn(Turn {
             run_id: open.run_id,
             status,
             prompt_sha256: open.prompt_sha256,
             result,
         }));
+        attached.record_batch(entries);
+        attached.parent = attached.session.active_parent();
     }
 
     /// `/model`: recorded on the active path so a resume knows what to use.
@@ -588,7 +616,14 @@ mod tests {
         let state = Directories::single_root(dir.join("state"));
         let store = crate::session::open_store(&state);
         let mut recorder = Recorder::new(true, Origin::Tui);
-        recorder.begin_turn(&store, &dir, &selection("m"), "off", "write");
+        recorder.begin_turn(
+            &store,
+            &dir,
+            &selection("m"),
+            "off",
+            "write",
+            serde_json::json!({}),
+        );
         let prefix = "x".repeat(CHECKPOINT_BYTES - 1);
         recorder.text(&format!("{prefix}界"));
         let id = recorder.session_id().unwrap().to_string();
@@ -616,7 +651,14 @@ mod tests {
         // Parent session completes Turn 1, starts Turn 2, records a detached
         // ChildTask mid-turn, then completes Turn 2 cleanly.
         let mut recorder = Recorder::new(true, Origin::Serve);
-        recorder.begin_turn(&store, &dir, &selection("m"), "off", "parent 1");
+        recorder.begin_turn(
+            &store,
+            &dir,
+            &selection("m"),
+            "off",
+            "parent 1",
+            serde_json::json!({}),
+        );
         recorder.text("parent reply 1");
         recorder.end_turn();
         let parent_id = recorder.session_id().unwrap().to_string();
@@ -637,7 +679,7 @@ mod tests {
         let _child_held = store.create(child_header).unwrap();
         drop(_child_held);
 
-        recorder.begin_turn_as("pr2".into(), "parent 2");
+        recorder.begin_turn_as("pr2".into(), "parent 2", serde_json::json!({}));
         recorder.child_task(crate::session::ChildTask {
             task_id: "t1".into(),
             label: "reviewer".into(),
@@ -697,7 +739,14 @@ mod tests {
         // Announcements before the first turn add nothing: the header says so.
         recorder.thinking_changed("low");
         assert!(recorder.session_id().is_none());
-        recorder.begin_turn(&store, &dir, &selection("m"), "low", "q1");
+        recorder.begin_turn(
+            &store,
+            &dir,
+            &selection("m"),
+            "low",
+            "q1",
+            serde_json::json!({}),
+        );
         recorder.text("read");
         recorder.text("ing");
         let call = ToolCall {
@@ -717,9 +766,23 @@ mod tests {
         recorder.text("done");
         recorder.end_turn();
         recorder.model_changed(&selection("m2"));
-        recorder.begin_turn(&store, &dir, &selection("m2"), "low", "q2");
+        recorder.begin_turn(
+            &store,
+            &dir,
+            &selection("m2"),
+            "low",
+            "q2",
+            serde_json::json!({}),
+        );
         recorder.fail_turn("transport", "down");
-        recorder.begin_turn(&store, &dir, &selection("m2"), "low", "q3");
+        recorder.begin_turn(
+            &store,
+            &dir,
+            &selection("m2"),
+            "low",
+            "q3",
+            serde_json::json!({}),
+        );
         recorder.text("half");
         recorder.cancel_turn();
         assert!(recorder.take_failure().is_none());
@@ -752,8 +815,8 @@ mod tests {
         assert_eq!(session.entries()[5].parent, Some(5));
         assert_eq!(
             session.entries()[8].parent,
-            Some(8),
-            "the next turn follows the last entry written"
+            Some(5),
+            "the next turn skips the failed branch"
         );
         assert_eq!(session.active_parent(), Some(5));
         assert_eq!(
@@ -763,18 +826,25 @@ mod tests {
         );
 
         recorder.reset();
-        recorder.begin_turn(&store, &dir, &selection("m2"), "off", "fresh");
+        recorder.begin_turn(
+            &store,
+            &dir,
+            &selection("m2"),
+            "off",
+            "fresh",
+            serde_json::json!({}),
+        );
         recorder.end_turn();
         assert_ne!(recorder.session_id(), Some(id.as_str()), "a new session");
         assert_eq!(store.list().unwrap().0.len(), 2);
 
         let mut off = Recorder::new(false, Origin::Tui);
-        off.begin_turn(&store, &dir, &selection("m"), "off", "never");
+        off.begin_turn(&store, &dir, &selection("m"), "off", "never", json!({}));
         off.end_turn();
         assert_eq!(store.list().unwrap().0.len(), 2);
 
         let mut resumed = Recorder::resumed(store.hold(&id).unwrap(), Origin::Tui);
-        resumed.begin_turn(&store, &dir, &selection("m2"), "low", "q4");
+        resumed.begin_turn(&store, &dir, &selection("m2"), "low", "q4", json!({}));
         resumed.end_turn();
         let session = store.open(&id).unwrap();
         assert_eq!(

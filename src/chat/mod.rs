@@ -2167,6 +2167,15 @@ impl ChatScreen {
             self.push_alert("Session recording stopped. Use /clear to start a new session.".into());
             return Ok(false);
         }
+        if !self.turn.is_active()
+            && self
+                .recorder
+                .session()
+                .is_some_and(|session| session.pending_submission().is_some())
+        {
+            self.push_alert("The previous run is unresolved. Inspect its effects before using /clear. Draft kept.".into());
+            return Ok(false);
+        }
         if !self.modes.has_policy
             && self.modes.selected != crate::tool_policy::ExecutionMode::Policy
             && crate::tool_policy::workspace_file(&self.workspace_root)
@@ -2271,6 +2280,11 @@ impl ChatScreen {
                 &self.selection,
                 self.thinking.as_str(),
                 prompt,
+                serde_json::json!({
+                    "mode": self.modes.selected,
+                    "skills": self.turn_skills,
+                    "tools": self.actions_file.as_ref().map(|path| path.display().to_string()),
+                }),
             );
             if self.recorder.enabled() && self.recorder.confirm().is_err() {
                 self.prompt_queue_held = true;
@@ -7015,7 +7029,14 @@ mod tests {
         let selection = parse_selection("lab/m1");
 
         // Turn 1 completes cleanly (active_parent = 3).
-        recorder.begin_turn(&store, &dir, &selection, "off", "turn 1");
+        recorder.begin_turn(
+            &store,
+            &dir,
+            &selection,
+            "off",
+            "turn 1",
+            serde_json::json!({}),
+        );
         recorder.text("answer 1");
         recorder.end_turn();
         let session_id = recorder.session_id().unwrap().to_string();
@@ -7023,7 +7044,7 @@ mod tests {
         assert_eq!(active_parent, Some(3));
 
         // Turn 2 is in flight up to snapshot_tip (prompt + command_started).
-        recorder.begin_turn_as("run-2".into(), "turn 2");
+        recorder.begin_turn_as("run-2".into(), "turn 2", serde_json::json!({}));
         recorder.command_started("call-1".into());
         let snapshot_tip = recorder.session().unwrap().tip().unwrap();
 

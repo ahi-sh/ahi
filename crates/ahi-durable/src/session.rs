@@ -13,7 +13,7 @@ use crate::{ToolPresentation, MAX_TOOL_DETAIL_BYTES};
 
 /// Version of the line format. A header naming a newer schema is refused,
 /// never read with guesses.
-pub const SCHEMA: u32 = 1;
+pub const SCHEMA: u32 = 2;
 
 /// Optional lineage metadata linking a sub-agent session back to its parent.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,9 +77,9 @@ impl Header {
         let schema = value["schema"]
             .as_u64()
             .ok_or_else(|| StoreError::Corrupt("header has no schema".into()))?;
-        if schema > u64::from(SCHEMA) {
+        if schema == 0 || schema > u64::from(SCHEMA) {
             return Err(StoreError::Schema(format!(
-                "session schema {schema} is newer than this ahi reads ({SCHEMA})"
+                "unsupported session schema {schema} (supported 1..={SCHEMA})"
             )));
         }
         let text = |key: &str| -> Result<String, StoreError> {
