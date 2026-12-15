@@ -1,6 +1,6 @@
 //! Wire protocols: request serialization, stream decoding, and tool schemas.
 //!
-//! The turn loop in `http.rs` is protocol-neutral. Each protocol supplies the
+//! The turn loop in `iteration.rs` is protocol-neutral. Each protocol supplies the
 //! three things it needs: a request body for a transcript, a stream reader
 //! that yields exactly one `StreamOutcome`, and its tool-definition shape.
 //! Policy, approval, execution, and result accounting live outside this module.

@@ -1,28 +1,17 @@
-//! `ahi exec`: one model turn from the command line, for a person at a
-//! shell or a coordinator driving a worker over ssh.
-//!
-//! The command is a client of the session service. On a host where
-//! `ahi serve` answers on its socket, the turn is submitted there and
-//! followed over the socket; otherwise the service is constructed in this
-//! process and called directly. Either way the engine, the policy, the
-//! record, and the result document are the same, and the command's own
-//! surface is files and an exit code: a prompt in, a result file out,
-//! progress on stderr, the answer on stdout.
-//!
-//! The exit codes are in `Exit`.
+//! One local turn with optional operator files and a stable exit status.
 
 use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::RecvTimeoutError;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use serde_json::{json, Value};
+use serde_json::Value;
 
+use crate::agent::backend::Selection;
+use crate::agent::runtime::{
+    Execution, Progress, Runtime, RuntimeError, TurnRequest, CANCEL_GRACE, GRACE, MAX_TIMEOUT_SECS,
+};
 use crate::directories::Directories;
-use crate::service::client::Client;
-use crate::service::wire;
-use crate::service::{Event, TurnRequest, CANCEL_GRACE, GRACE};
-use std::time::Instant;
 
 /// The largest prompt accepted, from any source.
 const MAX_PROMPT_BYTES: usize = 1024 * 1024;
@@ -57,7 +46,6 @@ impl Exit {
         self as u8
     }
 
-    /// The exit for a refused request, by the error kind the service names.
     fn for_kind(kind: &str) -> Self {
         match kind {
             "usage" => Self::Usage,
@@ -78,6 +66,7 @@ impl Exit {
             _ => match doc["error"]["kind"].as_str() {
                 Some("auth") => Self::Auth,
                 Some("policy") => Self::Policy,
+                Some("session") => Self::Session,
                 _ => Self::Turn,
             },
         }
@@ -110,10 +99,6 @@ pub struct Options {
     pub format: Format,
     pub thinking: Option<String>,
     pub check: bool,
-    pub socket: Option<PathBuf>,
-    pub standalone: bool,
-    /// A command whose stdio carries the protocol to a server elsewhere.
-    pub via: Option<String>,
     pub verbose: bool,
 }
 
@@ -137,6 +122,12 @@ fn usage(message: impl Into<String>) -> (Exit, String) {
 }
 
 fn execute(state: &Directories, options: &Options) -> Outcome<Exit> {
+    let seconds = options.timeout_secs.unwrap_or(DEFAULT_TIMEOUT_SECS);
+    if !(1..=MAX_TIMEOUT_SECS).contains(&seconds) {
+        return Err(usage(format!(
+            "timeout is whole seconds, 1 to {MAX_TIMEOUT_SECS}"
+        )));
+    }
     let selection = crate::agent::backend::parse_selection(&options.model);
     if selection.gateway.is_empty() || selection.model.is_empty() {
         return Err(usage("--model takes gateway/model-id"));
@@ -243,83 +234,9 @@ fn execute(state: &Directories, options: &Options) -> Outcome<Exit> {
         }
     }
 
-    let (mut client, initial_health) = match &options.via {
-        Some(command) => {
-            if options.standalone || options.socket.is_some() {
-                return Err(usage("--via contradicts --standalone and --socket"));
-            }
-            let argv = crate::service::via::split(command).map_err(usage)?;
-            let client =
-                Client::via(&argv).map_err(|err| (Exit::for_kind(err.kind), err.message))?;
-            (client, None)
-        }
-        None => {
-            let mut initial_health = None;
-            let mut client = Client::open(state, options.socket.as_deref(), options.standalone)
-                .map_err(|err| (Exit::for_kind(err.kind), err.message))?;
-            if let Some(path) = client.socket().map(Path::to_path_buf) {
-                let health = client
-                    .call("health", json!({}))
-                    .map_err(|err| (Exit::for_kind(err.kind), err.message))?;
-                crate::serve::check_protocol(&health, &path)
-                    .map_err(|err| (Exit::Config, err.to_string()))?;
-                initial_health = Some(health);
-            }
-            (client, initial_health)
-        }
-    };
-    if !options.skills.is_empty() {
-        let health = match initial_health {
-            Some(health) => Ok(health),
-            None => client.call("health", json!({})),
-        };
-        health
-            .and_then(|health| wire::require_skill_selection(&health))
-            .map_err(|err| (Exit::for_kind(err.kind), err.message))?;
-    }
-    if options.verbose {
-        if let Some(path) = client.socket() {
-            eprintln!("using the server on {}", path.display());
-        }
-    }
-    // A refusal from a bridge is explained by what the connect command said.
-    let mut call = |method: &str, params: Value| -> Outcome<Value> {
-        client.call(method, params).map_err(|err| {
-            let said = client.via_stderr();
-            let message = if err.kind == "session" && !said.is_empty() {
-                format!("{}; the connect command said: {said}", err.message)
-            } else {
-                err.message
-            };
-            (Exit::for_kind(err.kind), message)
-        })
-    };
-    let (session, tip) = match &options.session {
-        Some(id) => {
-            let info = call("session.get", json!({"session": id}))?;
-            (id.clone(), info["tip"].as_u64().unwrap_or(0))
-        }
-        None => {
-            let header = call(
-                "session.create",
-                json!({
-                    "cwd": workdir.display().to_string(),
-                    "gateway": selection.gateway,
-                    "model": selection.model,
-                    "thinking": options.thinking.clone().unwrap_or_else(|| "off".into()),
-                }),
-            )?;
-            let id = header["id"]
-                .as_str()
-                .ok_or_else(|| (Exit::Session, "the service returned no session id".into()))?
-                .to_string();
-            (id, 0)
-        }
-    };
     let attended =
         !options.headless && std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
-    let progress = options.headless || options.verbose;
-    let timeout = Duration::from_secs(options.timeout_secs.unwrap_or(DEFAULT_TIMEOUT_SECS));
+    let timeout = Duration::from_secs(seconds);
     let request = TurnRequest {
         mode: Default::default(),
         skills: options.skills.clone(),
@@ -334,30 +251,7 @@ fn execute(state: &Directories, options: &Options) -> Outcome<Exit> {
         origin: crate::agent::Origin::Exec,
         client: "ahi exec".to_string(),
     };
-    // Subscribe before submitting so no event is missed.
-    call(
-        "session.subscribe",
-        json!({"session": session, "after": tip}),
-    )?;
-    let submitted = call("turn.submit", wire::turn_params(&session, &request))?;
-    let doc = if submitted["status"] == "running" {
-        let run_id = submitted["run_id"].as_str().unwrap_or_default().to_string();
-        if progress {
-            eprintln!("run {run_id} session {session} started");
-        }
-        // The service closes a turn at its timeout plus its graces; a turn
-        // still open past that is one the service will never close.
-        let deadline = Instant::now() + timeout + GRACE + CANCEL_GRACE;
-        follow(&mut client, &session, &run_id, attended, progress, deadline)?
-    } else {
-        if progress {
-            eprintln!(
-                "run {} session {session} answered from the record",
-                submitted["run_id"].as_str().unwrap_or_default()
-            );
-        }
-        submitted
-    };
+    let doc = execute_local(state, options, &selection, request)?;
 
     let exit = Exit::for_result(&doc);
     if let Some(path) = &options.result_file {
@@ -395,17 +289,100 @@ fn execute(state: &Directories, options: &Options) -> Outcome<Exit> {
     Ok(exit)
 }
 
-/// Follow the running turn to its `turn` event: progress on stderr, asks
-/// answered at the terminal when a person is attending, a signal becomes a
-/// cancel.
-fn follow(
-    client: &mut Client,
-    session: &str,
-    run_id: &str,
-    attended: bool,
-    progress: bool,
-    deadline: Instant,
+fn refusal(error: RuntimeError) -> (Exit, String) {
+    (Exit::for_kind(error.kind), error.message)
+}
+
+fn execute_local(
+    state: &Directories,
+    options: &Options,
+    selection: &Selection,
+    request: TurnRequest,
 ) -> Outcome<Value> {
+    let runtime = Runtime::open(state);
+    let progress = options.headless || options.verbose;
+    let timeout = request
+        .timeout
+        .unwrap_or(Duration::from_secs(DEFAULT_TIMEOUT_SECS));
+    watch_signals(progress);
+    let (session, run_id, updates) = match runtime
+        .execute(options.session.as_deref(), selection, request)
+        .map_err(refusal)?
+    {
+        Execution::Replayed(result) => {
+            if progress {
+                eprintln!(
+                    "run {} session {} answered from the record",
+                    result["run_id"].as_str().unwrap_or_default(),
+                    result["session"].as_str().unwrap_or_default()
+                );
+            }
+            return Ok(result);
+        }
+        Execution::Running {
+            session,
+            run_id,
+            progress,
+        } => (session, run_id, progress),
+    };
+    if progress {
+        eprintln!("run {run_id} session {session} started");
+    }
+    let deadline = Instant::now() + timeout + GRACE + CANCEL_GRACE;
+    let mut cancelled = false;
+    loop {
+        if !cancelled {
+            if let Some(signal) = ahi_unix::received() {
+                eprintln!("{}: cancelling run {run_id}", signal.name());
+                cancelled = true;
+                let _ = runtime.cancel(&session, &run_id);
+            }
+        }
+        match updates.recv_timeout(Duration::from_millis(100)) {
+            Ok(Progress::Finished(result)) => return Ok(result),
+            Ok(Progress::Tool {
+                name,
+                preview,
+                exit_code,
+            }) => {
+                if progress {
+                    report_tool(&run_id, &name, &preview, exit_code);
+                }
+            }
+            Ok(Progress::Approval { ask_id, calls }) => {
+                let responder = runtime.clone();
+                let id = session.clone();
+                // Blocking terminal input must not delay cancellation or a deadline.
+                if std::thread::Builder::new()
+                    .name("exec-approval".into())
+                    .spawn(move || {
+                        let decisions: Vec<_> = calls
+                            .iter()
+                            .map(|call| ask_terminal(&call.tool, &call.target, &call.detail))
+                            .collect();
+                        let _ = responder.answer(&id, &ask_id, &decisions);
+                    })
+                    .is_err()
+                {
+                    let _ = runtime.cancel(&session, &run_id);
+                }
+            }
+            Err(RecvTimeoutError::Timeout) if Instant::now() < deadline => {}
+            Err(RecvTimeoutError::Timeout) => {
+                let _ = runtime.cancel(&session, &run_id);
+                return Err((
+                    Exit::Cancelled,
+                    format!("run {run_id} did not close in time"),
+                ));
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err((Exit::Turn, format!("run {run_id} ended without a result")))
+            }
+        }
+    }
+}
+
+fn watch_signals(progress: bool) {
     let watched = ahi_unix::watch(&[
         ahi_unix::Signal::Interrupt,
         ahi_unix::Signal::Terminate,
@@ -414,119 +391,27 @@ fn follow(
     if !watched && progress {
         eprintln!("warning: termination signals are not watched on this platform");
     }
-    let mut cancelled = false;
-    let mut last_seq = 0u64;
-    loop {
-        if !cancelled {
-            if let Some(signal) = ahi_unix::received() {
-                eprintln!("{}: cancelling run {run_id}", signal.name());
-                cancelled = true;
-                let _ = client.call("turn.cancel", json!({"session": session, "run_id": run_id}));
-            }
-        }
-        let event = match client.next_event(Duration::from_millis(100)) {
-            Ok(event) => event,
-            Err(RecvTimeoutError::Timeout) => {
-                if Instant::now() >= deadline {
-                    return Err((
-                        Exit::Cancelled,
-                        format!("run {run_id} did not close in time; the service never reported its turn"),
-                    ));
-                }
-                continue;
-            }
-            Err(RecvTimeoutError::Disconnected) => {
-                let said = client.via_stderr();
-                return Err((
-                    Exit::Turn,
-                    if said.is_empty() {
-                        "the connection to the service closed before the turn ended".into()
-                    } else {
-                        format!("the connection to the service closed before the turn ended; the connect command said: {said}")
-                    },
-                ));
-            }
-        };
-        match event {
-            Event::Turn {
-                run_id: ended,
-                result,
-                ..
-            } if ended == run_id => return Ok(result),
-            // Fell behind the stream: pick it up again from the last entry
-            // seen; a `turn` event after that still ends the wait.
-            Event::Lagged {
-                session: ref lagged,
-            } if *lagged == session => {
-                if progress {
-                    eprintln!(
-                        "run {run_id}: fell behind the event stream; resubscribing from {last_seq}"
-                    );
-                }
-                client
-                    .call(
-                        "session.subscribe",
-                        json!({"session": session, "after": last_seq}),
-                    )
-                    .map_err(|err| (Exit::for_kind(err.kind), err.message))?;
-            }
-            Event::Entry { ref entry, .. }
-                if entry["seq"].as_u64().is_some_and(|seq| {
-                    last_seq = last_seq.max(seq);
-                    false
-                }) => {}
-            Event::Entry { entry, .. } if progress => {
-                if entry["type"] == "message" && entry["role"] == "tool" {
-                    let name = entry["result"]["name"].as_str().unwrap_or("tool");
-                    let first = entry["text"].as_str().unwrap_or_default();
-                    // The preview's first line is `<tool> <target>`, with
-                    // `: <reason>` after it for a denial or an error.
-                    let target = first
-                        .strip_prefix(crate::agent::MODEL_CUT_PREFIX)
-                        .unwrap_or(first)
-                        .lines()
-                        .next()
-                        .unwrap_or_default()
-                        .strip_prefix(name)
-                        .map(str::trim)
-                        .unwrap_or_default()
-                        .split(": ")
-                        .next()
-                        .unwrap_or_default();
-                    eprintln!(
-                        "run {run_id} tool {name} {target} exit {}",
-                        entry["exit_code"]
-                    );
-                }
-            }
-            Event::Ask {
-                ask_id,
-                calls,
-                run_id: asked,
-                ..
-            } if asked == run_id => {
-                let allow: Vec<bool> = if attended {
-                    calls.iter().map(ask_terminal).collect()
-                } else {
-                    vec![false; calls.len()]
-                };
-                client
-                    .call(
-                        "ask.answer",
-                        json!({"session": session, "ask_id": ask_id, "allow": allow}),
-                    )
-                    .map_err(|err| (Exit::for_kind(err.kind), err.message))?;
-            }
-            _ => {}
-        }
-    }
 }
 
-/// One yes/no question on the terminal for a call the policy could not decide.
-fn ask_terminal(call: &Value) -> bool {
-    let tool = call["tool"].as_str().unwrap_or("tool");
-    let target = call["target"].as_str().unwrap_or(".");
-    let detail = call["detail"].as_str().unwrap_or_default();
+fn report_tool(run_id: &str, name: &str, first: &str, exit_code: impl std::fmt::Display) {
+    // The preview's first line is `<tool> <target>`, with
+    // `: <reason>` after it for a denial or an error.
+    let target = first
+        .strip_prefix(crate::agent::MODEL_CUT_PREFIX)
+        .unwrap_or(first)
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .strip_prefix(name)
+        .map(str::trim)
+        .unwrap_or_default()
+        .split(": ")
+        .next()
+        .unwrap_or_default();
+    eprintln!("run {run_id} tool {name} {target} exit {}", exit_code);
+}
+
+fn ask_terminal(tool: &str, target: &str, detail: &str) -> bool {
     eprint!("allow {tool} {target}");
     if !detail.is_empty() {
         eprint!(" ({detail})");
@@ -642,6 +527,7 @@ fn write_new(path: &Path, text: &str) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn exit_codes_follow_the_result_and_the_refusal_kind() {

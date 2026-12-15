@@ -12,8 +12,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use ahi_durable::{
-    Entry, Header, Kind, Role, Settings, Status, Store, StoreError, StoredMessage, Summary, Turn,
-    SCHEMA,
+    Header, Kind, Role, Settings, Status, Store, StoreError, StoredMessage, Summary, Turn, SCHEMA,
 };
 use ahi_policy::grants::SessionGrant;
 use ahi_policy::{
@@ -79,7 +78,7 @@ fn arb_store_op() -> impl Strategy<Value = StoreOp> {
 struct RefEntry {
     seq: u64,
     parent: Option<u64>,
-    is_ok_turn: bool,
+    status: Option<Status>,
     assistant_text: Option<String>,
 }
 
@@ -110,13 +109,13 @@ impl StoreRefModel {
         }
     }
 
-    fn push(&mut self, is_ok_turn: bool, assistant_text: Option<String>) -> u64 {
+    fn push(&mut self, status: Option<Status>, assistant_text: Option<String>) -> u64 {
         let seq = self.entries.len() as u64 + 1;
         let parent = self.parent;
         self.entries.push(RefEntry {
             seq,
             parent,
-            is_ok_turn,
+            status,
             assistant_text,
         });
         self.parent = Some(seq);
@@ -127,7 +126,7 @@ impl StoreRefModel {
         self.entries
             .iter()
             .rev()
-            .find(|e| e.is_ok_turn)
+            .find(|e| e.status == Some(Status::Ok))
             .map(|e| e.seq)
     }
 
@@ -135,6 +134,9 @@ impl StoreRefModel {
         let mut cursor = self.entries.get(seq as usize - 1)?.parent;
         while let Some(id) = cursor {
             let entry = self.entries.get(id as usize - 1)?;
+            if entry.status.is_some() {
+                return None;
+            }
             if let Some(text) = &entry.assistant_text {
                 return Some(text.clone());
             }
@@ -189,7 +191,7 @@ proptest! {
                             })],
                         )
                         .expect("append operator");
-                    let expected_seq = model.push(false, None);
+                    let expected_seq = model.push(None, None);
                     prop_assert_eq!(added.len(), 1);
                     prop_assert_eq!(added[0].seq, expected_seq);
                 }
@@ -207,7 +209,7 @@ proptest! {
                             })],
                         )
                         .expect("append assistant");
-                    let expected_seq = model.push(false, Some(text));
+                    let expected_seq = model.push(None, Some(text));
                     prop_assert_eq!(added[0].seq, expected_seq);
                 }
                 StoreOp::AppendCheckpoint(delta) => {
@@ -215,7 +217,7 @@ proptest! {
                     let added = held
                         .append_at(parent, ts, vec![Kind::TextCheckpoint { delta }])
                         .expect("append checkpoint");
-                    let expected_seq = model.push(false, None);
+                    let expected_seq = model.push(None, None);
                     prop_assert_eq!(added[0].seq, expected_seq);
                 }
                 StoreOp::CloseTurn { status } => {
@@ -234,7 +236,7 @@ proptest! {
                             })],
                         )
                         .expect("append turn");
-                    let seq = model.push(status == Status::Ok, None);
+                    let seq = model.push(Some(status), None);
                     model.turns += 1;
                     model.last_turn = Some((run_id, status));
                     prop_assert_eq!(added[0].seq, seq);
@@ -255,7 +257,7 @@ proptest! {
                         }],
                     )
                     .expect("append model change");
-                    model.push(false, None);
+                    model.push(None, None);
                     model.settings.gateway = gateway;
                     model.settings.model = m;
                 }
@@ -269,7 +271,7 @@ proptest! {
                         }],
                     )
                     .expect("append thinking change");
-                    model.push(false, None);
+                    model.push(None, None);
                     model.settings.thinking = level;
                 }
                 StoreOp::SimulateCrashTornTail => {
@@ -309,18 +311,12 @@ proptest! {
                     if model.replica_len > 0 {
                         export_counter += 1;
                         let fork_path = root.join(format!("fork-{export_counter}.jsonl"));
-                        let mut content = format!("{}\n", header.to_json());
-                        let divergent = Entry {
-                            seq: 1,
-                            parent: None,
-                            timestamp: ts,
-                            kind: Kind::ThinkingChange {
-                                level: "divergent-branch-marker".into(),
-                            },
-                        };
-                        content.push_str(&divergent.to_json().to_string());
-                        content.push('\n');
-                        fs::write(&fork_path, content).expect("write fork");
+                        let fork = Store::open_dir(root.join(format!("fork-{export_counter}")));
+                        let mut divergent = fork.create(header.clone()).expect("create fork");
+                        divergent.append_at(None, ts, vec![Kind::ThinkingChange {
+                            level: "divergent-branch-marker".into(),
+                        }]).expect("write fork");
+                        fork.export(session_id, &fork_path).expect("export fork");
                         let res = replica.import(&fork_path);
                         let is_conflict = matches!(res, Err(StoreError::Conflict(_)));
                         prop_assert!(is_conflict, "divergent history must be refused with Conflict");

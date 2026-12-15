@@ -3,25 +3,45 @@
 This directory holds executable specifications and instructions for the formal
 verification layers guarding `ahi`'s authorization and concurrency invariants.
 
-## 1. TLA+ Protocol Model (`ahi serve`)
+## 1. TLA+ model of one local session
 
-[ServiceTurnProtocol.tla](ServiceTurnProtocol.tla) models the single-session
-turn lifecycle in [src/service/mod.rs](../src/service/mod.rs) and mirrors the
-seeded state-machine simulation in [tests/dst.rs](../tests/dst.rs):
+[LocalTurn.tla](LocalTurn.tla) describes the [turn owner](../src/agent/runtime/mod.rs)
+and [approval and cancellation handling](../src/agent/runtime/turn.rs).
+Each run has a fixed input fingerprint. A writer admits one run at a time.
+A matching replay reads the stored result. A stopped writer can leave a
+pending run on disk. `Interrupted` models that read-only recovery state.
 
-- **Safety invariants:** `TypeOK`, `AtMostOneActiveTurn`, `NoDuplicateEffects`,
-  `NoEffectAfterCancel`, `SubscriberDisjointness`, and
-  `ShutdownCancelsActiveTurn`.
-- **Liveness properties:** `AskEventuallyResolves`, `CancelEventuallyFinishes`,
-  and `ShutdownEventuallyDrains` under weak fairness of clock ticks and
-  timeout/drain transitions.
+- `AtMostOnePendingTurn` checks that only the current run can lack settlement.
+- `NoDuplicateEffects` and `NoDispatchAfterCancel` constrain dispatch by run
+  and call ordinal. A command already dispatched can still have effects.
+  The model assumes authorization and successful storage acknowledgements.
+- `ExitStopsAdmission` prohibits new work during exit. Under weak fairness
+  of clock ticks and timeout handling, approval and cancellation waits end.
+  Writer loss leaves the request available for inspection.
 
-Run with TLC (TLA+ toolbox / `tla2tools.jar`):
+The [seeded simulation](../tests/dst.rs) uses 500 schedules of 80 steps with
+a virtual clock and approval channels. A schedule ends in either a graceful
+exit or a writer handoff. Every twentieth schedule also exercises
+the file store, checks duplicate admissions and attempt ordering, and compares
+the reopened session with the expected settled and pending runs. The
+[CLI checks](../tests/exec.rs) stop a real writer during a provider request.
+They confirm that a competing writer is refused and that reopening never
+resends the request. The [runtime tests](../src/agent/runtime/tests.rs) exercise
+the live turn transitions.
+
+Run the Rust checks from the repository root. The CLI checks need loopback access.
+
+```sh
+cargo test --locked --test dst --test exec
+cargo test --locked --lib agent::runtime::tests
+```
+
+Run TLC separately if `tla2tools.jar` is available.
 
 ```sh
 java -cp /path/to/tla2tools.jar tlc2.TLC \
-  -config specs/ServiceTurnProtocol.cfg \
-  specs/ServiceTurnProtocol.tla
+  -config specs/LocalTurn.cfg \
+  specs/LocalTurn.tla
 ```
 
 ## 2. Kani Bounded Model Checking (`ahi-policy`)

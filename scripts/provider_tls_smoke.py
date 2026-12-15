@@ -95,7 +95,7 @@ basicConstraints=CA:FALSE
                                   env=env, input='', capture_output=True, text=True, timeout=20)
 
         def turn(provider, expected, ok=False):
-            result = ahi('exec', '--standalone', '--model', provider + '/fixture', '-p', 'exec')
+            result = ahi('exec', '--model', provider + '/fixture', '-p', 'exec')
             output = result.stdout + result.stderr
             assert (result.returncode == 0) == ok and expected in output, output
             assert 'fixture-key' not in output, output
@@ -122,26 +122,19 @@ basicConstraints=CA:FALSE
             turn('missing', 'cannot read tlsCaFile')
             turn('invalid', 'expected a PEM bundle')
             turn('local', 'verified-exec', ok=True)
-            catalog = ahi('tui', '--standalone', '--refresh')
+            catalog = ahi('tui', '--refresh')
             assert '401' in catalog.stdout + catalog.stderr, catalog
             cache = json.loads((state / 'catalogs/standard.json').read_text())
             assert cache['models'] == ['from-private-catalog'], cache
-            # Resume the real successful exec session through both TUI transports.
             sid = next(p.stem for p in (state / 'sessions').glob('*.jsonl') if 'verified-exec' in p.read_text())
-            for mode in ('standalone', 'server'):
-                options = ('--standalone',) if mode == 'standalone' else ()
-                if not options:
-                    assert ahi('serve', 'start').returncode == 0
-                chat = Session(state, cwd=root, command=('tui', '--session', sid, *options),
-                               environment={'TLS_FIXTURE_KEY': 'fixture-key' if options else 'not-the-server-key'})
+            for label, command in [('tui', ('tui', '--session', sid)), ('shortcut', ('--session', sid))]:
+                chat = Session(state, cwd=root, command=command, environment=env)
                 try:
                     chat.expect('(local) fixture')
-                    chat.send(mode + '\r')
-                    chat.expect('verified-' + mode)
+                    chat.send(label + '\r')
+                    chat.expect('verified-' + label)
                     chat.send('/quit\r')
                     chat.finish()
                 finally:
                     chat.close()
-                    if not options:
-                        ahi('serve', 'stop')
-    print('PASS: provider-scoped TLS, certificate failures, catalog 401, standalone exec/TUI and server-backed TUI')
+    print('PASS: provider-scoped TLS, certificate failures, catalog 401, local exec and both chat resume commands')

@@ -154,15 +154,10 @@ impl Modes {
                         None,
                     );
                 }
-                for worker in grants.workers {
-                    push(
-                        "delegate",
-                        RawMatch {
-                            worker: Some(worker),
-                            ..Default::default()
-                        },
-                        None,
-                    );
+                if !grants.workers.is_empty() {
+                    return Err(Error::new(format!(
+                        "{origin}: remote worker labels are no longer supported"
+                    )));
                 }
                 if grants.write_files {
                     push("file_write", RawMatch::default(), None);

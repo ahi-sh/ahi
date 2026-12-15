@@ -63,6 +63,11 @@ impl Ledger {
         }
     }
 
+    /// Only valid between execution groups, when all dispatched calls have returned.
+    pub fn abandon_unstarted(&mut self) {
+        self.pending = 0;
+    }
+
     /// The turn ended; `pending` calls never returned.
     pub fn close(&mut self) {
         self.interrupted = self.pending > 0;

@@ -10,8 +10,8 @@ pub(crate) mod examples;
 pub(crate) use ahi_policy::{
     grants, normalize_host_path, normalize_relative_path, path_within, ActionKind, ActionPolicy,
     AuthorizedCall, CommandCatalog, Effect, ExecutionMode, ToolRule, Verdict, BUILTIN,
-    COMMAND_TOOL, DELEGATE_TOOL, FILE_NAME, LEGACY_FILE_NAME, LOCAL_DELEGATION_SELECTOR, PROTECTED,
-    RETIRED_FILE_NAME, SKILL_TOOL, WRITE_TOOLS,
+    COMMAND_TOOL, DELEGATE_TOOL, FILE_NAME, LEGACY_FILE_NAME, PROTECTED, RETIRED_FILE_NAME,
+    SKILL_TOOL, WRITE_TOOLS,
 };
 
 #[cfg(test)]
@@ -19,6 +19,8 @@ pub(crate) use config::parse;
 pub(crate) use config::{load, load_file};
 
 use std::path::Path;
+
+pub(crate) const WORKSPACE_DELEGATION_SELECTOR: &str = "local:workspace";
 
 pub(crate) fn workspace_file(root: &Path) -> std::path::PathBuf {
     let primary = root.join(FILE_NAME);
@@ -111,7 +113,7 @@ mod tests {
             Verdict::Deny { .. }
         ));
         assert!(matches!(
-            p.evaluate("delegate", "", &["reviewer".into()]),
+            p.evaluate("delegate", "", &[WORKSPACE_DELEGATION_SELECTOR.into()]),
             Verdict::Ask { .. }
         ));
     }
@@ -638,38 +640,26 @@ mod delegate_tests {
     }
 
     #[test]
-    fn delegate_rules_name_a_worker_label_and_nothing_else() {
+    fn delegate_rules_require_a_workspace_profile() {
         let policy = parse_rules(
-            "- {id: ci, action: delegate, match: {worker: rust-ci}, effect: approve, ask: true}\n\
-             - {id: docs, action: delegate, match: {worker: docs}, effect: approve}\n\
-             - {id: no-prod, action: delegate, match: {worker: prod}, effect: deny}\n",
-        )
-        .unwrap();
+            "- {id: child, action: delegate, match: {local_profile: workspace}, effect: approve, ask: true}\n",
+        ).unwrap();
         assert_eq!(policy.advertised_tools(), ["delegate"]);
         assert_eq!(policy.rules[0].action, ActionKind::Delegate);
-        assert_eq!(policy.rules[0].argv, Some(vec!["rust-ci".to_string()]));
-        let label = |name: &str| vec![name.to_string()];
         assert!(matches!(
-            policy.evaluate(DELEGATE_TOOL, "", &label("rust-ci")),
-            Verdict::Ask { rule_id } if rule_id == "ci"
+            policy.evaluate(DELEGATE_TOOL, "", &[WORKSPACE_DELEGATION_SELECTOR.to_owned()]),
+            Verdict::Ask { rule_id } if rule_id == "child"
         ));
         assert!(matches!(
-            policy.evaluate(DELEGATE_TOOL, "", &label("docs")),
-            Verdict::Approve { rule_id } if rule_id == "docs"
-        ));
-        assert!(matches!(
-            policy.evaluate(DELEGATE_TOOL, "", &label("prod")),
-            Verdict::Deny { rule_id: Some(rule_id) } if rule_id == "no-prod"
-        ));
-        assert!(matches!(
-            policy.evaluate(DELEGATE_TOOL, "", &label("other")),
+            policy.evaluate(DELEGATE_TOOL, "", &["workspace".into()]),
             Verdict::Deny { rule_id: None }
         ));
         for (bad, message) in [
-            ("- {id: x, action: delegate, match: {}, effect: approve}\n", "match.worker must be a valid remote label"),
-            ("- {id: x, action: delegate, match: {worker: 'a b'}, effect: approve}\n", "label"),
+            ("- {id: x, action: delegate, match: {}, effect: approve}\n", "match.local_profile: workspace"),
+            ("- {id: x, action: delegate, match: {worker: docs}, effect: approve}\n", "remote worker labels"),
+            ("- {id: x, action: delegate, match: {local_profile: rex-scratch}, effect: approve}\n", "match.local_profile: workspace"),
             ("- {id: x, action: delegate, match: {worker: w, path: src}, effect: approve}\n", "match.path does not apply"),
-            ("- {id: x, action: tool_call, match: {tool: read_file, worker: w}, effect: approve}\n", "match.worker applies only"),
+            ("- {id: x, action: tool_call, match: {tool: read_file, worker: w}, effect: approve}\n", "match.worker is obsolete"),
             ("- {id: x, action: tool_call, match: {tool: delegate}, effect: approve}\n", "govern it with action: delegate"),
         ] {
             let error = parse_rules(bad).unwrap_err().to_string();
@@ -758,7 +748,7 @@ mod delegate_tests {
             ("- {id: x, action: skill, match: {skill: unscoped}, effect: approve}\n", "expected repo/<skill-name> or operator/<skill-name>"),
             ("- {id: x, action: skill, match: {skill: s, path: src}, effect: approve}\n", "match.path does not apply"),
             ("- {id: x, action: skill, match: {skill: s, tool: read_file}, effect: approve}\n", "omit match.tool"),
-            ("- {id: x, action: skill, match: {skill: s, worker: w}, effect: approve}\n", "match.worker applies only"),
+            ("- {id: x, action: skill, match: {skill: s, worker: w}, effect: approve}\n", "match.worker is obsolete"),
             ("- {id: x, action: tool_call, match: {tool: read_file, skill: s}, effect: approve}\n", "match.skill applies only"),
             ("- {id: x, action: delegate, match: {worker: w, skill: s}, effect: approve}\n", "match.skill applies only"),
             ("- {id: x, action: tool_call, match: {tool: load_skill}, effect: approve}\n", "govern it with action: skill"),

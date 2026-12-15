@@ -1,21 +1,24 @@
 //! Seeded, single-threaded Deterministic Simulation Testing (DST) harness.
 //!
 //! Exercises `ahi-policy`, `ahi-agent` (`Clock`, `ApprovalReply`, `ToolDecision`),
-//! `ahi-durable` (`Ledger`, `ToolRecord`), and the `ahi serve` turn/ask/cancel/
-//! shutdown protocol across hundreds of deterministic PRNG seeds with virtual
+//! `ahi-durable` (`Ledger`, `ToolRecord`), and local turn admission, cancellation
+//! and durable recovery across hundreds of deterministic PRNG seeds with virtual
 //! time and injected faults. Any failure prints its exact 64-bit seed for
 //! instant offline reproduction.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use ahi_agent::{ApprovalReply, ApprovalRequest, Clock, ProposedAction, ToolDecision};
-use ahi_durable::{Ledger, ToolRecord};
+use ahi_durable::{
+    Header, Kind, Ledger, Status, Store, StoreError, Submission, ToolRecord, Turn, SCHEMA,
+};
 use ahi_policy::{
     ActionKind, ActionPolicy, AuthorizedCall, BuiltinTool, Effect, ExecutionMode, ToolRule, Verdict,
 };
+use sha2::Digest;
 
 /// Deterministic SplitMix64 PRNG (zero external dependencies).
 struct Rng(u64);
@@ -43,7 +46,7 @@ impl Rng {
 }
 
 /// Virtual clock implementing `ahi_agent::Clock` for instant deterministic
-/// simulation of timeouts, `ASK_CEILING`, `CANCEL_GRACE`, and `GRACE`.
+/// simulation of timeouts, `ASK_CEILING`, and `CANCEL_GRACE`.
 struct SimClock {
     origin: Instant,
     elapsed_ms: AtomicU64,
@@ -353,263 +356,254 @@ fn dst_turn_authorization_and_ledger_invariants_across_250_seeds() {
     }
 }
 
-// --- Service Turn / Ask / Cancel / Shutdown Discrete-Event Simulator ---
-// Mirrors `specs/ServiceTurnProtocol.tla` and `src/service/mod.rs`.
-
 const ASK_CEILING_SECS: u64 = 600;
 const CANCEL_GRACE_SECS: u64 = 3;
-const SHUTDOWN_GRACE_SECS: u64 = 5;
-const SUBSCRIBER_CAP: usize = 4;
+const TIMESTAMP: &str = "2026-12-15T00:00:00Z";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SimTurnPhase {
+enum Phase {
     Idle,
-    Running { run_id: u64 },
-    AwaitingAsk { run_id: u64, asked_at_secs: u64 },
-    Cancelling { run_id: u64, cancelled_at_secs: u64 },
+    Running,
+    AwaitingAsk { expires: u64 },
+    Cancelling { expires: u64 },
 }
 
-struct SimSubscriber {
-    queue: VecDeque<&'static str>,
-    lagged: bool,
-}
-
-struct SimService {
-    clock: SimClock,
-    phase: SimTurnPhase,
-    shutting_down_at: Option<u64>,
-    completed_runs: BTreeMap<u64, (u64, &'static str)>, // run_id -> (prompt_hash, status)
-    subscribers: BTreeMap<u64, SimSubscriber>,
-    next_sub_id: u64,
-    executions: u64,
-    effects_after_cancel: u64,
-}
-
-impl SimService {
-    fn new() -> Self {
-        Self {
-            clock: SimClock::new(1_700_000_000),
-            phase: SimTurnPhase::Idle,
-            shutting_down_at: None,
-            completed_runs: BTreeMap::new(),
-            subscribers: BTreeMap::new(),
-            next_sub_id: 1,
-            executions: 0,
-            effects_after_cancel: 0,
-        }
-    }
-
-    fn broadcast(&mut self, event: &'static str) {
-        let mut dropped = Vec::new();
-        for (&id, sub) in &mut self.subscribers {
-            if sub.queue.len() >= SUBSCRIBER_CAP {
-                sub.lagged = true;
-                dropped.push(id);
-            } else {
-                sub.queue.push_back(event);
-            }
-        }
-        for id in dropped {
-            self.subscribers.remove(&id);
-        }
-    }
-
-    fn submit(&mut self, run_id: u64, prompt_hash: u64) -> &'static str {
-        if self.shutting_down_at.is_some() {
-            return "conflict_shutdown";
-        }
-        if let Some(&(recorded_hash, _)) = self.completed_runs.get(&run_id) {
-            return if recorded_hash == prompt_hash {
-                "replayed"
-            } else {
-                "conflict_prompt_mismatch"
-            };
-        }
-        if !matches!(self.phase, SimTurnPhase::Idle) {
-            return "conflict_busy";
-        }
-        self.phase = SimTurnPhase::Running { run_id };
-        self.executions += 1;
-        self.broadcast("entry");
-        "running"
-    }
-
-    fn tick(&mut self, delta: Duration) {
-        self.clock.advance(delta);
-        let now = self.clock.elapsed_secs();
-        match self.phase {
-            SimTurnPhase::AwaitingAsk {
-                run_id,
-                asked_at_secs,
-            } if self.subscribers.is_empty()
-                || now.saturating_sub(asked_at_secs) >= ASK_CEILING_SECS =>
-            {
-                // If no subscribers remain or ASK_CEILING elapsed, resolve Unattended -> finish.
-                self.phase = SimTurnPhase::Running { run_id };
-                self.broadcast("unattended");
-            }
-            SimTurnPhase::Cancelling {
-                run_id,
-                cancelled_at_secs,
-            } if now.saturating_sub(cancelled_at_secs) >= CANCEL_GRACE_SECS => {
-                self.completed_runs.insert(run_id, (run_id, "cancelled"));
-                self.phase = SimTurnPhase::Idle;
-                self.broadcast("turn_cancelled");
-            }
-            _ => {}
-        }
-        if let Some(down_at) = self.shutting_down_at {
-            if now.saturating_sub(down_at) >= SHUTDOWN_GRACE_SECS {
-                if let SimTurnPhase::Running { run_id }
-                | SimTurnPhase::AwaitingAsk { run_id, .. }
-                | SimTurnPhase::Cancelling { run_id, .. } = self.phase
-                {
-                    self.completed_runs.insert(run_id, (run_id, "cancelled"));
-                    self.phase = SimTurnPhase::Idle;
-                }
-            }
-        }
-    }
-}
-
-fn run_service_simulation(seed: u64) {
+fn run_local_schedule(seed: u64, store: &Store) {
     let mut rng = Rng::new(seed);
-    let mut svc = SimService::new();
-    let mut seen_run_ids: Vec<u64> = Vec::new();
-    let mut next_run_id = 1u64;
+    let clock = SimClock::new(1_700_000_000);
+    let id = format!("00000000-0000-4000-8000-{seed:012x}");
+    let mut writer = seed.is_multiple_of(20).then(|| {
+        store
+            .create(Header {
+                id: id.clone(),
+                started: TIMESTAMP.into(),
+                host: "simulation".into(),
+                cwd: "/workspace".into(),
+                gateway: "local".into(),
+                model: "fixture".into(),
+                thinking: "off".into(),
+                ahi_version: env!("CARGO_PKG_VERSION").into(),
+                schema: SCHEMA,
+                lineage: None,
+            })
+            .unwrap()
+    });
 
-    for _step in 0..80 {
-        let action = rng.range(10);
-        match action {
-            0..=1 => {
-                // Submit fresh or replayed run_id.
-                let (run_id, prompt_hash) = if !seen_run_ids.is_empty() && rng.chance(1, 3) {
-                    let existing = seen_run_ids[rng.range(seen_run_ids.len())];
-                    let hash = if rng.chance(2, 3) {
-                        existing
-                    } else {
-                        existing + 999
-                    };
-                    (existing, hash)
-                } else {
-                    let id = next_run_id;
-                    next_run_id += 1;
-                    seen_run_ids.push(id);
-                    (id, id)
+    let mut phase = Phase::Idle;
+    let mut pending: Option<Submission> = None;
+    let mut settled = BTreeMap::new();
+    let mut attempts = 0;
+    let mut active_parent = None;
+    let mut sequence = 0;
+    let mut approved_calls = 0;
+    let mut cancel_snapshot = None;
+    let mut approval = None;
+    let mut decisions = None;
+    let graceful_exit = rng.chance(1, 2);
+    for step in 0..80 {
+        let mut settlement = None;
+        let mut answer = None;
+        let event = match (graceful_exit, step) {
+            (true, 78) => 5,
+            (true, 79) => 8,
+            _ => rng.range(10),
+        };
+        match event {
+            0..=2 => {
+                let run_id = format!("run-{}", rng.range(12));
+                let prompt = format!("prompt-{}", rng.range(3));
+                let submission = Submission {
+                    run_id: run_id.clone(),
+                    prompt_sha256: sha2::Sha256::digest(prompt.as_bytes())
+                        .iter()
+                        .map(|byte| format!("{byte:02x}"))
+                        .collect(),
+                    settings: serde_json::json!({"mode":"policy"}),
                 };
-                let before_execs = svc.executions;
-                let res = svc.submit(run_id, prompt_hash);
-                if res == "replayed" {
-                    assert_eq!(
-                        svc.executions, before_execs,
-                        "seed=0x{seed:016x}: idempotent replay triggered duplicate execution"
+                let busy = pending.is_some() || settled.contains_key(&run_id);
+                if let Some(writer) = writer.as_mut() {
+                    let result = writer.submit_at(
+                        active_parent,
+                        TIMESTAMP.into(),
+                        submission.clone(),
+                        prompt,
                     );
-                }
-            }
-            2 => {
-                // Subscribe client.
-                let id = svc.next_sub_id;
-                svc.next_sub_id += 1;
-                svc.subscribers.insert(
-                    id,
-                    SimSubscriber {
-                        queue: VecDeque::new(),
-                        lagged: false,
-                    },
-                );
-            }
-            3 => {
-                // Drain or drop a random subscriber.
-                if let Some(&id) = svc.subscribers.keys().next() {
-                    if rng.chance(1, 2) {
-                        svc.subscribers.remove(&id);
-                    } else if let Some(sub) = svc.subscribers.get_mut(&id) {
-                        sub.queue.clear();
+                    if busy {
+                        assert!(
+                            matches!(result, Err(StoreError::Conflict(_))),
+                            "duplicate admission at step {step}"
+                        );
+                    } else {
+                        result.unwrap();
                     }
                 }
-            }
-            4 => {
-                // Emit Ask from Running turn.
-                if let SimTurnPhase::Running { run_id } = svc.phase {
-                    let now = svc.clock.elapsed_secs();
-                    svc.phase = SimTurnPhase::AwaitingAsk {
-                        run_id,
-                        asked_at_secs: now,
-                    };
-                    svc.broadcast("ask");
+                if !busy {
+                    pending = Some(submission);
+                    phase = Phase::Running;
+                    attempts = 0;
+                    sequence += 1;
                 }
             }
-            5 => {
-                // Answer Ask if a subscriber is present.
-                if let SimTurnPhase::AwaitingAsk { run_id, .. } = svc.phase {
-                    if !svc.subscribers.is_empty() {
-                        svc.phase = SimTurnPhase::Running { run_id };
-                        svc.broadcast("ask_answered");
+            3 if phase == Phase::Running => {
+                let (tx, rx) = mpsc::channel();
+                approval = Some(ApprovalReply::new(step, tx));
+                decisions = Some(rx);
+                phase = Phase::AwaitingAsk {
+                    expires: clock.elapsed_secs() + ASK_CEILING_SECS,
+                };
+            }
+            4 if matches!(phase, Phase::AwaitingAsk { .. }) => {
+                answer = Some(if rng.chance(1, 2) {
+                    ToolDecision::Approve
+                } else {
+                    ToolDecision::Deny
+                });
+                phase = Phase::Running;
+            }
+            5 if matches!(phase, Phase::Running | Phase::AwaitingAsk { .. }) => {
+                if approval.is_some() {
+                    answer = Some(ToolDecision::Unattended);
+                }
+                cancel_snapshot = Some((approved_calls, attempts));
+                phase = Phase::Cancelling {
+                    expires: clock.elapsed_secs() + CANCEL_GRACE_SECS,
+                };
+            }
+            6 if phase == Phase::Running => settlement = Some(Status::Ok),
+            7 if phase == Phase::Running => {
+                let run_id = pending.as_ref().unwrap().run_id.clone();
+                let attempt = if rng.chance(1, 3) {
+                    attempts
+                } else {
+                    attempts + 1
+                };
+                if let Some(writer) = writer.as_mut() {
+                    let result = writer.append_at(
+                        writer.tip(),
+                        TIMESTAMP.into(),
+                        vec![Kind::ProviderAttempt { run_id, attempt }],
+                    );
+                    if attempt == attempts {
+                        assert!(
+                            matches!(result, Err(StoreError::Conflict(_))),
+                            "duplicate attempt at step {step}"
+                        );
+                    } else {
+                        result.unwrap();
                     }
                 }
+                if attempt > attempts {
+                    attempts = attempt;
+                    sequence += 1;
+                }
             }
-            6 => {
-                // Cancel active turn.
-                match svc.phase {
-                    SimTurnPhase::Running { run_id } | SimTurnPhase::AwaitingAsk { run_id, .. } => {
-                        let now = svc.clock.elapsed_secs();
-                        svc.phase = SimTurnPhase::Cancelling {
-                            run_id,
-                            cancelled_at_secs: now,
-                        };
+            _ => {
+                let delta = if graceful_exit && step == 79 {
+                    CANCEL_GRACE_SECS
+                } else {
+                    [1, CANCEL_GRACE_SECS, ASK_CEILING_SECS][rng.range(3)]
+                };
+                clock.advance(Duration::from_secs(delta));
+                match phase {
+                    Phase::AwaitingAsk { expires } if clock.elapsed_secs() >= expires => {
+                        answer = Some(ToolDecision::Unattended);
+                        phase = Phase::Running;
+                    }
+                    Phase::Cancelling { expires } if clock.elapsed_secs() >= expires => {
+                        settlement = Some(Status::Cancelled)
                     }
                     _ => {}
                 }
             }
-            7 => {
-                // Complete Running turn.
-                if let SimTurnPhase::Running { run_id } = svc.phase {
-                    svc.completed_runs.insert(run_id, (run_id, "ok"));
-                    svc.phase = SimTurnPhase::Idle;
-                    svc.broadcast("turn_ok");
-                }
-            }
-            8 => {
-                // Stream text delta.
-                if matches!(svc.phase, SimTurnPhase::Running { .. }) {
-                    svc.broadcast("text");
-                }
-            }
-            _ => {
-                // Advance virtual clock.
-                let secs = match rng.range(4) {
-                    0 => 1,
-                    1 => CANCEL_GRACE_SECS,
-                    2 => SHUTDOWN_GRACE_SECS,
-                    _ => ASK_CEILING_SECS,
-                };
-                svc.tick(Duration::from_secs(secs));
+        }
+        if let Some(decision) = answer {
+            approval.take().unwrap().send(vec![decision]);
+            let received = decisions.take().unwrap().try_recv().unwrap();
+            if received == [ToolDecision::Approve] {
+                approved_calls += 1;
             }
         }
-
-        // Safety invariant: no execution occurs after cancel.
         assert_eq!(
-            svc.effects_after_cancel, 0,
-            "seed=0x{seed:016x}: effect executed after cancel"
+            approval.is_some(),
+            matches!(phase, Phase::AwaitingAsk { .. })
         );
+        if let Some(snapshot) = cancel_snapshot {
+            assert_eq!(
+                (approved_calls, attempts),
+                snapshot,
+                "work started during cancellation"
+            );
+        }
+        if let Some(status) = settlement {
+            let submission = pending.take().unwrap();
+            let turn = Turn {
+                run_id: submission.run_id.clone(),
+                prompt_sha256: submission.prompt_sha256.clone(),
+                status,
+                result: serde_json::json!({"run_id":submission.run_id,"status":status,"attempts":attempts}),
+            };
+            if let Some(writer) = writer.as_mut() {
+                writer
+                    .append_at(
+                        writer.tip(),
+                        TIMESTAMP.into(),
+                        vec![Kind::Turn(turn.clone())],
+                    )
+                    .unwrap();
+            }
+            sequence += 1;
+            if status == Status::Ok {
+                active_parent = Some(sequence);
+            }
+            assert!(settled.insert(submission.run_id, turn).is_none());
+            phase = Phase::Idle;
+            cancel_snapshot = None;
+        }
+        if let Some(writer) = &writer {
+            assert_eq!(writer.tip().unwrap_or_default(), sequence);
+            assert_eq!(
+                writer.pending_submission(),
+                pending.as_ref(),
+                "pending request at step {step}"
+            );
+            assert_eq!(
+                writer.active_parent(),
+                active_parent,
+                "branch head at step {step}"
+            );
+        }
     }
 
-    // Liveness check: initiate shutdown and advance past GRACE -> must drain to Idle.
-    let now = svc.clock.elapsed_secs();
-    svc.shutting_down_at = Some(now);
-    svc.tick(Duration::from_secs(SHUTDOWN_GRACE_SECS));
-    assert_eq!(
-        svc.phase,
-        SimTurnPhase::Idle,
-        "seed=0x{seed:016x}: service failed to drain active turn within SHUTDOWN_GRACE"
-    );
-    // Rejects any new submission after shutdown.
-    assert_eq!(svc.submit(99_999, 99_999), "conflict_shutdown");
+    if graceful_exit {
+        assert_eq!(
+            phase,
+            Phase::Idle,
+            "owner retained work after the cancellation grace period"
+        );
+        assert!(pending.is_none());
+    }
+    if writer.is_some() {
+        drop(writer);
+        let reopened = store.hold(&id).unwrap();
+        assert_eq!(reopened.active_parent(), active_parent);
+        assert_eq!(reopened.pending_submission(), pending.as_ref());
+        for (run_id, turn) in settled {
+            assert_eq!(reopened.find_turn(&run_id).unwrap().kind, Kind::Turn(turn));
+        }
+        if let Some(submission) = pending {
+            assert!(reopened.find_turn(&submission.run_id).is_none());
+        }
+    }
 }
 
 #[test]
-fn dst_service_turn_lifecycle_invariants_across_500_seeds() {
+fn dst_local_turn_recovery_across_500_seeds() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::open_dir(directory.path());
     for seed in 1u64..=500 {
-        run_service_simulation(seed);
+        if let Err(failure) = std::panic::catch_unwind(|| run_local_schedule(seed, &store)) {
+            eprintln!("local turn schedule failed at seed {seed:#018x}");
+            std::panic::resume_unwind(failure);
+        }
     }
 }

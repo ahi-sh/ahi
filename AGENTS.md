@@ -1,6 +1,6 @@
 # `ahi` Repository Guide for Coding Agents
 
-`ahi` is a synchronous Rust workspace (no async runtime) providing a pre-commit-compatible runner, terminal chat TUI, headless agent execution, session service daemon, and development container launcher.
+`ahi` is a synchronous Rust workspace (no async runtime) providing a pre-commit-compatible runner, terminal chat TUI, a local runtime for recorded chat, headless execution and child sessions, and development container launcher.
 
 ## Workspace Layout
 
@@ -35,7 +35,7 @@ Fast targeted checks during iteration:
 
 - `cargo test --locked --test architecture` — verifies module import boundaries against the ratcheted debt list in `tests/architecture.rs`.
 - `cargo test --workspace --lib --locked` — fast unit test pass without binary integration suites.
-- `python3 scripts/eval-core-prompt.py --candidate target/debug/ahi` — offline deterministic prompt/tool-loop eval (no live inference).
+- `uv run --offline --no-project .agents/skills/verify-live-harness/scripts/verify_local_exec.py --binary target/debug/ahi` — local headless execution, authorization and replay against a disposable loopback fixture.
 - `just check` — full local pre-push gate (fmt, clippy, test, doc-check, doc-links, package, published-member check).
 
 ## Non-Negotiable Invariants

@@ -2,7 +2,7 @@
 
 Run `ahi tools setup` to print this guide from the installed binary. File operations, text search (`search_files`), and skill discovery and loading come with ahi. Choose the external tools for the operations you use.
 
-Install analyzers on the host that executes the turn. Standalone chat uses the local process. Service-backed chat uses the environment of `ahi serve`. Put analyzer executables on that process's `PATH`, outside the repository being inspected. A policy rule must also grant the requested ahi tool. For a build over SSH, install the build toolchain on the selected remote target.
+Put analyzer executables on the `PATH` of the process running ahi. Keep them outside the repository being inspected. A policy rule must also grant the requested ahi tool. For a build over SSH, install the build toolchain on the selected remote target.
 
 ## Python
 
@@ -16,7 +16,7 @@ ty --version
 ty server --help
 ```
 
-Use `uv tool dir --bin` to locate the installed executable. If the shell cannot find it, run `uv tool update-shell` and open a new shell. For a service, include that directory in its launch environment. Update ty with `uv tool upgrade ty`. [ty installation](https://docs.astral.sh/ty/installation/)
+Use `uv tool dir --bin` to locate the installed executable. If the shell cannot find it, run `uv tool update-shell` and open a new shell. Update ty with `uv tool upgrade ty`. [ty installation](https://docs.astral.sh/ty/installation/)
 
 Use `uv venv` to create a project environment and `uv run` to run scripts or tests. For a project that declares pytest, run `uv run python -m pytest`. To run the suite with a temporary pytest dependency, use `uv run --with pytest python -m pytest`. For linting and formatting, install Ruff with `uv tool install ruff@latest`. Check a checkout with `ruff check .` and `ruff format --check .`. Run `ruff format .` to apply formatting. [pytest documentation](https://docs.pytest.org/en/stable/getting-started.html) · [Ruff documentation](https://docs.astral.sh/ruff/)
 
@@ -71,7 +71,7 @@ gcc -O2 -shared -Itree-sitter-systemverilog/src \
 export AHI_SYSTEMVERILOG_GRAMMAR="$(cygpath -aw "$grammar_dir/systemverilog.dll")"
 ```
 
-Set `AHI_SYSTEMVERILOG_GRAMMAR` to the absolute library path in the environment of `ahi serve` for service-backed turns. Verify with `search_code` in a workspace containing an `.sv` module with a continuous assignment. Use the arguments below and check the returned source location.
+Set `AHI_SYSTEMVERILOG_GRAMMAR` to the absolute library path before starting ahi. Verify with `search_code` in a workspace containing an `.sv` module with a continuous assignment. Use the arguments below and check the returned source location.
 
 ```json
 {"language":"systemverilog","pattern":"module m; assign $DST = $SRC; endmodule","selector":"continuous_assign","inside":"module_declaration"}

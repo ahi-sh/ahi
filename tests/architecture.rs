@@ -31,8 +31,6 @@ const NON_UI_MODULES: &[&str] = &[
     "osc7501",
     "precommit",
     "sandbox",
-    "serve",
-    "service",
     "session",
     "skills",
     "system_prompt",
@@ -61,8 +59,6 @@ const HIGH_LEVEL_MODULES: &[&str] = &[
     "exec",
     "harness",
     "precommit",
-    "serve",
-    "service",
     "session",
     "skills",
     "terminal_host",
@@ -73,6 +69,9 @@ const HIGH_LEVEL_MODULES: &[&str] = &[
 ];
 
 fn forbidden_reason(source_mod: &str, target_mod: &str) -> Option<&'static str> {
+    if matches!(target_mod, "serve" | "service") {
+        return Some("Rule 8: local sessions must use the runtime without a session service");
+    }
     if source_mod == target_mod {
         return None;
     }
@@ -88,7 +87,7 @@ fn forbidden_reason(source_mod: &str, target_mod: &str) -> Option<&'static str> 
     if source_mod == "terminal_host"
         && matches!(
             target_mod,
-            "chat" | "tui" | "service" | "session" | "delegation" | "osc7501"
+            "chat" | "tui" | "session" | "delegation" | "osc7501"
         )
     {
         return Some("Rule 9: `terminal_host` must stay isolated from UI, sessions, and status");

@@ -264,7 +264,6 @@ fn version_matches_package_exactly() {
         (&["--version"][..], format!("ahi {release}\n")),
         (&["version"][..], format!("ahi {release}\n")),
         (&["version", "release"][..], format!("{release}\n")),
-        (&["version", "protocol"][..], "1\n".to_owned()),
     ] {
         let output = ahi().args(args).output().unwrap();
         assert!(output.status.success());

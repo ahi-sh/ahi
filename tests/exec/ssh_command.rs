@@ -108,7 +108,6 @@ fn command_session(dir: &Path, client: &Path, policy: &Path) -> Command {
             "exec",
             "--model",
             "local/vendor/model",
-            "--standalone",
             "-p",
             "exercise command targets",
             "--tools",

@@ -1,9 +1,7 @@
-//! UI-independent workspace trust, mode resolution, policy file validation,
-//! and saved model-selection loading.
+//! Workspace trust, mode resolution, and policy file validation.
 
 use std::path::{Path, PathBuf};
 
-use crate::directories::Directories;
 use crate::error::Result;
 use crate::tool_policy::{ActionPolicy, ExecutionMode};
 
@@ -48,12 +46,4 @@ pub(crate) fn default_workspace_mode(
 /// so a typo fails at startup instead of on every turn.
 pub(crate) fn check_actions_file(path: &Path) -> Result<()> {
     crate::tool_policy::load_file(path, &crate::tool_policy::BUILTIN).map(drop)
-}
-
-/// The model the picker last saved on this host (`<state>/selection`), as
-/// `gateway/model`, if any.
-pub(crate) fn saved_selection(state: &Directories) -> Option<String> {
-    let text = std::fs::read_to_string(state.state.join("selection")).ok()?;
-    let line = text.trim();
-    (!line.is_empty() && line.contains('/')).then(|| line.to_string())
 }

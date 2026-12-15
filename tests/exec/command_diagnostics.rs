@@ -242,7 +242,6 @@ exit 7
             )
             .args([
                 "exec",
-                "--standalone",
                 "--model",
                 "local/vendor/model",
                 "--tools",

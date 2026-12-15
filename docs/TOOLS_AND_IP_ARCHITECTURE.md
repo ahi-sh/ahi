@@ -5,6 +5,26 @@ and file formats for `ahi`'s domain analysis tools (`ahi-tools-signal`,
 `ahi-tools-hdl`, `ahi-tools-ip`) and Verilog/SystemVerilog IP core manager
 (`ahi-ip`).
 
+## After the local runtime
+
+IP, signal and HDL are a separate workstream. Keep the published crates at their current paths and maintain the existing feature combinations during the [local runtime rewrite](STORAGE_FIRST_RUNTIME.md#rewrite-sequence). All four features are enabled by default today. Use `cargo build --locked --no-default-features --bin ahi` to exercise the foundation without them. This leaves the current distribution and workspace membership unchanged.
+
+| Capability | Current boundary | What to preserve for a later experiment |
+| --- | --- | --- |
+| Signal | [Signal adapter](../src/tools/signal.rs) and `ahi-tools-signal` | Bounded access to large captures and compact results from `inspect_signal`. |
+| HDL | [Hardware adapter](../src/tools/hardware.rs) and `ahi-tools-hdl` | The `inspect_hardware` operations and the [repository scanner fallback](../src/tools/repo.rs#L552-L578) when HDL support is absent. |
+| IP | [Operator CLI](../src/cli/ip.rs), `ahi-ip` and `ahi-tools-ip` | The separate mutating CLI and read-only IP operations under `inspect_hardware`. The `tools-ip` feature enables `ip`, which also enables `tools-hdl`. |
+
+Do not add a plugin loader, registry, ABI, manifest or new dependency to the foundation. Use `just check-features` to check the feature combinations and disabled-tool behavior. Keep the all-features workspace checks. A missing package cannot make a previously denied call permissible.
+
+### Future tool extension evaluation
+
+Start only after the [local completion criteria](STORAGE_FIRST_RUNTIME.md#when-the-foundation-is-complete) pass. Use one small read-only operation such as `inspect_signal` statistics. Record its compiled-in baseline first. Compare identical inputs, output limits and results across candidate implementations. Measure startup with no extensions, time to first call, repeated-call median and p95, memory, bytes copied and added schema size. Include both a small sample and a large local capture.
+
+Keep policy decisions, path checks, approval, recording and recovery in the runtime. Verify refused paths, cancellation, result limits, missing implementations and interrupted calls. Reject any design that makes a disabled package necessary at startup or lets tool code grant itself access.
+
+Choose a mechanism and a performance budget from those results. Then extend the [package authoring guide](PACKAGE_AUTHORING_GUIDE.md) with a verified example covering implementation, registration, permissions, execution, measurement, upgrade and removal. The current guide covers compiled-in packages only.
+
 ## 1. Crate & Feature Topology
 
 All domain crates are pure, `#![forbid(unsafe_code)]`, deny production

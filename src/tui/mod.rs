@@ -37,22 +37,16 @@ pub struct RunOutput {
 ///
 /// `resume` names a stored session to continue instead of opening the
 /// picker; `record` is false for `--no-history`.
-///
-/// Unless `standalone`, the chat runs its turns through the session
-/// service: the server on `socket` (or the default socket), started when
-/// none answers. `record` is false for `--no-history` and applies to the
-/// standalone engine only; the service always records.
-#[allow(clippy::too_many_arguments)]
 pub fn run(
     state: &Directories,
     refresh: bool,
     actions: Option<&Path>,
     resume: Option<&str>,
     record: bool,
-    standalone: bool,
-    socket: Option<&Path>,
-    via: Option<&str>,
 ) -> Result<RunOutput> {
+    if !record && resume.is_some() {
+        return Err(Error::new("--no-history cannot be combined with --session"));
+    }
     let appearance = chat::appearance::Appearance::load(&state.config)?;
     let actions =
         match actions {
@@ -79,21 +73,6 @@ pub fn run(
             refresh_failed: !errors.is_empty(),
         });
     }
-    // Check the local daemon before either picker or chat enters raw mode.
-    // Keep this connection: selecting a model must not reconnect or recheck it.
-    let standalone = standalone || (cfg!(not(unix)) && socket.is_none() && via.is_none());
-    let local_client = if !standalone && via.is_none() {
-        let path = crate::serve::ensure_running(state, socket)?;
-        let mut client = crate::service::client::Client::listening(state, &path)
-            .map_err(|err| Error::new(err.message))?;
-        let health = client
-            .call("health", serde_json::json!({}))
-            .map_err(|err| Error::new(err.message))?;
-        crate::serve::check_protocol(&health, &path)?;
-        Some(client)
-    } else {
-        None
-    };
     let mut picker = Picker::new(registry);
     // Cancelling startup exits, even if an old selection file exists. Only
     // Enter starts chat; cancelling /model instead keeps the active selection.
@@ -130,27 +109,17 @@ pub fn run(
             }
             pick(state, &mut picker, false)
         };
-        let engine = if let Some(client) = local_client {
-            chat::Engine::Service(client)
-        } else if let Some(command) = via.filter(|_| !standalone) {
-            let argv = crate::service::via::split(command).map_err(Error::new)?;
-            let client = crate::service::client::Client::via(&argv)
-                .map_err(|err| Error::new(err.message))?;
-            chat::Engine::Service(client)
-        } else {
-            chat::Engine::Standalone { record }
-        };
         let exit = match selected {
             Selected::Picked(selection) => chat::interact(
                 state,
                 &selection,
                 actions.as_deref(),
-                engine,
+                record,
                 appearance,
                 reopen,
             )?,
             Selected::Resumed(id) => {
-                chat::interact_resumed(state, &id, actions.as_deref(), engine, appearance, reopen)?
+                chat::interact_resumed(state, &id, actions.as_deref(), appearance, reopen)?
             }
         };
         if !exit.conversation.is_empty() {

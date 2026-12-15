@@ -7,7 +7,6 @@ No external requests, real credentials, clipboard, or editor configuration is us
 """
 import argparse
 import base64
-from contextlib import ExitStack
 import errno
 import hashlib
 import http.client
@@ -34,8 +33,8 @@ def main() -> None:
     parser.add_argument("--binary", type=Path, default=Path("target/debug/ahi"))
     parser.add_argument("--capture-directory", type=Path)
     focused = parser.add_mutually_exclusive_group()
-    focused.add_argument("--startup-version-only", action="store_true",
-                         help="verify the picker accepts matching service protocols and refuses incompatible or legacy daemons")
+    focused.add_argument("--local-runtime-only", action="store_true",
+                         help="verify local exec and TUI parity, writer exclusion and session socket independence")
     focused.add_argument("--appearance-only", action="store_true",
                          help="stop after local appearance, selection, and model-switch checks")
     focused.add_argument("--skill-picker-only", action="store_true",
@@ -47,9 +46,9 @@ def main() -> None:
     focused.add_argument("--post-tool-failure-only", action="store_true",
                          help="verify a failed continuation never resends an already executed write")
     focused.add_argument("--stream-recovery-only", action="store_true",
-                         help="verify live checkpoints and Ctrl+C recovery in both engines")
+                         help="verify live checkpoints and Ctrl+C recovery")
     focused.add_argument("--session-details-only", action="store_true",
-                         help="verify rich tool details in resumed standalone and service-backed chats")
+                         help="verify rich tool details in resumed chats")
     focused.add_argument("--queue-manager-only", action="store_true",
                          help="verify queued prompt editing, ordering, navigation and compact layouts")
     focused.add_argument("--model-instructions-only", action="store_true",
@@ -89,6 +88,7 @@ def main() -> None:
                            DISPLAY=":ahi-test", WAYLAND_DISPLAY="", TERMUX_VERSION="",
                            WT_SESSION="", SSH_CONNECTION="", SSH_CLIENT="",
                            MOSH_CONNECTION="", AHI_CLIPBOARD_OSC52="")
+                env.pop("XDG_RUNTIME_DIR", None)
                 env.pop("OSC7577_TOKEN", None)
                 env.update(environment or {})
                 if cwd:
@@ -231,43 +231,190 @@ def main() -> None:
         from provider_tls_smoke import verify
         verify(binary, Session)
         return
-    if full_suite or args.startup_version_only:
-        with tempfile.TemporaryDirectory(prefix="ahi-version-", dir="/tmp") as temp, socket.socket(socket.AF_UNIX) as listener:
-            state = Path(temp)
-            path = state / "serve.sock"
-            listener.bind(str(path))
-            listener.listen()
-            listener.settimeout(5)
-            for health, compatible in [
-                ({"version": "0.27.2"}, False),
-                ({"version": "other-release", "protocol_version": 2}, False),
-                ({"version": "other-release", "protocol_version": 1}, True),
-            ]:
-                session = Session(state, command=("tui", "--socket", str(path)))
-                try:
-                    # Ignore the empty liveness probe; answer the real handshake.
-                    while True:
-                        conn, _ = listener.accept()
-                        with conn, conn.makefile("rb") as reader:
-                            conn.settimeout(5)
-                            line = reader.readline()
-                            if line:
-                                req = json.loads(line)
-                                assert req["method"] == "health", req
-                                conn.sendall((json.dumps({"id": req["id"], "result": health}) + "\n").encode())
-                                break
-                    if compatible:
-                        session.expect("Models · Enter use model")
-                        session.send("q")
-                        session.finish()
+    if full_suite or args.local_runtime_only:
+        requests = []
+
+        class LocalGateway(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                requests.append(body)
+                last = body["messages"][-1]
+                if last["role"] == "tool":
+                    delta = {"content": "local-turn-complete"}
+                    reason = "stop"
+                else:
+                    if last["content"] == "Run a long command":
+                        tool = "run_command"
+                        arguments = {"argv": ["/bin/sleep", "15"]}
                     else:
-                        output = session.finish(expected_code=1)
-                        assert f"the server on {path} is ahi {health['version']}" in output and "ahi serve stop" in output, output
-                        assert b"\x1b[?1049h" not in session.output, "entered alternate screen before refusing service"
+                        tool = "edit_file"
+                        arguments = {"path": "record", "old": "alpha", "new": "alpha-verified"}
+                    call = {"index": 0, "id": f"call-{len(body['messages'])}", "type": "function",
+                            "function": {"name": tool, "arguments": json.dumps(arguments)}}
+                    delta = {"tool_calls": [call]}
+                    reason = "tool_calls"
+                event = {"choices": [{"index": 0, "delta": delta, "finish_reason": reason}]}
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                self.wfile.write(f"data: {json.dumps(event)}\n\ndata: [DONE]\n\n".encode())
+
+        def verify_local_turn(root: Path, location: str) -> None:
+            requests.clear()
+            state, work = root / "state", root / "work"
+            work.mkdir()
+            endpoint = state / "run" / "serve.sock"
+            endpoint.parent.mkdir(parents=True)
+            store = state / "sessions"
+            target = work / "record"
+            policy = root / "policy.yaml"
+            policy.write_text("""version: 1
+default: deny
+rules:
+- {id: read, action: tool_call, match: {tool: read_file}, effect: approve}
+- {id: update, action: file_write, match: {tool: edit_file, path: record}, effect: approve}
+- {id: wait, action: command, match: {argv: [/bin/sleep, '15']}, effect: approve}
+""")
+            (state / "models.json").write_text(json.dumps({"providers": {"local": {
+                "baseUrl": f"http://127.0.0.1:{gateway.server_port}/v1",
+                "api": "openai-completions", "models": [{"id": "fixture"}],
+            }}}))
+            prompt = "Verify the record"
+            execute = [binary, "--state-dir", state, "exec", "--model", "local/fixture",
+                       "--tools", policy, "--format", "json", "-p", prompt]
+            environment = {"HOME": str(state / "home"), "PATH": "/nonexistent"}
+            command = ("tui", "--tools", str(policy))
+
+            def read_entries(path: Path) -> list[dict]:
+                return [json.loads(line) for line in path.read_bytes().splitlines()]
+
+            def snapshots() -> dict[Path, bytes]:
+                return {path: path.read_bytes() for path in store.glob("*.jsonl")}
+
+            def settled(session: Session, transcript: Path, turns: int) -> list[dict]:
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    entries = read_entries(transcript)
+                    if sum(e["type"] == "turn" for e in entries) == turns:
+                        return entries
+                    session.read()
+                raise AssertionError(("missing local turn", session.screen()))
+
+            with socket.socket(socket.AF_UNIX) as listener:
+                if location != "absent":
+                    listener.bind(str(endpoint))
+                    if location == "listening":
+                        listener.listen()
+                    else:
+                        listener.close()
+                original = endpoint.stat().st_ino if endpoint.exists() else None
+                target.write_text("alpha\n")
+                result = subprocess.run(execute, cwd=work, env=environment, text=True,
+                                        capture_output=True, timeout=10, check=True)
+                document = json.loads(result.stdout)
+                assert document["status"] == "ok" and document["effects"] == "some", document
+                assert target.read_text() == "alpha-verified\n" and len(requests) == 2
+                history = snapshots()
+                path, = history
+                expected = read_entries(path)
+                assert expected[-1]["result"] == document
+
+                target.write_text("alpha\n")
+                chat = Session(state, cwd=work, command=command)
+                try:
+                    chat.expect("Models · Enter use model")
+                    chat.send("jjj\r")
+                    chat.expect("(local) fixture")
+                    chat.send(prompt + "\r")
+                    chat.expect("local-turn-complete")
+                    assert target.read_text() == "alpha-verified\n" and len(requests) == 4
+                    transcript, = snapshots().keys() - history.keys()
+                    entries = settled(chat, transcript, 1)
+                    assert [e["type"] for e in entries] == [e["type"] for e in expected]
+                    record = entries[-1]["result"]
+                    for key in ("status", "effects", "tools", "ledger", "text", "prompt_sha256"):
+                        assert record[key] == document[key], (key, record, document)
+                    assert record["origin"] == "tui" and record["session"] == transcript.stem
+                    assert requests[1]["messages"][-1] == requests[3]["messages"][-1]
+                    if location == "listening":
+                        competing = subprocess.run(
+                            [*execute, "--session", transcript.stem], cwd=work, env=environment,
+                            text=True, capture_output=True, timeout=10)
+                        assert competing.returncode == 7, competing
+                        assert len(requests) == 4 and read_entries(transcript) == entries
+                    chat.send("/quit\r")
+                    output = chat.finish()
+                    assert f"Resume: ahi --session {transcript.stem}" in output
                 finally:
-                    session.close()
-        if args.startup_version_only:
-            print("PASS: picker accepts a different release with matching protocol; legacy and incompatible services refused before raw mode")
+                    chat.close()
+                if location == "listening":
+                    policy.write_text(policy.read_text().replace("path: record}, effect: approve",
+                                                                "path: record}, effect: deny"))
+                    resumed = Session(state, cwd=work, command=(*command, "--session", transcript.stem))
+                    try:
+                        resumed.expect("resumed session")
+                        resumed.expect("local-turn-complete")
+                        assert len(requests) == 4
+                        resumed.send("Verify again\r")
+                        resumed.expect("denied by rule update")
+                        settled(resumed, transcript, 2)
+                        resumed.send("/quit\r")
+                        resumed.finish()
+                    finally:
+                        resumed.close()
+                    assert target.read_text() == "alpha-verified\n" and len(requests) == 6
+                    assert "denied by rule update" in requests[-1]["messages"][-1]["content"]
+                    record = read_entries(transcript)[-1]["result"]
+                    assert record["tools"]["denied"] == 1 and record["effects"] == "none"
+                    before = snapshots()
+                    private = Session(state, cwd=work, command=(*command, "--no-history"))
+                    try:
+                        private.expect("Models · Enter use model")
+                        private.send("jjj\r")
+                        private.expect("(local) fixture")
+                        private.send(prompt + "\r")
+                        private.expect("local-turn-complete")
+                        private.send("/quit\r")
+                        assert "Resume: ahi" not in private.finish()
+                    finally:
+                        private.close()
+                    assert snapshots() == before and len(requests) == 8
+                    assert target.read_text() == "alpha-verified\n"
+                    active = Session(state, cwd=work, command=(*command, "--session", transcript.stem))
+                    try:
+                        active.expect("resumed session")
+                        active.send("Run a long command\r")
+                        deadline = time.monotonic() + 5
+                        while b'"command_started"' not in transcript.read_bytes():
+                            active.read()
+                            assert time.monotonic() < deadline, active.screen()
+                        active.send("\x03")
+                        active.finish()
+                    finally:
+                        active.close()
+                    cancelled = read_entries(transcript)[-1]["result"]
+                    assert cancelled["status"] == "cancelled" and len(requests) == 9, cancelled
+                    effect, = cancelled["ledger"]
+                    assert effect["tool"] == "run_command" and effect["ran"] is True, effect
+                    assert not select.select([listener], [], [], 0)[0], "contacted serve.sock"
+                assert (endpoint.stat().st_ino if endpoint.exists() else None) == original
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), LocalGateway) as gateway:
+            worker = threading.Thread(target=gateway.serve_forever, daemon=True)
+            worker.start()
+            try:
+                for location in ("absent", "stale", "listening"):
+                    with tempfile.TemporaryDirectory(prefix="ahi-local-", dir="/tmp") as temporary:
+                        verify_local_turn(Path(temporary), location)
+            finally:
+                gateway.shutdown()
+                worker.join()
+        print("PASS: matching local TUI and exec turns, writer exclusion, policy revocation, "
+              "no history, command cancellation and no access to old session sockets")
+        if args.local_runtime_only:
             return
 
     if args.workspace_modes_only:
@@ -386,256 +533,245 @@ def main() -> None:
         worker = threading.Thread(target=gateway.serve_forever, daemon=True)
         worker.start()
         try:
-            for engine in ("standalone", "service"):
-                with tempfile.TemporaryDirectory(prefix="ahi-modes-", dir="/tmp") as temp, ExitStack() as cleanup:
-                    state = Path(temp) / "state"
-                    repository = Path(temp).resolve() / "repository"
-                    work = repository / "component"
-                    state.mkdir()
-                    subprocess.run(["git", "init", "-q", str(repository)], check=True)
-                    for directory, label in ((repository, "repository root"), (work, "launch directory")):
-                        (directory / "src").mkdir(parents=True)
-                        (directory / "src/input.txt").write_text(f"{label} input")
-                        (directory / "src/result.txt").write_text(f"{label} result")
-                    (repository / "parent.txt").write_text("parent directory input")
-                    (repository / "sibling").mkdir()
-                    (repository / "sibling/notes.txt").write_text("original\nsecond\n")
-                    sid = "0f1e2d3c-4b5a-4978-8765-43210fedcba9"
-                    (state / "sessions").mkdir()
-                    (state / "sessions" / f"{sid}.jsonl").write_text(json.dumps(dict(
-                        type="session", schema=1, id=sid, host="fixture", cwd=str(repository),
-                        ahi_version="0.22.0", gateway="local", model="fixture", thinking="off",
-                        started="2026-01-01T00:00:00Z")) + "\n")
-                    (state / "models.json").write_text(json.dumps({"providers": {"local": {
-                        "baseUrl": f"http://127.0.0.1:{gateway.server_port}/v1", "api": "openai-completions",
-                        "models": [{"id": "fixture"}],
-                    }}}))
-                    sock = str(state / "run/serve.sock")
-                    options = ("--standalone",) if engine == "standalone" else ("--socket", sock)
-                    home = Path(temp) / "home"
-                    operator = home / ".agents/skills"
-                    operator.mkdir(parents=True)
-                    installed = Path(temp) / "dotfiles" / "local-probe"
-                    installed.mkdir(parents=True)
-                    (installed / "SKILL.md").write_text("---\nname: local-probe\ndescription: Probe metadata\n---\nHidden body\n")
-                    (operator / "local-probe").symlink_to(installed, target_is_directory=True)
-                    repo = repository / ".agents/skills/repo-probe"
-                    repo.mkdir(parents=True)
-                    (repo / "SKILL.md").write_text("---\nname: repo-probe\ndescription: Repository fixture\n---\nHidden body\n")
-                    if engine == "service":
-                        service = [binary, "--state-dir", state, "serve", "--socket", sock]
-                        subprocess.run(
-                            [*service, "start"],
-                            cwd=repository, env={"HOME": str(home), "PATH": "/nonexistent"},
-                            capture_output=True, timeout=10, check=True,
-                        )
-                        cleanup.callback(subprocess.run, [*service, "stop"], capture_output=True, timeout=10, check=True)
-                    turn_capabilities.clear()
-                    path_results.clear()
-                    command = ("tui", "--session", sid, *options)
-                    chat = Session(state, cwd=work, columns=120, rows=70, command=command, environment={"HOME": str(home)})
-                    try:
-                        chat.expect(f"Plan · {mode_shortcut} to review trust")
-                        chat.absent("Trust this workspace?")
-                        chat.send("\x1b[Z")  # Shift+Tab: effort, never authority
-                        chat.expect("(local) fixture • minimal")
-                        chat.expect(f"Plan · {mode_shortcut} to review trust")
-                        redraw_release.clear()
+            with tempfile.TemporaryDirectory(prefix="ahi-modes-", dir="/tmp") as temp:
+                state = Path(temp) / "state"
+                repository = Path(temp).resolve() / "repository"
+                work = repository / "component"
+                state.mkdir()
+                subprocess.run(["git", "init", "-q", str(repository)], check=True)
+                for directory, label in ((repository, "repository root"), (work, "launch directory")):
+                    (directory / "src").mkdir(parents=True)
+                    (directory / "src/input.txt").write_text(f"{label} input")
+                    (directory / "src/result.txt").write_text(f"{label} result")
+                (repository / "parent.txt").write_text("parent directory input")
+                (repository / "sibling").mkdir()
+                (repository / "sibling/notes.txt").write_text("original\nsecond\n")
+                sid = "0f1e2d3c-4b5a-4978-8765-43210fedcba9"
+                (state / "sessions").mkdir()
+                (state / "sessions" / f"{sid}.jsonl").write_text(json.dumps(dict(
+                    type="session", schema=1, id=sid, host="fixture", cwd=str(repository),
+                    ahi_version="0.22.0", gateway="local", model="fixture", thinking="off",
+                    started="2026-01-01T00:00:00Z")) + "\n")
+                (state / "models.json").write_text(json.dumps({"providers": {"local": {
+                    "baseUrl": f"http://127.0.0.1:{gateway.server_port}/v1", "api": "openai-completions",
+                    "models": [{"id": "fixture"}],
+                }}}))
+                home = Path(temp) / "home"
+                operator = home / ".agents/skills"
+                operator.mkdir(parents=True)
+                installed = Path(temp) / "dotfiles" / "local-probe"
+                installed.mkdir(parents=True)
+                (installed / "SKILL.md").write_text("---\nname: local-probe\ndescription: Probe metadata\n---\nHidden body\n")
+                (operator / "local-probe").symlink_to(installed, target_is_directory=True)
+                repo = repository / ".agents/skills/repo-probe"
+                repo.mkdir(parents=True)
+                (repo / "SKILL.md").write_text("---\nname: repo-probe\ndescription: Repository fixture\n---\nHidden body\n")
+                turn_capabilities.clear()
+                path_results.clear()
+                command = ("tui", "--session", sid)
+                chat = Session(state, cwd=work, columns=120, rows=70, command=command, environment={"HOME": str(home)})
+                try:
+                    chat.expect(f"Plan · {mode_shortcut} to review trust")
+                    chat.absent("Trust this workspace?")
+                    chat.send("\x1b[Z")  # Shift+Tab: effort, never authority
+                    chat.expect("(local) fixture • minimal")
+                    chat.expect(f"Plan · {mode_shortcut} to review trust")
+                    redraw_release.clear()
+                    chat.send("redraw-probe\r")
+                    chat.expect("Thinking...")
+                    chat.send("\x0f")  # Inspect, then collapse the same in-flight text.
+                    chat.expect("Cleaned up")
+                    chat.send("\x0f")
+                    chat.absent("Cleaned up")
+                    redraw_release.set()
+                    chat.expect("Cleaned up the README’s introduction and organization:")
+                    chat.expect("• Summarized the changes.")
+                    assert chat.screen().count("Cleaned up") == 1
+                    # Reuse the same connection and model. Each subsequent
+                    # turn must add one reply, not another copy per subscriber.
+                    for turns in (2, 3):
                         chat.send("redraw-probe\r")
-                        chat.expect("Thinking...")
-                        chat.send("\x0f")  # Inspect, then collapse the same in-flight text.
-                        chat.expect("Cleaned up")
-                        chat.send("\x0f")
-                        chat.absent("Cleaned up")
-                        redraw_release.set()
-                        chat.expect("Cleaned up the README’s introduction and organization:")
-                        chat.expect("• Summarized the changes.")
-                        assert chat.screen().count("Cleaned up") == 1
-                        # Reuse the same connection and model. Each subsequent
-                        # turn must add one reply, not another copy per subscriber.
-                        for turns in (2, 3):
-                            chat.send("redraw-probe\r")
-                            deadline = time.monotonic() + 8
-                            while chat.screen().count("• Summarized the changes.") < turns and time.monotonic() < deadline:
-                                chat.read()
-                            assert chat.screen().count("Cleaned up the README’s introduction and organization:") == turns, (engine, chat.screen())
-                        chat.send("draft-preserved")
-                        chat.send("\x1bm")
-                        chat.expect("Trust this workspace?")
-                        chat.send("t")
-                        chat.expect(f"Trusted · {mode_shortcut} for Plan")
-                        chat.expect("draft-preserved")
-                        assert len(list((state / "workspace-trust").iterdir())) == 1
-                        assert not (work / "ahi.tools.yaml").exists()
-                        chat.send("\x1bm")
-                        chat.expect(f"Plan · {mode_shortcut} for Trusted")
-                        queue_release.clear()
-                        chat.send("\r")
-                        chat.expect("Thinking...")
-                        chat.send("\x1bm")
-                        chat.expect("Plan → Trusted next turn")
-                        queue_release.set()
-                        chat.expect("<tool_call>not another call")
-                        chat.expect("write_file marker · Plan blocks workspace writes, commands and delegation")
-                        chat.absent("Tool-call markup was returned as text")  # This turn did receive structured calls.
-                        assert not (work / "marker").exists()
-                        assert not (work / "command-marker").exists()
-                        chat.expect(f"Trusted · {mode_shortcut} for Plan")
-                        chat.send("now write\r")
-                        chat.expect("write_file marker")
-                        deadline = time.monotonic() + 5
-                        while not (work / "marker").exists():
+                        deadline = time.monotonic() + 8
+                        while chat.screen().count("• Summarized the changes.") < turns and time.monotonic() < deadline:
                             chat.read()
-                            assert time.monotonic() < deadline
-                        assert (work / "marker").read_text() == "written"
-                        chat.expect("exit 0")
-                        chat.absent("captured-stdout")
-                        chat.send("draft-toggle")
-                        chat.send("\x0f")
-                        chat.expect("captured-stdout")
-                        chat.expect("second-line")
-                        assert chat.screen().count("captured-stdout") == 1
-                        chat.send("\x0f")
-                        chat.absent("captured-stdout")
-                        chat.expect("draft-toggle")
-                        chat.send("\x03")  # clear draft before issuing /mode
-                        chat.send("live-output\r")
-                        chat.expect("Running command · stdout")
-                        chat.expect("live-first")
-                        chat.absent("live-last")
-                        (work / "release-output").touch()
-                        chat.absent("Running command · stdout")
-                        chat.send("\x0f")
-                        chat.expect("live-last")
-                        assert chat.screen().count("live-first") == 1
-                        chat.send("\x0f")
-                        check_paths("initial paths")
-                        chat.send("/mode\r")
-                        chat.expect("Enter select · Esc dismiss")
-                        chat.send("full\r")
-                        chat.expect("Full Access to this host?")
-                        chat.send("\x1b")
-                        chat.expect(f"Trusted · {mode_shortcut} for Plan")
-                        chat.send("/mode\r")
-                        chat.expect("Enter select · Esc dismiss")
-                        chat.send("full\r")
-                        chat.expect("Full Access to this host?")
-                        chat.send("f")
-                        chat.expect(f"Full Access · {mode_shortcut} for Plan")
-                        check_paths("expanded paths")
-                        chat.send("/mode\r")
-                        chat.expect("Enter select · Esc dismiss")
-                        chat.send("trusted\r")
-                        chat.expect(f"Trusted · {mode_shortcut} for Plan")
-                        check_paths("restored paths")
-                        # Start another Trusted turn, queue Plan while
-                        # streaming, and prove the already-admitted turn still writes.
-                        chat.send("/mode\r")
-                        chat.expect("Enter select · Esc dismiss")
-                        chat.send("\x1b")
-                        chat.absent("Enter select · Esc dismiss")
-                        (work / "marker").unlink()
-                        queue_release.clear()
-                        chat.send("queue-turn\r")
-                        chat.expect("Thinking...")
-                        chat.send("\x1bm")
-                        chat.expect("Trusted → Plan next turn")
-                        queue_release.set()
-                        deadline = time.monotonic() + 5
-                        while not (work / "marker").exists():
-                            chat.read()
-                            assert time.monotonic() < deadline
-                        chat.expect(f"Plan · {mode_shortcut} for Trusted")
-                        assert (work / "marker").read_text() == "written"
-                        assert (work / "command-marker").read_text() == "command-ok"
-                        chat.send("/mode\r")
-                        chat.expect("Enter select · Esc dismiss")
-                        chat.send("full\r")
-                        chat.expect("Full Access to this host?")
-                        chat.send("f")
-                        chat.expect(f"Full Access · {mode_shortcut} for Plan")
-                        chat.send("\x1bm")
-                        chat.expect(f"Plan · {mode_shortcut} for Trusted")
-                        chat.send("/mode revoke\r")
-                        chat.expect("Workspace trust revoked")
-                        assert not list((state / "workspace-trust").iterdir())
-                        chat.send("/quit\r")
-                        restored = chat.finish().rsplit("\x1b[?1049l", 1)[-1]
-                        assert "You: now write" in restored and "Assistant: mode-fixture-complete" in restored
-                        assert f"Resume: ahi --session {sid}" in restored
-                        for prompt, mode in (("draft-preserved", "Plan"), ("now write", "Trusted"),
-                                             ("initial paths", "Trusted"), ("expanded paths", "Full Access"),
-                                             ("restored paths", "Trusted"), ("queue-turn", "Trusted")):
-                            initial, continuation = turn_capabilities[prompt]
-                            assert initial == continuation, (engine, prompt)
-                            instructions, tools = initial
-                            assert f'Mode: "{mode}"' in instructions, (engine, prompt, instructions)
-                            definitions = {tool["function"]["name"]: tool["function"] for tool in tools}
-                            assert ("write_file" in definitions) == (mode != "Plan")
-                            assert ("run_command" in definitions) == (mode != "Plan")
-                            if mode != "Plan":
-                                for name in ("read_file", "write_file", "edit_file", "edit_lines",
-                                             "list_dir", "find_files", "search_files"):
-                                    path = definitions[name]["parameters"]["properties"]["path"]
-                                    assert ("absolute host path" in path["description"]) == (mode == "Full Access"), (name, mode, path)
-                            catalog = definitions["load_skill"]["description"]
-                            assert "operator/local-probe" in catalog and "repo/repo-probe" in catalog, catalog
-                            assert "Hidden body" not in catalog
-                    finally:
-                        chat.close()
-                    policy = "version: 2\ndefault_mode: review\nmodes:\n  review: {allow: {tools: [read_file]}}\n  editing: {allow: {write_files: true}}\n"
-                    (work / "ahi.modes.yaml").write_text(policy)
-                    chat = Session(state, cwd=work, columns=120, rows=35, command=command)
-                    try:
-                        chat.expect(f"review · {mode_shortcut} for Plan")
-                        chat.absent("Trust this workspace?")
-                        chat.send("\x1bm")
-                        chat.expect(f"Plan · {mode_shortcut} to review trust")
-                        (work / "marker").unlink()
-                        (work / "command-marker").unlink()
-                        chat.send("\x1bm")
-                        chat.expect("Trust this workspace?")
-                        chat.send("\x1b")
-                        chat.absent("Trust this workspace?")
-                        chat.expect(f"Plan · {mode_shortcut} to review trust")
-                        chat.send("\x1bm")
-                        chat.expect("Trust this workspace?")
-                        chat.send("t")
-                        chat.expect(f"Trusted · {mode_shortcut} for editing")
-                        chat.absent("Bypass tool policy")
-                        chat.send("permissive policy bypass\r")
-                        deadline = time.monotonic() + 5
-                        while not (work / "command-marker").exists():
-                            chat.read()
-                            assert time.monotonic() < deadline
-                        assert (work / "marker").read_text() == "written"
-                        assert (work / "command-marker").read_text() == "command-ok"
-                        chat.send("\x1bm")
-                        chat.expect(f"editing · {mode_shortcut} for review")
-                        chat.send("/mode\r")
-                        chat.expect("Enter select · Esc dismiss")
-                        chat.send("review\r")
-                        chat.expect(f"review · {mode_shortcut} for Plan")
-                        chat.send("/mode\r")
-                        chat.expect("Enter select · Esc dismiss")
-                        chat.send("edit\r")
-                        chat.expect(f"editing · {mode_shortcut} for review")
-                        (work / "marker").unlink()
-                        (work / "command-marker").unlink()
-                        chat.send("named permission check\r")
-                        chat.expect("no policy rule allows this call")
-                        assert (work / "marker").read_text() == "written"
-                        assert not (work / "command-marker").exists()
-                        assert (work / "ahi.modes.yaml").read_text() == policy
-                        chat.send("/quit\r")
-                        chat.finish()
-                    finally:
-                        chat.close()
+                        assert chat.screen().count("Cleaned up the README’s introduction and organization:") == turns, chat.screen()
+                    chat.send("draft-preserved")
+                    chat.send("\x1bm")
+                    chat.expect("Trust this workspace?")
+                    chat.send("t")
+                    chat.expect(f"Trusted · {mode_shortcut} for Plan")
+                    chat.expect("draft-preserved")
+                    assert len(list((state / "workspace-trust").iterdir())) == 1
+                    assert not (work / "ahi.tools.yaml").exists()
+                    chat.send("\x1bm")
+                    chat.expect(f"Plan · {mode_shortcut} for Trusted")
+                    queue_release.clear()
+                    chat.send("\r")
+                    chat.expect("Thinking...")
+                    chat.send("\x1bm")
+                    chat.expect("Plan → Trusted next turn")
+                    queue_release.set()
+                    chat.expect("<tool_call>not another call")
+                    chat.expect("write_file marker · Plan blocks workspace writes, commands and delegation")
+                    chat.absent("Tool-call markup was returned as text")  # This turn did receive structured calls.
+                    assert not (work / "marker").exists()
+                    assert not (work / "command-marker").exists()
+                    chat.expect(f"Trusted · {mode_shortcut} for Plan")
+                    chat.send("now write\r")
+                    chat.expect("write_file marker")
+                    deadline = time.monotonic() + 5
+                    while not (work / "marker").exists():
+                        chat.read()
+                        assert time.monotonic() < deadline
+                    assert (work / "marker").read_text() == "written"
+                    chat.expect("exit 0")
+                    chat.absent("captured-stdout")
+                    chat.send("draft-toggle")
+                    chat.send("\x0f")
+                    chat.expect("captured-stdout")
+                    chat.expect("second-line")
+                    assert chat.screen().count("captured-stdout") == 1
+                    chat.send("\x0f")
+                    chat.absent("captured-stdout")
+                    chat.expect("draft-toggle")
+                    chat.send("\x03")  # clear draft before issuing /mode
+                    chat.send("live-output\r")
+                    chat.expect("Running command · stdout")
+                    chat.expect("live-first")
+                    chat.absent("live-last")
+                    (work / "release-output").touch()
+                    chat.absent("Running command · stdout")
+                    chat.send("\x0f")
+                    chat.expect("live-last")
+                    assert chat.screen().count("live-first") == 1
+                    chat.send("\x0f")
+                    check_paths("initial paths")
+                    chat.send("/mode\r")
+                    chat.expect("Enter select · Esc dismiss")
+                    chat.send("full\r")
+                    chat.expect("Full Access to this host?")
+                    chat.send("\x1b")
+                    chat.expect(f"Trusted · {mode_shortcut} for Plan")
+                    chat.send("/mode\r")
+                    chat.expect("Enter select · Esc dismiss")
+                    chat.send("full\r")
+                    chat.expect("Full Access to this host?")
+                    chat.send("f")
+                    chat.expect(f"Full Access · {mode_shortcut} for Plan")
+                    check_paths("expanded paths")
+                    chat.send("/mode\r")
+                    chat.expect("Enter select · Esc dismiss")
+                    chat.send("trusted\r")
+                    chat.expect(f"Trusted · {mode_shortcut} for Plan")
+                    check_paths("restored paths")
+                    # Start another Trusted turn, queue Plan while
+                    # streaming, and prove the already-admitted turn still writes.
+                    chat.send("/mode\r")
+                    chat.expect("Enter select · Esc dismiss")
+                    chat.send("\x1b")
+                    chat.absent("Enter select · Esc dismiss")
+                    (work / "marker").unlink()
+                    queue_release.clear()
+                    chat.send("queue-turn\r")
+                    chat.expect("Thinking...")
+                    chat.send("\x1bm")
+                    chat.expect("Trusted → Plan next turn")
+                    queue_release.set()
+                    deadline = time.monotonic() + 5
+                    while not (work / "marker").exists():
+                        chat.read()
+                        assert time.monotonic() < deadline
+                    chat.expect(f"Plan · {mode_shortcut} for Trusted")
+                    assert (work / "marker").read_text() == "written"
+                    assert (work / "command-marker").read_text() == "command-ok"
+                    chat.send("/mode\r")
+                    chat.expect("Enter select · Esc dismiss")
+                    chat.send("full\r")
+                    chat.expect("Full Access to this host?")
+                    chat.send("f")
+                    chat.expect(f"Full Access · {mode_shortcut} for Plan")
+                    chat.send("\x1bm")
+                    chat.expect(f"Plan · {mode_shortcut} for Trusted")
+                    chat.send("/mode revoke\r")
+                    chat.expect("Workspace trust revoked")
+                    assert not list((state / "workspace-trust").iterdir())
+                    chat.send("/quit\r")
+                    restored = chat.finish().rsplit("\x1b[?1049l", 1)[-1]
+                    assert "You: now write" in restored and "Assistant: mode-fixture-complete" in restored
+                    assert f"Resume: ahi --session {sid}" in restored
+                    for prompt, mode in (("draft-preserved", "Plan"), ("now write", "Trusted"),
+                                         ("initial paths", "Trusted"), ("expanded paths", "Full Access"),
+                                         ("restored paths", "Trusted"), ("queue-turn", "Trusted")):
+                        initial, continuation = turn_capabilities[prompt]
+                        assert initial == continuation, prompt
+                        instructions, tools = initial
+                        assert f'Mode: "{mode}"' in instructions, (prompt, instructions)
+                        definitions = {tool["function"]["name"]: tool["function"] for tool in tools}
+                        assert ("write_file" in definitions) == (mode != "Plan")
+                        assert ("run_command" in definitions) == (mode != "Plan")
+                        if mode != "Plan":
+                            for name in ("read_file", "write_file", "edit_file", "edit_lines",
+                                         "list_dir", "find_files", "search_files"):
+                                path = definitions[name]["parameters"]["properties"]["path"]
+                                assert ("absolute host path" in path["description"]) == (mode == "Full Access"), (name, mode, path)
+                        catalog = definitions["load_skill"]["description"]
+                        assert "operator/local-probe" in catalog and "repo/repo-probe" in catalog, catalog
+                        assert "Hidden body" not in catalog
+                finally:
+                    chat.close()
+                policy = "version: 2\ndefault_mode: review\nmodes:\n  review: {allow: {tools: [read_file]}}\n  editing: {allow: {write_files: true}}\n"
+                (work / "ahi.modes.yaml").write_text(policy)
+                chat = Session(state, cwd=work, columns=120, rows=35, command=command)
+                try:
+                    chat.expect(f"review · {mode_shortcut} for Plan")
+                    chat.absent("Trust this workspace?")
+                    chat.send("\x1bm")
+                    chat.expect(f"Plan · {mode_shortcut} to review trust")
+                    (work / "marker").unlink()
+                    (work / "command-marker").unlink()
+                    chat.send("\x1bm")
+                    chat.expect("Trust this workspace?")
+                    chat.send("\x1b")
+                    chat.absent("Trust this workspace?")
+                    chat.expect(f"Plan · {mode_shortcut} to review trust")
+                    chat.send("\x1bm")
+                    chat.expect("Trust this workspace?")
+                    chat.send("t")
+                    chat.expect(f"Trusted · {mode_shortcut} for editing")
+                    chat.absent("Bypass tool policy")
+                    chat.send("permissive policy bypass\r")
+                    deadline = time.monotonic() + 5
+                    while not (work / "command-marker").exists():
+                        chat.read()
+                        assert time.monotonic() < deadline
+                    assert (work / "marker").read_text() == "written"
+                    assert (work / "command-marker").read_text() == "command-ok"
+                    chat.send("\x1bm")
+                    chat.expect(f"editing · {mode_shortcut} for review")
+                    chat.send("/mode\r")
+                    chat.expect("Enter select · Esc dismiss")
+                    chat.send("review\r")
+                    chat.expect(f"review · {mode_shortcut} for Plan")
+                    chat.send("/mode\r")
+                    chat.expect("Enter select · Esc dismiss")
+                    chat.send("edit\r")
+                    chat.expect(f"editing · {mode_shortcut} for review")
+                    (work / "marker").unlink()
+                    (work / "command-marker").unlink()
+                    chat.send("named permission check\r")
+                    chat.expect("no policy rule allows this call")
+                    assert (work / "marker").read_text() == "written"
+                    assert not (work / "command-marker").exists()
+                    assert (work / "ahi.modes.yaml").read_text() == policy
+                    chat.send("/quit\r")
+                    chat.finish()
+                finally:
+                    chat.close()
         finally:
             gateway.shutdown()
             gateway.server_close()
             worker.join()
-        print("PASS: nested launch, seven file-tool path schemas, parent and sibling access across Trusted → Full Access → Trusted, mode cycling, policy enforcement, commands and revocation in both engines")
+        print("PASS: nested launch, seven file-tool path schemas, parent and sibling access across Trusted → Full Access → Trusted, mode cycling, policy enforcement, commands and revocation")
         return
 
     if args.login_copy_only:
@@ -668,7 +804,7 @@ def main() -> None:
                 env = {"AHI_CLIPBOARD_OSC52": "1" if mode == "osc52" else "",
                        "WSL_DISTRO_NAME": "", "WSL_INTEROP": "", "WSLENV": ""}
                 chat = Session(state, executable_dir=helpers, columns=80, rows=24,
-                               command=("tui", "--standalone"), environment=env)
+                               environment=env)
                 try:
                     chat.expect("Models · Enter use model")
                     chat.expect_borderless()
@@ -722,7 +858,7 @@ def main() -> None:
         return
 
     if full_suite or args.post_tool_failure_only:
-        for engine in ('standalone', 'service'):
+        for valid in (True, False):
             requests = []
 
             class WriteThenDisconnect(BaseHTTPRequestHandler):
@@ -756,9 +892,7 @@ def main() -> None:
                 (state / 'models.json').write_text(json.dumps({'providers': {'local': {
                     'baseUrl': f'http://127.0.0.1:{gateway.server_port}/v1', 'api': 'openai-completions',
                     'models': [{'id': 'fixture'}]}}}))
-                sock = str(root / 'service.sock')
-                options = ('--standalone',) if engine == 'standalone' else ('--socket', sock)
-                command = ('tui', '--tools', str(policy), *options)
+                command = ('tui', '--tools', str(policy))
                 token = 'synthetic-fixture-token-7577'
                 chat = Session(state, cwd=work, command=command, environment={'OSC7577_TOKEN': token})
                 worker = threading.Thread(target=gateway.serve_forever, daemon=True)
@@ -795,12 +929,9 @@ def main() -> None:
                     assert token not in path.read_text() and token not in json.dumps(requests)
                     assert token.encode() not in chat.output
                     argv = [base64.b64decode(arg, validate=True).decode() for arg in records[0][b'argv'].split(b',')]
-                    assert argv == ['ahi', 'tui', '--config-dir', str(state), '--data-dir', str(state), '--state-root', str(state), '--cache-dir', str(state), *options, '--tools', str(policy.resolve()), '--session', path.stem], argv
+                    assert argv == ['ahi', 'tui', '--config-dir', str(state), '--data-dir', str(state), '--state-root', str(state), '--cache-dir', str(state), '--tools', str(policy.resolve()), '--session', path.stem], argv
                     cwd = Path(base64.b64decode(records[0][b'cwd']).decode())
                     assert cwd.samefile(work)
-                    # Exercise registration immediately on reopening with a valid
-                    # token, and silence with an invalid one on the other engine.
-                    valid = engine == 'standalone'
                     reopened = Session(state, cwd=cwd, command=tuple(argv[1:]),
                                        environment={'OSC7577_TOKEN': token if valid else 'invalid',
                                                     'AHI_STATE_DIR': str(root / 'wrong-state'),
@@ -822,14 +953,12 @@ def main() -> None:
                     chat.close()
                     gateway.shutdown()
                     worker.join(5)
-                    if engine == 'service':
-                        subprocess.run([binary, '--state-dir', state, 'serve', '--socket', sock, 'stop'], capture_output=True, timeout=10)
-        print('PASS: one write, one correlated result, no blank-Enter replay before or after resume (both engines)')
+        print('PASS: one write, one correlated result, no blank-Enter replay before or after resume')
         if args.post_tool_failure_only:
             return
 
     if args.model_instructions_only:
-        for engine in ("standalone", "service"):
+        for invocation, prefix in (("tui", ("tui",)), ("shortcut", ())):
             with tempfile.TemporaryDirectory(prefix="ahi-instructions-", dir="/tmp") as temporary:
                 root = Path(temporary)
                 state = root / "state"
@@ -972,13 +1101,11 @@ def main() -> None:
                     type="session", schema=1, id=session_id, host="fixture", cwd=str(work),
                     ahi_version="0.33.0", gateway="local", model="fixture", thinking="off",
                     started="2026-01-01T00:00:00Z")) + "\n")
-                service_socket = str(state / "service.sock")
-                options = ("--standalone",) if engine == "standalone" else ("--socket", service_socket)
                 environment = os.environ.copy()
                 environment["HOME"] = str(home)
                 environment.pop("ANTHROPIC_API_KEY", None)
                 chat = Session(state, cwd=work, columns=120, rows=35,
-                               command=("tui", "--session", session_id, *options),
+                               command=(*prefix, "--session", session_id),
                                environment={"HOME": str(home)})
 
                 def instructions(request: dict) -> str:
@@ -994,7 +1121,7 @@ def main() -> None:
                                  timeout: int = 20, prompt: str | None = None):
                     result = root / f"result-{name}.json"
                     completed = subprocess.run(
-                        [binary, "--state-dir", state, "exec", "--standalone", "--model",
+                        [binary, "--state-dir", state, "exec", "--model",
                          f"{provider}/fixture", "--workdir", directory, "--prompt", prompt or f"instruction-{name}",
                          "--result-file", result, "--format", "json"],
                         cwd=directory, env=environment, capture_output=True, text=True, timeout=timeout)
@@ -1037,13 +1164,13 @@ def main() -> None:
                                     if message.get("tool_call_id") == "protect_instructions")
                     assert "protected" in rejected["content"].lower(), rejected
                     assert repository_file.read_text() == saved_instructions
-                    chat.capture(f"model-instructions-{engine}")
+                    chat.capture(f"model-instructions-{invocation}")
                     chat.send("/quit\r")
                     chat.finish()
                     recorded = transcript.read_text()
                     for marker in ("operator-initial", "repository-initial", "operator-updated", "repository-updated"):
                         assert marker not in recorded, recorded
-                    if engine == "service":
+                    if invocation == "shortcut":
                         continue
                     def prefix_case(name: str, limit: int | None = None):
                         if limit is not None:
@@ -1173,9 +1300,6 @@ def main() -> None:
                         assert "Unrelated parent guidance." not in context and "Ignore this nested guidance." not in context
                 finally:
                     chat.close()
-                    if engine == "service":
-                        subprocess.run([binary, "--state-dir", state, "serve", "--socket", service_socket, "stop"],
-                                       env=environment, capture_output=True, timeout=10)
                     gateway.shutdown()
                     gateway.server_close()
                     server_thread.join(5)
@@ -1183,7 +1307,7 @@ def main() -> None:
         return
 
     if args.queue_manager_only:
-        for engine in ("standalone", "service"):
+        for invocation, prefix in (("tui", ("tui",)), ("shortcut", ())):
             requests = []
             releases = [threading.Event() for _ in range(6)]
 
@@ -1232,10 +1356,8 @@ def main() -> None:
                     "baseUrl": f"http://127.0.0.1:{gateway.server_port}/v1",
                     "api": "openai-completions", "models": [{"id": "fixture"}],
                 }}}))
-                service_socket = str(state / "service.sock")
-                options = ("--standalone",) if engine == "standalone" else ("--socket", service_socket)
                 chat = Session(state, cwd=state, columns=80, rows=24,
-                               command=("tui", "--session", session_id, *options))
+                               command=(*prefix, "--session", session_id))
 
                 def wait_requests(count: int) -> None:
                     deadline = time.monotonic() + 10
@@ -1274,7 +1396,7 @@ def main() -> None:
                     chat.absent("› 12")
                     chat.send("\x1b[6~\x1b[H")
                     expect_selected("third-prompt-edited")
-                    chat.capture(f"queue-manager-{engine}-80x24")
+                    chat.capture(f"queue-manager-{invocation}-80x24")
                     chat.resize(40, 12)
                     expect_selected("third-prompt-edited")
                     chat.expect("p Pause")
@@ -1290,19 +1412,19 @@ def main() -> None:
                     content_row = next(index for index, row in enumerate(compact_rows)
                                        if "compact-end" in row)
                     assert content_row >= header_row + 2, chat.screen()
-                    chat.capture(f"queue-manager-{engine}-editor-40x12")
+                    chat.capture(f"queue-manager-{invocation}-editor-40x12")
                     chat.send("\x1b")
                     expect_selected("third-prompt-edited")
                     chat.send("\x1b[F")
                     expect_selected("pending-09")
-                    chat.capture(f"queue-manager-{engine}-40x12")
+                    chat.capture(f"queue-manager-{invocation}-40x12")
                     chat.resize(80, 24)
                     expect_selected("pending-09")
                     chat.send("\x1b[H?")
                     chat.expect("Queue controls")
                     chat.expect("p: Ready → Paused")
                     chat.expect("r: Paused → Ready")
-                    chat.capture(f"queue-manager-{engine}-help")
+                    chat.capture(f"queue-manager-{invocation}-help")
                     chat.send("p?")
                     chat.expect("Queue paused")
                     expect_selected("third-prompt-edited")
@@ -1334,7 +1456,7 @@ def main() -> None:
                     expect_selected("second-prompt")
                     chat.send("\x1b[13;3u/quit\r")
                     chat.expect("Slash commands cannot be queued.")
-                    chat.capture(f"queue-manager-{engine}-invalid-edit")
+                    chat.capture(f"queue-manager-{invocation}-invalid-edit")
                     chat.send("\x1b")
                     expect_selected("second-prompt")
                     chat.send("\r")
@@ -1351,7 +1473,7 @@ def main() -> None:
                     chat.expect("r Resume + close")
                     chat.send("c")
                     chat.expect("y clear all")
-                    chat.capture(f"queue-manager-{engine}-clear-80x7")
+                    chat.capture(f"queue-manager-{invocation}-clear-80x7")
                     chat.send("\x1b")
                     chat.absent("y clear all")
                     chat.resize(80, 24)
@@ -1360,7 +1482,7 @@ def main() -> None:
                     expect_selected("fourth-prompt")
                     chat.send("cy")
                     chat.expect("0 pending")
-                    chat.capture(f"queue-manager-{engine}-empty")
+                    chat.capture(f"queue-manager-{invocation}-empty")
                     chat.send("\x1b")
                     chat.absent("No pending prompts")
                     chat.expect("preserved-draft")
@@ -1392,7 +1514,7 @@ def main() -> None:
                     while time.monotonic() < deadline:
                         chat.read()
                     assert len(requests) == 5, "the mode dialog must suspend dispatch"
-                    chat.capture(f"queue-manager-{engine}-mode-dialog")
+                    chat.capture(f"queue-manager-{invocation}-mode-dialog")
                     chat.send("\x1b")
                     wait_requests(6)
                     assert requests[5]["messages"][-1]["content"] == "after-mode-dialog"
@@ -1409,23 +1531,21 @@ def main() -> None:
                     for release in releases:
                         release.set()
                     chat.close()
-                    if engine == "service":
-                        subprocess.run([binary, "--state-dir", state, "serve", "--socket", service_socket, "stop"],
-                                       capture_output=True, timeout=10, check=True)
                     gateway.shutdown()
                     gateway.server_close()
                     server_thread.join(5)
-        print("PASS: standalone and service queue editing, request order, draft preservation and 80×24/40×12 layouts")
+        print("PASS: local queue editing, request order, draft preservation and 80×24/40×12 layouts")
         return
 
     if args.stream_recovery_only:
         marker = "visible-stream-marker"
         prose = "Fixture prose. " * 150 + marker
         release = threading.Event()
+        requests = []
 
         class SlowStream(BaseHTTPRequestHandler):
             def do_POST(self):
-                self.rfile.read(int(self.headers["Content-Length"]))
+                requests.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.end_headers()
@@ -1441,7 +1561,8 @@ def main() -> None:
         worker = threading.Thread(target=server.serve_forever, daemon=True)
         worker.start()
         try:
-            for mode in ("standalone", "service", "crash"):
+            for mode in ("cancel", "crash"):
+                requests.clear()
                 with tempfile.TemporaryDirectory(prefix="ahi-stream-", dir="/tmp") as temp:
                     state = Path(temp)
                     sid = "0f1e2d3c-4b5a-4978-8765-43210fedcba9"
@@ -1456,9 +1577,7 @@ def main() -> None:
                         "baseUrl": f"http://127.0.0.1:{server.server_port}/v1", "api": "openai-completions",
                         "models": [{"id": "fixture"}],
                     }}}))
-                    sock = str(state / "run/serve.sock")
-                    options = ("--socket", sock) if mode == "service" else ("--standalone",)
-                    command = ("tui", "--session", sid, *options)
+                    command = ("tui", "--session", sid)
                     chat = Session(state, cwd=state, columns=120, rows=60, command=command)
                     try:
                         chat.expect("resumed session")
@@ -1481,13 +1600,11 @@ def main() -> None:
                             assert [e["text"] for e in entries if e.get("role") == "assistant"] == [prose]
                     finally:
                         chat.close()
-                        if mode == "service":
-                            subprocess.run([binary, "--state-dir", state, "serve", "--socket", sock, "stop"],
-                                           capture_output=True, timeout=10, check=True)
                     shown = subprocess.check_output([binary, "--state-dir", state, "session", "show", sid], text=True)
                     assert shown.count(marker) == 1 and prose in shown, shown
+                    recorded = path.read_bytes()
                     reopened = Session(state, cwd=state, columns=120, rows=60,
-                                       command=("tui", "--session", sid, "--standalone"))
+                                       command=("tui", "--session", sid))
                     try:
                         reopened.expect(marker)
                         assert reopened.screen().count(marker) == 1
@@ -1495,12 +1612,14 @@ def main() -> None:
                         reopened.finish()
                     finally:
                         reopened.close()
+                    assert path.read_bytes() == recorded
+                    assert len(requests) == 1, "resume repeated an interrupted request"
         finally:
             release.set()
             server.shutdown()
             server.server_close()
             worker.join()
-        print("PASS: visible checkpoints, standalone and service Ctrl+C, and interrupted standalone recovery")
+        print("PASS: visible checkpoints, Ctrl+C and interrupted chat recovery")
         return
 
     if args.session_details_only:
@@ -1554,32 +1673,28 @@ def main() -> None:
             subprocess.run([str(binary), "--state-dir", str(state), "session", "export", session_id, "--to", str(exported)],
                            capture_output=True, timeout=10, check=True)
             assert [json.loads(line) for line in exported.read_text().splitlines()] == records
-            try:
-                for label, command in [
-                    ("standalone", ("tui", "--session", session_id, "--standalone")),
-                    ("service", ("--session", session_id)),
-                ]:
-                    session = Session(state, columns=100, rows=60, command=command)
-                    try:
-                        session.expect("edit_file src/a.rs · +1 -1 · 0.4s")
-                        session.absent("assertion failed")
-                        session.send("\x0f")
-                        session.expect("1   -old")
-                        session.expect("1 +new")
-                        session.expect("cargo test · exit 1 · 3.8s")
-                        session.expect("assertion failed")
-                        session.expect("512 KiB session-detail limit")
-                        session.expect("Historical preview unavailable")
-                        session.capture(f"resumed-tool-details-{label}")
-                        session.send("/quit\r")
-                        output = session.finish()
-                        assert f"Resume: ahi --session {session_id}" in output
-                    finally:
-                        session.close()
-            finally:
-                subprocess.run([str(binary), "--state-dir", str(state), "serve", "stop"],
-                               capture_output=True, timeout=10)
-        print("PASS: import/export and resumed edit diffs, failed command streams, typed/legacy omissions, exit code, duration, and quit in both engines")
+            for label, command in [
+                ("tui", ("tui", "--session", session_id)),
+                ("shortcut", ("--session", session_id)),
+            ]:
+                session = Session(state, columns=100, rows=60, command=command)
+                try:
+                    session.expect("edit_file src/a.rs · +1 -1 · 400ms")
+                    session.absent("assertion failed")
+                    session.send("\x0f")
+                    session.expect("1   -old")
+                    session.expect("1 +new")
+                    session.expect("cargo test · exit 1 · 3.8s")
+                    session.expect("assertion failed")
+                    session.expect("512 KiB session-detail limit")
+                    session.expect("Historical preview unavailable")
+                    session.capture(f"resumed-tool-details-{label}")
+                    session.send("/quit\r")
+                    output = session.finish()
+                    assert f"Resume: ahi --session {session_id}" in output
+                finally:
+                    session.close()
+        print("PASS: import/export and resumed edit diffs, failed command streams, typed/legacy omissions, exit code, duration, and quit")
         return
 
     with tempfile.TemporaryDirectory(prefix="ahi-picker-") as temp:
@@ -1982,9 +2097,6 @@ def main() -> None:
             session.close()
             (state / "padding.toml").unlink()
             (state / "theme.toml").unlink()
-            if args.appearance_only:
-                subprocess.run([str(binary), "--state-dir", str(state), "serve", "stop"],
-                               capture_output=True, timeout=10, check=True)
         if args.appearance_only:
             print("PASS: configured padding and RGB background, exact clipboard text, model-switch retention, and terminal quit")
             return

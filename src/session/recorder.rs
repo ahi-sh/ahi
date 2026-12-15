@@ -1,15 +1,15 @@
 //! Recording a conversation as it happens.
 //!
-//! The screen owns one of these for its lifetime. The session is created at
+//! The runtime owns one recorder per open session. The session is created at
 //! the first turn, so a chat that is opened and closed again leaves nothing
 //! behind; `/clear` starts a new one at the next turn. Every step is
 //! appended when it happens: the operator's message before the request,
 //! each assistant message with its calls before the tools run, each tool
 //! result after, and a `turn` line that closes the branch, also when the
-//! turn is cancelled. The first failure to write is kept for the screen to
-//! show once; recording then stops for the session rather than failing the
-//! conversation.
+//! turn is cancelled. A write failure stops the recorded turn and prevents
+//! further execution in the damaged session.
 
+#[cfg(test)]
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -17,50 +17,20 @@ use std::time::{Duration, Instant};
 const CHECKPOINT_INTERVAL: Duration = Duration::from_millis(500);
 const CHECKPOINT_BYTES: usize = 8 * 1024;
 
+use ahi_durable::Submission;
+#[cfg(test)]
 use serde_json::json;
+use serde_json::Value;
 
-use super::{HeldSession, Kind, ReadSession, Role, Status, Store, StoredMessage, Turn};
+#[cfg(test)]
+use super::Store;
+use super::{HeldSession, Kind, ReadSession, Role, Status, StoredMessage, Turn};
 use crate::agent::backend::Selection;
 use crate::agent::{NativeReplay, Origin, ToolPayload};
 use crate::tools::ToolCall;
 
-/// Write-failure lifecycle of a `Recorder`: either healthy, failed and not yet
-/// surfaced to the operator, or already surfaced once.
-enum RecordFailure {
-    None,
-    Pending(String),
-    Reported(String),
-}
-
-impl RecordFailure {
-    fn is_failed(&self) -> bool {
-        !matches!(self, Self::None)
-    }
-
-    fn message(&self) -> Option<&str> {
-        match self {
-            Self::None => None,
-            Self::Pending(msg) | Self::Reported(msg) => Some(msg.as_str()),
-        }
-    }
-
-    fn take_once(&mut self) -> Option<String> {
-        match std::mem::replace(self, Self::None) {
-            Self::None => None,
-            Self::Pending(msg) => {
-                *self = Self::Reported(msg.clone());
-                Some(msg)
-            }
-            Self::Reported(msg) => {
-                *self = Self::Reported(msg);
-                None
-            }
-        }
-    }
-}
-
 pub(crate) struct Recorder {
-    /// Named in every `turn` result.
+    #[cfg(test)]
     origin: Origin,
     state: RecorderState,
 }
@@ -71,7 +41,7 @@ pub(crate) struct Recorder {
 /// - `Attached`: holds an exclusive session lock and optional active turn state.
 enum RecorderState {
     Disabled,
-    Deferred { failure: RecordFailure },
+    Deferred { failure: Option<String> },
     Attached(Box<AttachedSession>),
 }
 
@@ -79,17 +49,15 @@ struct AttachedSession {
     session: HeldSession,
     /// Where the next entry hangs.
     parent: Option<u64>,
-    /// Next entry to publish to service subscribers. Standalone TUI sessions
-    /// do not need a second in-memory copy of the journal.
-    published: usize,
     /// Active turn buffering assistant text and checkpoints. Dropping this
     /// clears `segment`, `checkpointed`, and `checkpoint_due` automatically.
     turn: Option<ActiveRecordTurn>,
-    failure: RecordFailure,
+    failure: Option<String>,
 }
 
 struct ActiveRecordTurn {
     run_id: String,
+    attempts: u64,
     prompt_sha256: String,
     /// Assistant text since the last tool round.
     segment: String,
@@ -101,6 +69,7 @@ impl ActiveRecordTurn {
     fn new(run_id: String, prompt_sha256: String) -> Self {
         Self {
             run_id,
+            attempts: 0,
             prompt_sha256,
             segment: String::new(),
             checkpointed: 0,
@@ -117,27 +86,31 @@ impl ActiveRecordTurn {
 
 impl AttachedSession {
     fn record(&mut self, kind: Kind) {
-        if self.failure.is_failed() {
+        self.record_batch(vec![kind]);
+    }
+
+    fn record_batch(&mut self, kinds: Vec<Kind>) {
+        if self.failure.is_some() {
             return;
         }
-        match super::append_now(&mut self.session, self.parent, vec![kind]) {
+        match super::append_now(&mut self.session, self.parent, kinds) {
             Ok(entries) => {
                 self.parent = entries.last().map(|entry| entry.seq);
             }
-            Err(err) => self.failure = RecordFailure::Pending(err.to_string()),
+            Err(err) => self.failure = Some(err.to_string()),
         }
     }
 
     /// Record a session-wide entry off `active_parent()` without moving
-    /// `self.parent`, so background worker updates never splice into an
+    /// `self.parent`, so child task updates never splice into an
     /// active parent turn's branch chain.
     fn record_detached(&mut self, kind: Kind) {
-        if self.failure.is_failed() {
+        if self.failure.is_some() {
             return;
         }
         let anchor = self.session.active_parent();
         if let Err(err) = super::append_now(&mut self.session, anchor, vec![kind]) {
-            self.failure = RecordFailure::Pending(err.to_string());
+            self.failure = Some(err.to_string());
         }
     }
 }
@@ -145,13 +118,12 @@ impl AttachedSession {
 impl Recorder {
     /// Records into the store from the first turn on; `enabled = false` is
     /// `--no-history`.
-    pub(crate) fn new(enabled: bool, origin: Origin) -> Self {
+    pub(crate) fn new(enabled: bool, _origin: Origin) -> Self {
         Self {
-            origin,
+            #[cfg(test)]
+            origin: _origin,
             state: if enabled {
-                RecorderState::Deferred {
-                    failure: RecordFailure::None,
-                }
+                RecorderState::Deferred { failure: None }
             } else {
                 RecorderState::Disabled
             },
@@ -159,17 +131,16 @@ impl Recorder {
     }
 
     /// Continues an existing session: new turns hang off its active parent.
-    pub(crate) fn resumed(session: HeldSession, origin: Origin) -> Self {
+    pub(crate) fn resumed(session: HeldSession) -> Self {
         let parent = session.active_parent();
-        let published = session.entries().len();
         Self {
-            origin,
+            #[cfg(test)]
+            origin: Origin::Tui,
             state: RecorderState::Attached(Box::new(AttachedSession {
                 session,
                 parent,
-                published,
                 turn: None,
-                failure: RecordFailure::None,
+                failure: None,
             })),
         }
     }
@@ -189,6 +160,7 @@ impl Recorder {
     }
 
     /// The session being written, once it exists.
+    #[cfg(test)]
     pub(crate) fn session_id(&self) -> Option<&str> {
         self.attached().map(|a| a.session.id())
     }
@@ -198,51 +170,44 @@ impl Recorder {
         self.attached().map(|a| &*a.session)
     }
 
-    /// Un-flushed assistant text accumulated in the active turn's current segment.
-    pub(crate) fn current_segment(&self) -> &str {
-        self.attached()
-            .and_then(|a| a.turn.as_ref())
-            .map_or("", |turn| turn.segment.as_str())
-    }
-
-    /// Entries written since the last call, in write order.
-    pub(crate) fn take_fresh(&mut self) -> Vec<super::Entry> {
-        let Some(attached) = self.attached_mut() else {
-            return Vec::new();
-        };
-        let fresh = attached.session.entries()[attached.published..].to_vec();
-        attached.published = attached.session.entries().len();
-        fresh
-    }
-
     /// `/clear`: the next turn starts a new session.
+    #[cfg(test)]
     pub(crate) fn reset(&mut self) {
         if !matches!(self.state, RecorderState::Disabled) {
-            self.state = RecorderState::Deferred {
-                failure: RecordFailure::None,
-            };
-        }
-    }
-
-    /// The first write failure, once. The screen shows it as an alert.
-    pub(crate) fn take_failure(&mut self) -> Option<String> {
-        match &mut self.state {
-            RecorderState::Disabled => None,
-            RecorderState::Deferred { failure } => failure.take_once(),
-            RecorderState::Attached(attached) => attached.failure.take_once(),
+            self.state = RecorderState::Deferred { failure: None };
         }
     }
 
     pub(crate) fn failure(&self) -> Option<&str> {
         match &self.state {
             RecorderState::Disabled => None,
-            RecorderState::Deferred { failure } => failure.message(),
-            RecorderState::Attached(attached) => attached.failure.message(),
+            RecorderState::Deferred { failure } => failure.as_deref(),
+            RecorderState::Attached(attached) => attached.failure.as_deref(),
         }
+    }
+
+    pub(crate) fn enabled(&self) -> bool {
+        !matches!(self.state, RecorderState::Disabled)
+    }
+
+    pub(crate) fn confirm(&mut self) -> Result<(), String> {
+        if let Some(problem) = self.failure() {
+            return Err(problem.to_owned());
+        }
+        let attached = self
+            .attached_mut()
+            .filter(|a| a.turn.is_some())
+            .ok_or_else(|| "no active recorded turn".to_owned())?;
+        attached.session.sync_data().map_err(|error| {
+            let message = error.to_string();
+            attached.failure = Some(message.clone());
+            message
+        })
     }
 
     /// The operator sent `prompt`: open the session when this is its first
     /// turn, then put the message on disk before the request goes out.
+    #[cfg(test)]
     pub(crate) fn begin_turn(
         &mut self,
         store: &Store,
@@ -250,11 +215,18 @@ impl Recorder {
         selection: &Selection,
         thinking: &str,
         prompt: &str,
+        mut settings: Value,
     ) {
         self.ensure_session(store, cwd, selection, thinking);
-        self.begin_turn_as(super::run_id(), prompt);
+        settings["origin"] = json!(self.origin);
+        settings["workdir"] = json!(cwd.display().to_string());
+        settings["gateway"] = json!(selection.gateway);
+        settings["model"] = json!(selection.model);
+        settings["thinking"] = json!(thinking);
+        self.begin_turn_as(super::run_id(), prompt, settings);
     }
 
+    #[cfg(test)]
     pub(crate) fn ensure_session(
         &mut self,
         store: &Store,
@@ -265,7 +237,7 @@ impl Recorder {
         let RecorderState::Deferred { failure } = &mut self.state else {
             return;
         };
-        if failure.is_failed() {
+        if failure.is_some() {
             return;
         }
         let header = super::new_header(
@@ -279,34 +251,48 @@ impl Recorder {
                 self.state = RecorderState::Attached(Box::new(AttachedSession {
                     session,
                     parent: None,
-                    published: 0,
                     turn: None,
-                    failure: RecordFailure::None,
+                    failure: None,
                 }));
             }
-            Err(err) => *failure = RecordFailure::Pending(err.to_string()),
+            Err(err) => *failure = Some(err.to_string()),
         }
     }
 
     /// Open a turn with a caller's run id on a session that already exists.
     /// Nothing is written when there is no session or recording stopped.
-    pub(crate) fn begin_turn_as(&mut self, run_id: String, prompt: &str) {
+    pub(crate) fn begin_turn_as(&mut self, run_id: String, prompt: &str, settings: Value) {
         let Some(attached) = self.attached_mut() else {
             return;
         };
-        if attached.failure.is_failed() {
+        if attached.failure.is_some() {
             return;
         }
-        attached.turn = Some(ActiveRecordTurn::new(
-            run_id,
-            super::sha256_hex(prompt.as_bytes()),
-        ));
-        attached.record(Kind::Message(StoredMessage {
-            role: Role::Operator,
-            text: prompt.to_string(),
-            tool: None,
-            presentation: None,
-        }));
+        if let Some(pending) = attached.session.pending_submission() {
+            attached.failure = Some(format!(
+                "run {} is unresolved. Inspect its effects before starting a new session",
+                pending.run_id
+            ));
+            return;
+        }
+        let prompt_sha256 = super::sha256_hex(prompt.as_bytes());
+        let submission = Submission {
+            run_id: run_id.clone(),
+            prompt_sha256: prompt_sha256.clone(),
+            settings,
+        };
+        match attached.session.submit_at(
+            attached.parent,
+            crate::util::rfc3339::now(),
+            submission,
+            prompt.to_owned(),
+        ) {
+            Ok(entries) => {
+                attached.parent = entries.last().map(|entry| entry.seq);
+                attached.turn = Some(ActiveRecordTurn::new(run_id, prompt_sha256));
+            }
+            Err(err) => attached.failure = Some(err.to_string()),
+        }
     }
 
     pub(crate) fn text(&mut self, delta: &str) {
@@ -325,7 +311,7 @@ impl Recorder {
         let Some(attached) = self.attached_mut() else {
             return;
         };
-        if attached.failure.is_failed() {
+        if attached.failure.is_some() {
             return;
         }
         loop {
@@ -353,10 +339,22 @@ impl Recorder {
                 delta
             };
             attached.record(Kind::TextCheckpoint { delta: next_delta });
-            if attached.failure.is_failed() {
+            if attached.failure.is_some() {
                 break;
             }
         }
+    }
+
+    pub(crate) fn provider_attempt(&mut self) -> Result<(), String> {
+        let attached = self.attached_mut().ok_or("no recorded session")?;
+        let turn = attached.turn.as_mut().ok_or("no recorded turn")?;
+        turn.attempts += 1;
+        let entry = Kind::ProviderAttempt {
+            run_id: turn.run_id.clone(),
+            attempt: turn.attempts,
+        };
+        attached.record(entry);
+        self.confirm()
     }
 
     pub(crate) fn command_started(&mut self, call_id: String) {
@@ -445,6 +443,7 @@ impl Recorder {
     }
 
     /// The turn completed.
+    #[cfg(test)]
     pub(crate) fn end_turn(&mut self) {
         self.close(
             Status::Ok,
@@ -453,6 +452,7 @@ impl Recorder {
     }
 
     /// The turn failed with an error of `kind`.
+    #[cfg(test)]
     pub(crate) fn fail_turn(&mut self, kind: &str, message: &str) {
         self.close(
             Status::Failed,
@@ -462,6 +462,7 @@ impl Recorder {
 
     /// The operator cancelled the turn. The partial reply, if any, is kept
     /// as an assistant message so the branch shows what was said.
+    #[cfg(test)]
     pub(crate) fn cancel_turn(&mut self) {
         self.close(
             Status::Cancelled,
@@ -469,8 +470,7 @@ impl Recorder {
         );
     }
 
-    /// The turn ended as `status` with a caller-built result object (the
-    /// server's result document without its text).
+    /// The turn ended with the exact document returned to the caller.
     pub(crate) fn finish_turn(&mut self, status: Status, result: serde_json::Value) {
         self.close(status, result);
     }
@@ -482,20 +482,23 @@ impl Recorder {
         let Some(open) = attached.turn.take() else {
             return;
         };
+        let mut entries = Vec::with_capacity(2);
         if !open.segment.is_empty() {
-            attached.record(Kind::Message(StoredMessage {
+            entries.push(Kind::Message(StoredMessage {
                 role: Role::Assistant,
                 text: open.segment,
                 tool: None,
                 presentation: None,
             }));
         }
-        attached.record(Kind::Turn(Turn {
+        entries.push(Kind::Turn(Turn {
             run_id: open.run_id,
             status,
             prompt_sha256: open.prompt_sha256,
             result,
         }));
+        attached.record_batch(entries);
+        attached.parent = attached.session.active_parent();
     }
 
     /// `/model`: recorded on the active path so a resume knows what to use.
@@ -558,6 +561,7 @@ mod tests {
                     format!("child_task:{}:{}", task.task_id, task.status.as_str())
                 }
                 Kind::TextCheckpoint { delta } => format!("checkpoint:{delta}"),
+                Kind::ProviderAttempt { attempt, .. } => format!("provider:{attempt}"),
                 Kind::CommandStarted { call_id } => format!("started:{call_id}"),
                 Kind::Unknown(value) => format!("unknown:{}", value["type"]),
             })
@@ -570,7 +574,14 @@ mod tests {
         let state = Directories::single_root(dir.join("state"));
         let store = crate::session::open_store(&state);
         let mut recorder = Recorder::new(true, Origin::Tui);
-        recorder.begin_turn(&store, &dir, &selection("m"), "off", "write");
+        recorder.begin_turn(
+            &store,
+            &dir,
+            &selection("m"),
+            "off",
+            "write",
+            serde_json::json!({}),
+        );
         let prefix = "x".repeat(CHECKPOINT_BYTES - 1);
         recorder.text(&format!("{prefix}界"));
         let id = recorder.session_id().unwrap().to_string();
@@ -597,8 +608,15 @@ mod tests {
 
         // Parent session completes Turn 1, starts Turn 2, records a detached
         // ChildTask mid-turn, then completes Turn 2 cleanly.
-        let mut recorder = Recorder::new(true, Origin::Serve);
-        recorder.begin_turn(&store, &dir, &selection("m"), "off", "parent 1");
+        let mut recorder = Recorder::new(true, Origin::Tui);
+        recorder.begin_turn(
+            &store,
+            &dir,
+            &selection("m"),
+            "off",
+            "parent 1",
+            serde_json::json!({}),
+        );
         recorder.text("parent reply 1");
         recorder.end_turn();
         let parent_id = recorder.session_id().unwrap().to_string();
@@ -619,7 +637,7 @@ mod tests {
         let _child_held = store.create(child_header).unwrap();
         drop(_child_held);
 
-        recorder.begin_turn_as("pr2".into(), "parent 2");
+        recorder.begin_turn_as("pr2".into(), "parent 2", serde_json::json!({}));
         recorder.child_task(crate::session::ChildTask {
             task_id: "t1".into(),
             label: "reviewer".into(),
@@ -679,7 +697,14 @@ mod tests {
         // Announcements before the first turn add nothing: the header says so.
         recorder.thinking_changed("low");
         assert!(recorder.session_id().is_none());
-        recorder.begin_turn(&store, &dir, &selection("m"), "low", "q1");
+        recorder.begin_turn(
+            &store,
+            &dir,
+            &selection("m"),
+            "low",
+            "q1",
+            serde_json::json!({}),
+        );
         recorder.text("read");
         recorder.text("ing");
         let call = ToolCall {
@@ -699,12 +724,26 @@ mod tests {
         recorder.text("done");
         recorder.end_turn();
         recorder.model_changed(&selection("m2"));
-        recorder.begin_turn(&store, &dir, &selection("m2"), "low", "q2");
+        recorder.begin_turn(
+            &store,
+            &dir,
+            &selection("m2"),
+            "low",
+            "q2",
+            serde_json::json!({}),
+        );
         recorder.fail_turn("transport", "down");
-        recorder.begin_turn(&store, &dir, &selection("m2"), "low", "q3");
+        recorder.begin_turn(
+            &store,
+            &dir,
+            &selection("m2"),
+            "low",
+            "q3",
+            serde_json::json!({}),
+        );
         recorder.text("half");
         recorder.cancel_turn();
-        assert!(recorder.take_failure().is_none());
+        assert!(recorder.failure().is_none());
 
         let id = recorder.session_id().unwrap().to_string();
         let session = store.open(&id).unwrap();
@@ -734,8 +773,8 @@ mod tests {
         assert_eq!(session.entries()[5].parent, Some(5));
         assert_eq!(
             session.entries()[8].parent,
-            Some(8),
-            "the next turn follows the last entry written"
+            Some(5),
+            "the next turn skips the failed branch"
         );
         assert_eq!(session.active_parent(), Some(5));
         assert_eq!(
@@ -745,18 +784,25 @@ mod tests {
         );
 
         recorder.reset();
-        recorder.begin_turn(&store, &dir, &selection("m2"), "off", "fresh");
+        recorder.begin_turn(
+            &store,
+            &dir,
+            &selection("m2"),
+            "off",
+            "fresh",
+            serde_json::json!({}),
+        );
         recorder.end_turn();
         assert_ne!(recorder.session_id(), Some(id.as_str()), "a new session");
         assert_eq!(store.list().unwrap().0.len(), 2);
 
         let mut off = Recorder::new(false, Origin::Tui);
-        off.begin_turn(&store, &dir, &selection("m"), "off", "never");
+        off.begin_turn(&store, &dir, &selection("m"), "off", "never", json!({}));
         off.end_turn();
         assert_eq!(store.list().unwrap().0.len(), 2);
 
-        let mut resumed = Recorder::resumed(store.hold(&id).unwrap(), Origin::Tui);
-        resumed.begin_turn(&store, &dir, &selection("m2"), "low", "q4");
+        let mut resumed = Recorder::resumed(store.hold(&id).unwrap());
+        resumed.begin_turn(&store, &dir, &selection("m2"), "low", "q4", json!({}));
         resumed.end_turn();
         let session = store.open(&id).unwrap();
         assert_eq!(

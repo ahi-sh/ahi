@@ -1,6 +1,6 @@
 //! Conversation screen shown after the model picker.
 //!
-//! Registered gateways stream real model responses through `HttpBackend`.
+//! The runtime owns turn execution and session recording.
 //!
 //! Terminal drawing stays in this module. Key codes are translated by
 //! `key_binding` before the screen applies them.
@@ -26,7 +26,7 @@ mod status;
 pub(crate) mod thinking;
 pub(crate) mod transcript;
 mod usage;
-mod worker_view;
+use crate::agent::runtime::{ChatSession, Runtime};
 
 use std::collections::VecDeque;
 use std::path::Path;
@@ -47,9 +47,7 @@ use ratatui_core::layout::{Alignment, Constraint, Direction, Layout, Position, R
 use ratatui_core::style::{Color, Modifier, Style};
 use ratatui_core::text::{Line, Text};
 
-use backend::{
-    parse_selection, ChatRequest, CompletionBackend, HttpBackend, ResponseEvent, Selection,
-};
+use backend::{parse_selection, ChatRequest, CompletionBackend, ResponseEvent, Selection};
 use command::ParsedCommand;
 use input::InputEditor;
 use key_binding::KeyAction;
@@ -140,23 +138,13 @@ struct ChatScreen {
     click_origin: Option<(u16, u16)>,
     /// OSC 7501 reports for the multiplexer that holds this terminal.
     status: crate::osc7501::Reporter,
-    /// The session this chat is recorded into.
-    recorder: session::recorder::Recorder,
+    runtime: Option<Runtime>,
+    task_updates: Option<Receiver<session::ChildTask>>,
     /// `--tools <file>`, when given, for showing skill policy; otherwise the
     /// working directory's `ahi.tools.yaml`.
     actions_file: Option<std::path::PathBuf>,
-    /// Handle into `ServiceBackend` for live child-task updates and `/worker` commands.
-    service_hooks: Option<backend::service::ServiceHooks>,
     /// Row index of each durable `ChildTask` card currently shown in `messages`, by `task_id`.
     task_rows: std::collections::HashMap<String, usize>,
-    /// Optional Rex server/session target for `/worker open` and opt-in auto-open.
-    rex_target: Option<crate::terminal_host::Target>,
-    /// Whether newly running workers auto-open an unfocused Rex TUI block.
-    rex_auto_open: bool,
-    /// Task IDs already auto-opened (or loaded on resume) so each auto-opens at most once.
-    auto_opened_tasks: std::collections::HashSet<String>,
-    /// In-flight background Rex open operations drained non-blockingly in `poll_backend`.
-    worker_open_notices: Vec<Receiver<std::result::Result<String, String>>>,
 }
 
 /// Clipboard write statechart: replaces 4 flat fields (`copy_receiver`,
@@ -601,47 +589,14 @@ impl ChatScreen {
 
     fn finish_session(&mut self, backend: &dyn CompletionBackend) -> Option<String> {
         self.status.clear();
-        backend
-            .session_id()
-            .or_else(|| self.recorder.session_id())
-            .map(str::to_owned)
+        backend.session_id().map(str::to_owned)
     }
 
-    #[cfg(test)]
-    fn load(state_dir: &Directories, selection: &str) -> Self {
-        Self::load_recording(
-            state_dir,
-            selection,
-            session::recorder::Recorder::new(true, crate::agent::Origin::Tui),
-        )
-    }
-
-    /// A screen over an existing session: its model and thinking level, its
-    /// conversation on the active path, and new turns appended under its
-    /// last success.
-    fn load_resumed(state_dir: &Directories, stored: session::HeldSession) -> Self {
+    fn load_resumed(state_dir: &Directories, stored: &session::ReadSession) -> Self {
         let settings = stored.settings();
-        let mut messages = session::display_messages(&stored);
-        if let Some(partial) = stored.partial_notice() {
-            messages.push(ChatMessage::new(TranscriptRole::Notice, partial));
-        }
-        let id = stored.id().to_string();
-        let screen = Self::load_recording(
+        let screen = Self::load(
             state_dir,
             &format!("{}/{}", settings.gateway, settings.model),
-            session::recorder::Recorder::resumed(stored, crate::agent::Origin::Tui),
-        );
-        Self::resumed_from(screen, &settings, messages, &id)
-    }
-
-    /// The same screen when the service records: the session is read for
-    /// its settings and messages and not written by this process.
-    fn load_resumed_reading(state_dir: &Directories, stored: &session::ReadSession) -> Self {
-        let settings = stored.settings();
-        let screen = Self::load_recording(
-            state_dir,
-            &format!("{}/{}", settings.gateway, settings.model),
-            session::recorder::Recorder::new(false, crate::agent::Origin::Tui),
         );
         let mut messages = session::display_messages(stored);
         if let Some(partial) = stored.partial_notice() {
@@ -650,165 +605,6 @@ impl ChatScreen {
         let mut screen = Self::resumed_from(screen, &settings, messages, stored.id());
         screen.index_resumed_tasks(stored, u64::MAX);
         screen
-    }
-
-    /// `ahi tui --session <id>` attaching to an active turn on `ahi serve`.
-    /// Slices `stored` strictly at `(active_parent, snapshot_tip)` so entries
-    /// written after `subscribe_attach` arrive exclusively over the live event
-    /// stream with zero duplication.
-    fn load_resumed_attaching(
-        state_dir: &Directories,
-        stored: &session::ReadSession,
-        run_id: &str,
-        snapshot_tip: u64,
-        active_parent: Option<u64>,
-    ) -> (Self, Vec<session::Entry>) {
-        let settings = stored.settings();
-        let mut screen = Self::load_recording(
-            state_dir,
-            &format!("{}/{}", settings.gateway, settings.model),
-            session::recorder::Recorder::new(false, crate::agent::Origin::Tui),
-        );
-        let path = stored.path_to_root(active_parent);
-        let mut active = path.iter().map(|entry| entry.seq).peekable();
-        let mut latest_task_seq: std::collections::HashMap<&str, u64> =
-            std::collections::HashMap::new();
-        for entry in stored.entries().iter().filter(|e| e.seq <= snapshot_tip) {
-            if let session::Kind::ChildTask(task) = &entry.kind {
-                latest_task_seq.insert(task.task_id.as_str(), entry.seq);
-            }
-        }
-        let completed_messages: Vec<ChatMessage> = stored
-            .entries()
-            .iter()
-            .filter(|entry| entry.seq <= snapshot_tip)
-            .filter_map(|entry| {
-                if active.next_if_eq(&entry.seq).is_some() {
-                    match &entry.kind {
-                        session::Kind::Message(m) => Some(session::stored_to_chat(m, None)),
-                        session::Kind::ModelChange { gateway, model } => {
-                            Some(ChatMessage::model_change(gateway, model))
-                        }
-                        session::Kind::ChildTask(task)
-                            if latest_task_seq.get(task.task_id.as_str()) == Some(&entry.seq) =>
-                        {
-                            Some(ChatMessage::new(
-                                TranscriptRole::Notice,
-                                session::format_child_task(task),
-                            ))
-                        }
-                        _ => None,
-                    }
-                } else {
-                    match &entry.kind {
-                        session::Kind::ModelChange { gateway, model } => {
-                            Some(ChatMessage::model_change(gateway, model))
-                        }
-                        session::Kind::ChildTask(task)
-                            if latest_task_seq.get(task.task_id.as_str()) == Some(&entry.seq) =>
-                        {
-                            Some(ChatMessage::new(
-                                TranscriptRole::Notice,
-                                session::format_child_task(task),
-                            ))
-                        }
-                        _ => None,
-                    }
-                }
-            })
-            .collect();
-        let branch_tip = stored
-            .entries()
-            .iter()
-            .rev()
-            .find(|entry| {
-                entry.seq <= snapshot_tip && !matches!(entry.kind, session::Kind::ChildTask(_))
-            })
-            .map(|entry| entry.seq);
-        let in_flight: Vec<session::Entry> =
-            if branch_tip.is_some_and(|tip| tip > active_parent.unwrap_or(0)) {
-                stored
-                    .path_to_root(branch_tip)
-                    .into_iter()
-                    .filter(|entry| entry.seq > active_parent.unwrap_or(0))
-                    .filter(|entry| {
-                        !matches!(
-                            entry.kind,
-                            session::Kind::TextCheckpoint { .. }
-                                | session::Kind::Turn(_)
-                                | session::Kind::ChildTask(_)
-                        )
-                    })
-                    .cloned()
-                    .collect()
-            } else {
-                Vec::new()
-            };
-        if let Some(level) = thinking::ThinkingLevel::parse(&settings.thinking) {
-            screen.thinking = level;
-        }
-        let count = completed_messages
-            .iter()
-            .filter(|m| !m.role.is_notice())
-            .count();
-        screen.messages.extend(completed_messages);
-        screen.index_resumed_tasks(stored, snapshot_tip);
-        screen.dirty = transcript::render::Dirty::From(0);
-        screen.push_notice(format!(
-            "resumed session {}: {count} message{} on its active path; attached to running turn {run_id}",
-            stored.id(),
-            if count == 1 { "" } else { "s" }
-        ));
-        (screen, in_flight)
-    }
-
-    /// Populate an attached turn's already-persisted entries (`<= snapshot_tip`)
-    /// after the startup header and begin following `receiver`.
-    fn apply_attached_turn(
-        &mut self,
-        entries: Vec<session::Entry>,
-        receiver: Receiver<ResponseEvent>,
-    ) {
-        let mut phase = TurnPhase::Waiting;
-        for entry in entries {
-            match entry.kind {
-                session::Kind::CommandStarted { call_id } => {
-                    let row = self.messages.len();
-                    self.push_notice("Running command …".into());
-                    phase = TurnPhase::RunningCommand {
-                        call_id,
-                        row,
-                        prefix: Vec::new(),
-                    };
-                }
-                session::Kind::Message(stored) => {
-                    let replace = match (&phase, &stored.tool) {
-                        (
-                            TurnPhase::RunningCommand { call_id, row, .. },
-                            Some(session::StoredToolPayload::Result {
-                                call_id: result_id, ..
-                            }),
-                        ) if call_id == result_id => Some(*row),
-                        _ => None,
-                    };
-                    let message = session::stored_to_chat(&stored, None);
-                    if let Some(row) = replace.filter(|row| self.is_live_command_row(*row)) {
-                        self.messages[row] = message;
-                        self.mark_dirty(row);
-                        phase = TurnPhase::Waiting;
-                    } else {
-                        self.push_message(message);
-                    }
-                }
-                _ => {}
-            }
-        }
-        self.turn = TurnState::Active(Box::new(ActiveTurn {
-            receiver: Some(receiver),
-            started: Some(Instant::now()),
-            phase,
-        }));
-        self.report_status(crate::osc7501::State::Working, "attached");
     }
 
     /// Record row positions of folded `ChildTask` notices loaded on resume so
@@ -830,7 +626,6 @@ impl ChatScreen {
                         .rposition(|m| m.role == TranscriptRole::Notice && m.text == expected)
                     {
                         self.task_rows.insert(task.task_id.clone(), idx);
-                        self.auto_opened_tasks.insert(task.task_id.clone());
                     }
                 }
             }
@@ -841,17 +636,7 @@ impl ChatScreen {
     fn upsert_child_task(&mut self, task: &session::ChildTask) {
         let mut text = session::format_child_task(task);
         if !task.status.is_terminal() {
-            if self.rex_target.is_some() {
-                text.push_str(&format!(
-                    " · open: /worker open {} · cancel: /worker cancel {}",
-                    task.task_id, task.task_id
-                ));
-            } else {
-                text.push_str(&format!(
-                    " · open: ahi tui --session {} · cancel: /worker cancel {}",
-                    task.child_session, task.task_id
-                ));
-            }
+            text.push_str(&format!(" · cancel: /worker cancel {}", task.task_id));
         }
         let updated_existing = if let Some(&row) = self.task_rows.get(&task.task_id) {
             if self
@@ -873,53 +658,6 @@ impl ChatScreen {
             self.push_notice(text);
             self.task_rows.insert(task.task_id.clone(), row);
         }
-        if self.rex_auto_open
-            && self.rex_target.is_some()
-            && task.status == session::ChildTaskStatus::Running
-            && self.auto_opened_tasks.insert(task.task_id.clone())
-        {
-            self.launch_worker_in_rex(&task.label, &task.child_session);
-        }
-    }
-
-    /// Spawn a background thread to open `child_session` in an unfocused Rex
-    /// TUI block so Rex CLI calls never stall the screen thread.
-    fn launch_worker_in_rex(&mut self, label: &str, child_session: &str) {
-        let Some(target) = self.rex_target.clone() else {
-            self.push_notice(format!(
-                "no Rex target configured (set AHI_REX_SERVER / AHI_REX_SESSION or run inside Rex); open manually: ahi tui --session {child_session}"
-            ));
-            return;
-        };
-        let ahi_exe = match worker_view::current_ahi_exe() {
-            Ok(exe) => exe,
-            Err(err) => {
-                self.push_alert(err);
-                return;
-            }
-        };
-        let cwd = self.workspace_root.clone();
-        let socket = self.service_hooks.as_ref().and_then(|h| h.socket());
-        let label = label.to_string();
-        let child_session = child_session.to_string();
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let outcome = worker_view::open_in_rex(
-                target,
-                &ahi_exe,
-                &cwd,
-                &child_session,
-                socket.as_deref(),
-            )
-            .map(|handle| worker_view::format_opened(&label, &handle))
-            .map_err(|err| {
-                format!(
-                    "could not open worker [{label}] in Rex: {err}; open manually: ahi tui --session {child_session}"
-                )
-            });
-            let _ = tx.send(outcome);
-        });
-        self.worker_open_notices.push(rx);
     }
 
     fn resumed_from(
@@ -941,15 +679,12 @@ impl ChatScreen {
         screen
     }
 
-    fn load_recording(
-        state_dir: &Directories,
-        selection: &str,
-        recorder: session::recorder::Recorder,
-    ) -> Self {
+    fn load(state_dir: &Directories, selection: &str) -> Self {
         let (thinking, notice) = thinking::read(state_dir);
         let mut screen = Self {
             modes: mode::Modes::default(),
-            recorder,
+            runtime: None,
+            task_updates: None,
             actions_file: None,
             preferences: preferences::read(state_dir),
             appearance: appearance::Appearance::DEFAULT,
@@ -989,12 +724,7 @@ impl ChatScreen {
             prompt_queue_held: false,
             queue_view: None,
             next_queue_id: 0,
-            service_hooks: None,
             task_rows: std::collections::HashMap::new(),
-            rex_target: worker_view::rex_target_from_env(),
-            rex_auto_open: worker_view::auto_open_from_env(),
-            auto_opened_tasks: std::collections::HashSet::new(),
-            worker_open_notices: Vec::new(),
         };
         screen.refresh_location();
         if let Some(notice) = notice {
@@ -1153,14 +883,7 @@ impl ChatScreen {
             self.push_alert(format!("Model switch not confirmed: {problem}"));
             return;
         }
-        self.recorder.ensure_session(
-            &session::open_store(&self.state_dir),
-            &self.workspace_root,
-            &self.selection,
-            self.thinking.as_str(),
-        );
         self.set_selection(chosen);
-        self.surface_recording_failure();
     }
 
     fn set_selection(&mut self, selection: &str) {
@@ -1168,7 +891,6 @@ impl ChatScreen {
         if selection != self.selection {
             self.meters.context_tokens = None;
             self.meters.context_window = None;
-            self.recorder.model_changed(&selection);
             self.push_message(ChatMessage::model_change(
                 &selection.gateway,
                 &selection.model,
@@ -1192,13 +914,6 @@ impl ChatScreen {
             }
         }
         self.selection = selection;
-    }
-
-    /// Show the recorder's first failure, once, where the operator sees it.
-    fn surface_recording_failure(&mut self) {
-        if let Some(problem) = self.recorder.take_failure() {
-            self.push_alert(format!("session not recorded from here on: {problem}"));
-        }
     }
 
     #[cfg(test)]
@@ -1566,7 +1281,7 @@ impl ChatScreen {
             KeyAction::CycleThinkingLevel => {
                 self.thinking = self.thinking.next();
                 thinking::write(&self.state_dir, self.thinking)?;
-                self.recorder.thinking_changed(self.thinking.as_str());
+                self.save_thinking(backend);
                 Ok(ScreenAction::Continue)
             }
             KeyAction::JumpToTop => {
@@ -1661,7 +1376,6 @@ impl ChatScreen {
 
     /// Per-frame work that is not driven by an event.
     fn tick(&mut self) -> bool {
-        self.recorder.checkpoint();
         if self.text_selection.edge(self.transcript_area).is_none() {
             self.auto_scroll_at = None;
             return false;
@@ -1865,28 +1579,14 @@ impl ChatScreen {
                 }
             }
         }
-        if let Some(hooks) = self.service_hooks.clone() {
-            for task in hooks.drain_task_updates() {
-                self.upsert_child_task(&task);
-                changed = true;
-            }
+        while let Some(task) = self
+            .task_updates
+            .as_ref()
+            .and_then(|updates| updates.try_recv().ok())
+        {
+            self.upsert_child_task(&task);
+            changed = true;
         }
-        let mut still_pending = Vec::new();
-        for rx in std::mem::take(&mut self.worker_open_notices) {
-            match rx.try_recv() {
-                Ok(Ok(notice)) => {
-                    self.push_notice(notice);
-                    changed = true;
-                }
-                Ok(Err(error)) => {
-                    self.push_alert(error);
-                    changed = true;
-                }
-                Err(TryRecvError::Empty) => still_pending.push(rx),
-                Err(TryRecvError::Disconnected) => {}
-            }
-        }
-        self.worker_open_notices = still_pending;
         changed | self.poll_location()
     }
 
@@ -1904,7 +1604,7 @@ impl ChatScreen {
         if self.prompt_queue_held || self.resend_available {
             return;
         }
-        match self.admit_prompt() {
+        match self.admit_prompt(backend) {
             Ok(true) => {}
             result => {
                 self.prompt_queue_held = true;
@@ -2162,7 +1862,23 @@ impl ChatScreen {
         self.dismiss_input_menus();
     }
 
-    fn admit_prompt(&mut self) -> Result<bool> {
+    fn save_thinking(&mut self, backend: &dyn CompletionBackend) {
+        if !self.turn.is_active() {
+            if let (Some(runtime), Some(id)) = (&self.runtime, backend.session_id()) {
+                if let Err(error) = runtime.settings(id, None, Some(self.thinking.as_str())) {
+                    self.push_alert(error.message);
+                }
+            }
+        }
+    }
+
+    fn admit_prompt(&mut self, backend: &dyn CompletionBackend) -> Result<bool> {
+        if let (Some(runtime), Some(id)) = (&self.runtime, backend.session_id()) {
+            if let Err(error) = runtime.check_chat(id) {
+                self.push_alert(error.message);
+                return Ok(false);
+            }
+        }
         if !self.modes.has_policy
             && self.modes.selected != crate::tool_policy::ExecutionMode::Policy
             && crate::tool_policy::workspace_file(&self.workspace_root)
@@ -2180,12 +1896,6 @@ impl ChatScreen {
             self.push_alert("Workspace policy is missing; restore it or reopen chat to review workspace trust. Draft kept.".into());
             return Ok(false);
         }
-        if self.recorder.over_budget() {
-            self.push_alert(
-                "Session budget reached; queue paused. /clear starts a new session.".into(),
-            );
-            return Ok(false);
-        }
         Ok(true)
     }
 
@@ -2199,7 +1909,7 @@ impl ChatScreen {
             self.remember_input();
             return self.dispatch_command(text.trim(), backend);
         }
-        if !self.input.contents().trim_start().starts_with('/') && !self.admit_prompt()? {
+        if !self.input.contents().trim_start().starts_with('/') && !self.admit_prompt(backend)? {
             return Ok(ScreenAction::Continue);
         }
         // While a turn is active, a plain prompt joins the FIFO queue and runs
@@ -2246,48 +1956,26 @@ impl ChatScreen {
         Ok(ScreenAction::Continue)
     }
 
-    /// Start a turn from the transcript as it stands. Screen-only rows stay
-    /// behind.
     fn send_transcript(&mut self, backend: &mut dyn CompletionBackend) {
         self.resend_available = false;
         self.refresh_location();
-        // The operator's line is on disk before the request goes out. A
-        // resend after a transport failure is the same turn again.
-        let prompt = self
-            .messages
-            .iter()
-            .rev()
-            .find(|message| !message.role.is_notice())
-            .filter(|message| message.role == TranscriptRole::Operator)
-            .map(|message| message.text.clone());
-        if let Some(prompt) = &prompt {
-            self.recorder.begin_turn(
-                &session::open_store(&self.state_dir),
-                &self.workspace_root,
-                &self.selection,
-                self.thinking.as_str(),
-                prompt,
-            );
-            self.surface_recording_failure();
-        }
         self.modes.active = Some(self.modes.selected.clone());
         let request = ChatRequest {
             mode: self.modes.selected.clone(),
-            // A retry whose history already contains tool results replays that
-            // exchange, rather than recording the explicit loads a second time.
-            skills: if prompt.is_some() {
-                self.turn_skills.clone()
-            } else {
-                Vec::new()
-            },
+            skills: self.turn_skills.clone(),
             selection: self.selection.clone(),
             thinking: self.thinking,
-            messages: self
-                .messages
-                .iter()
-                .filter(|message| !message.role.is_notice())
-                .cloned()
-                .collect(),
+            messages: {
+                let history = self
+                    .messages
+                    .iter()
+                    .filter(|message| !message.role.is_notice());
+                if self.runtime.is_some() && backend.session_id().is_some() {
+                    history.rev().take(1).cloned().collect()
+                } else {
+                    history.cloned().collect()
+                }
+            },
         };
         self.meters.context_tokens = None;
         self.meters.context_window = None;
@@ -2351,6 +2039,9 @@ impl ChatScreen {
             }
             ParsedCommand::RevokeTrust => {
                 mode::remember(&self.state_dir.state, &self.workspace_root, false)?;
+                if let Some(runtime) = &self.runtime {
+                    runtime.revoke_trust();
+                }
                 self.modes.trusted = false;
                 self.modes.selected = crate::tool_policy::ExecutionMode::ReadOnly;
                 self.push_notice(
@@ -2368,15 +2059,12 @@ impl ChatScreen {
                 // transcript must never leave a worker streaming into it.
                 if self.turn.is_active() {
                     backend.cancel();
-                    self.recorder.cancel_turn();
                 }
-                self.recorder.reset();
                 self.input_history = Default::default();
                 self.input.clear();
                 backend.reset();
                 self.messages.clear();
                 self.task_rows.clear();
-                self.auto_opened_tasks.clear();
                 self.dirty = transcript::render::Dirty::From(0);
                 self.text_selection.clear();
                 self.meters.clear_counts();
@@ -2463,7 +2151,7 @@ impl ChatScreen {
             ParsedCommand::SetThinking(level) => {
                 self.thinking = level;
                 thinking::write(&self.state_dir, level)?;
-                self.recorder.thinking_changed(level.as_str());
+                self.save_thinking(backend);
                 Ok(ScreenAction::Continue)
             }
             ParsedCommand::UnknownThinkingLevel { level } => {
@@ -2471,13 +2159,11 @@ impl ChatScreen {
                 Ok(ScreenAction::Continue)
             }
             ParsedCommand::ListWorkers => {
-                let Some(hooks) = &self.service_hooks else {
-                    self.push_notice(
-                        "worker tasks require the session service (`ahi serve`)".into(),
-                    );
+                let (Some(runtime), Some(id)) = (&self.runtime, backend.session_id()) else {
+                    self.push_notice("No recorded session for worker tasks.".into());
                     return Ok(ScreenAction::Continue);
                 };
-                match hooks.list_tasks() {
+                match runtime.tasks(id).map_err(|e| e.message) {
                     Ok(tasks) if tasks.is_empty() => {
                         self.push_notice("no worker tasks in this session".into());
                     }
@@ -2486,7 +2172,7 @@ impl ChatScreen {
                             .iter()
                             .map(|t| {
                                 format!(
-                                    "• {} ({}) — ahi tui --session {}",
+                                    "• {} ({}) — ahi session show {}",
                                     session::format_child_task(t),
                                     t.task_id,
                                     t.child_session
@@ -2500,13 +2186,11 @@ impl ChatScreen {
                 Ok(ScreenAction::Continue)
             }
             ParsedCommand::CancelWorker(selector) => {
-                let Some(hooks) = &self.service_hooks else {
-                    self.push_notice(
-                        "worker tasks require the session service (`ahi serve`)".into(),
-                    );
+                let (Some(runtime), Some(id)) = (&self.runtime, backend.session_id()) else {
+                    self.push_notice("No recorded session for worker tasks.".into());
                     return Ok(ScreenAction::Continue);
                 };
-                match hooks.cancel_task(&selector) {
+                match runtime.cancel_task(id, &selector).map_err(|e| e.message) {
                     Ok(reply) => {
                         let status = reply["status"].as_str().unwrap_or("cancel_requested");
                         let task_id = reply["task_id"].as_str().unwrap_or(&selector);
@@ -2520,43 +2204,6 @@ impl ChatScreen {
                     }
                     Err(err) => self.push_alert(err),
                 }
-                Ok(ScreenAction::Continue)
-            }
-            ParsedCommand::OpenWorker(selector) => {
-                let Some(hooks) = &self.service_hooks else {
-                    self.push_notice(
-                        "worker tasks require the session service (`ahi serve`)".into(),
-                    );
-                    return Ok(ScreenAction::Continue);
-                };
-                match hooks.list_tasks() {
-                    Ok(tasks) => match worker_view::select_task(&tasks, &selector) {
-                        Some(task) => {
-                            let label = task.label.clone();
-                            let child_session = task.child_session.clone();
-                            self.launch_worker_in_rex(&label, &child_session);
-                        }
-                        None => {
-                            self.push_alert(format!("no worker task `{selector}` in this session"));
-                        }
-                    },
-                    Err(err) => self.push_alert(err),
-                }
-                Ok(ScreenAction::Continue)
-            }
-            ParsedCommand::WorkerAutoOpen(choice) => {
-                if let Some(enabled) = choice {
-                    self.rex_auto_open = enabled;
-                }
-                let state_label = if self.rex_auto_open { "on" } else { "off" };
-                let target_note = if self.rex_target.is_some() {
-                    "Rex target configured"
-                } else {
-                    "no Rex target configured; set AHI_REX_SERVER / AHI_REX_SESSION or run inside Rex"
-                };
-                self.push_notice(format!(
-                    "worker Rex auto-open: {state_label} ({target_note})"
-                ));
                 Ok(ScreenAction::Continue)
             }
             ParsedCommand::Unknown { name } => {
@@ -2596,7 +2243,6 @@ impl ChatScreen {
                 false
             }
             ResponseEvent::TextDelta(text) => {
-                self.recorder.text(&text);
                 let index = self.streaming_message();
                 self.messages[index].text.push_str(&text);
                 if self.expanded_tools {
@@ -2612,7 +2258,6 @@ impl ChatScreen {
                 // The calls end the assistant message that requested them and
                 // are replayed with their results on later requests. They are
                 // on disk before any of them runs.
-                self.recorder.calls(&calls, native.as_ref());
                 let index = self.streaming_message();
                 let names: Vec<&str> = calls.iter().map(|call| call.name.as_str()).collect();
                 self.report_status(crate::osc7501::State::Working, &names.join(", "));
@@ -2623,6 +2268,12 @@ impl ChatScreen {
                         active.clear_phase();
                     }
                 }
+                false
+            }
+            ResponseEvent::ProviderAttempt(reply) | ResponseEvent::ConfirmRecording(reply) => {
+                reply.send(Err(
+                    "recording confirmations require the local runtime".into()
+                ));
                 false
             }
             ResponseEvent::ToolApprovalRequested(request) => {
@@ -2664,7 +2315,6 @@ impl ChatScreen {
                     row: index,
                     prefix: Vec::new(),
                 };
-                self.recorder.command_started(call_id);
                 self.report_status(crate::osc7501::State::Working, "running command");
                 false
             }
@@ -2711,7 +2361,7 @@ impl ChatScreen {
                 exit_code,
                 detail,
                 elapsed,
-                record,
+                record: _,
             } => {
                 let replace = self
                     .turn
@@ -2720,17 +2370,6 @@ impl ChatScreen {
                     .filter(|(id, _, _)| id == &call_id)
                     .map(|(_, row, _)| row);
                 let presentation = ahi_durable::ToolPresentation::new(detail, elapsed);
-                self.recorder.tool_result(
-                    &call_id,
-                    &tool,
-                    &output,
-                    &content,
-                    exit_code,
-                    presentation.clone(),
-                );
-                if let Some(record) = record.as_deref() {
-                    self.recorder.skill_load(record);
-                }
                 let mut message = ChatMessage::new(TranscriptRole::Tool { exit_code }, output);
                 message.tool = Some(ToolPayload::Result {
                     call_id,
@@ -2761,21 +2400,20 @@ impl ChatScreen {
                 if let Some(active) = self.turn.active_mut() {
                     let _ = active.take_approval();
                 }
-                self.recorder.end_turn();
-                self.report_status(crate::osc7501::State::Done, &answer_owned);
-                // Diagnose the current completed reply only. Quoted markup is
-                // never authority to dispatch a call, infer a denial or retry.
-                if answer_owned.trim_start().starts_with("<tool_call>")
-                    && !self
-                        .messages
-                        .iter()
-                        .rev()
-                        .take_while(|m| m.role != TranscriptRole::Operator)
-                        .any(|m| m.tool.is_some())
                 {
-                    self.push_notice(TOOL_MARKUP_NOTICE.into());
+                    self.report_status(crate::osc7501::State::Done, &answer_owned);
+                    if answer_owned.trim_start().starts_with("<tool_call>")
+                        && !self
+                            .messages
+                            .iter()
+                            .rev()
+                            .take_while(|m| m.role != TranscriptRole::Operator)
+                            .any(|m| m.tool.is_some())
+                    {
+                        self.push_notice(TOOL_MARKUP_NOTICE.into());
+                    }
+                    self.push_turn_footer("done in");
                 }
-                self.push_turn_footer("done in");
                 true
             }
             ResponseEvent::Failed { message, kind } => {
@@ -2786,11 +2424,6 @@ impl ChatScreen {
                 // A failed turn must not fire the next queued prompt: the
                 // failure may be ambiguous and the effects unverified.
                 self.prompt_queue_held = true;
-                self.recorder
-                    .fail_turn(&format!("{kind:?}").to_ascii_lowercase(), &message);
-                // A service turn takes a new operator prompt, not an in-flight
-                // tool continuation. Never turn a failed continuation into a
-                // fresh prompt that could repeat the preceding side effects.
                 let tail = self
                     .messages
                     .iter()
@@ -2821,7 +2454,6 @@ impl ChatScreen {
         if finished {
             self.turn = TurnState::Idle;
         }
-        self.surface_recording_failure();
         if finished {
             self.modes.active = None;
         }
@@ -2863,40 +2495,30 @@ impl ChatScreen {
             let _ = active.take_approval();
             active.receiver.take()
         });
-        if backend.session_id().is_none() {
-            // The standalone recorder owns this turn. Give a running command
-            // time to stop and record its result; never hang on a silent SSE read.
-            let deadline = Instant::now() + crate::service::CANCEL_GRACE;
-            if let Some(receiver) = receiver {
-                while Instant::now() < deadline {
-                    match receiver.recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                    {
-                        Ok(ResponseEvent::Completed) => {
-                            self.recorder.end_turn();
-                            break;
+        if let Some(receiver) = receiver {
+            let deadline = Instant::now() + crate::agent::runtime::GRACE;
+            loop {
+                match receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                    Ok(ResponseEvent::Completed) => break,
+                    Ok(ResponseEvent::Failed { message, .. }) => {
+                        if message.starts_with("Session recording failed") {
+                            return Err(Error::new(message));
                         }
-                        Ok(ResponseEvent::Failed { .. }) | Err(_) => break,
-                        Ok(ResponseEvent::ToolApprovalRequested(_)) => {}
-                        Ok(event) => {
-                            self.apply_event(event);
-                        }
+                        break;
                     }
+                    Ok(ResponseEvent::ToolApprovalRequested(_)) => {}
+                    Ok(event) => {
+                        self.apply_event(event);
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(_) => return Err(Error::new("turn did not settle before exit")),
                 }
-            }
-            self.recorder.cancel_turn();
-            if let Some(err) = self.recorder.failure() {
-                return Err(Error::new(err));
             }
         }
         self.turn = TurnState::Idle;
         Ok(())
     }
 
-    /// Esc during a response. The partial reply stays in the transcript and
-    /// is sent with the next message, as other harnesses do; an assistant
-    /// message that never received text is removed so no provider sees an
-    /// empty turn. The receiver is dropped at once: the worker stops at its
-    /// next read, request, or tool round and closes the connection.
     fn is_live_command_row(&self, index: usize) -> bool {
         self.messages.get(index).is_some_and(|row| {
             row.role == TranscriptRole::Notice
@@ -2924,7 +2546,6 @@ impl ChatScreen {
         self.prompt_queue_held = true;
         self.interrupt_command();
         backend.cancel();
-        self.recorder.cancel_turn();
         self.modes.active = None;
         // Drops receiver, active phase, and start time atomically.
         let streaming_reply = self
@@ -3004,23 +2625,11 @@ impl ChatScreen {
 /// Run the chat screen until the operator exits or asks for the model picker.
 /// `actions` is the operator's explicit policy file, used for every turn in
 /// place of the working directory's `ahi.tools.yaml`.
-/// How the screen runs its turns.
-pub(crate) enum Engine {
-    /// The engine in this process, recording the session itself (unless
-    /// `record` is false for `--no-history`).
-    Standalone { record: bool },
-    /// The session service, which records; the screen is a client.
-    Service(crate::service::client::Client),
-}
-
-/// Run the chat screen until the operator exits or asks for the model picker.
-/// `actions` is the operator's explicit policy file, used for every turn in
-/// place of the working directory's `ahi.tools.yaml`.
 pub(crate) fn interact(
     state_dir: &Directories,
     selection: &str,
     actions: Option<&Path>,
-    engine: Engine,
+    record: bool,
     appearance: appearance::Appearance,
     reopen_picker: impl FnMut(
         PickerView,
@@ -3028,41 +2637,24 @@ pub(crate) fn interact(
         Option<crate::harness::GatewayRegistration>,
     ) -> Result<PickerOutcome>,
 ) -> Result<ChatExit> {
-    let record = matches!(engine, Engine::Standalone { record: true });
-    let mut screen = ChatScreen::load_recording(
-        state_dir,
-        selection,
-        session::recorder::Recorder::new(record, crate::agent::Origin::Tui),
-    );
-    screen.actions_file = actions.map(Path::to_path_buf);
-    let resume = program_resume::Reporter::new(state_dir, &engine, actions);
-    let (backend, hooks) = backend_for(state_dir, engine, &screen, None, actions);
-    screen.service_hooks = hooks;
+    let screen = ChatScreen::load(state_dir, selection);
+    let runtime = Runtime::open(state_dir);
     interact_screen(
         state_dir,
         screen,
-        backend,
+        runtime,
         None,
+        record,
+        actions,
         appearance,
-        resume,
         reopen_picker,
     )
 }
 
-struct PendingAttach {
-    entries: Vec<session::Entry>,
-    receiver: Receiver<ResponseEvent>,
-}
-
-/// `ahi tui --resume <id>`: the chat over a stored session, continuing it
-/// with its own model and thinking level. When `ahi serve` already has an
-/// active turn on `session_id`, attaches live so the screen streams it and
-/// transitions seamlessly to interactive mode when it finishes.
 pub(crate) fn interact_resumed(
     state_dir: &Directories,
     session_id: &str,
     actions: Option<&Path>,
-    engine: Engine,
     appearance: appearance::Appearance,
     reopen_picker: impl FnMut(
         PickerView,
@@ -3070,142 +2662,33 @@ pub(crate) fn interact_resumed(
         Option<crate::harness::GatewayRegistration>,
     ) -> Result<PickerOutcome>,
 ) -> Result<ChatExit> {
-    let store = session::open_store(state_dir);
-    let resume = program_resume::Reporter::new(state_dir, &engine, actions);
-    let (mut screen, backend, attached): (
-        ChatScreen,
-        Box<dyn CompletionBackend>,
-        Option<PendingAttach>,
-    ) = match engine {
-        // The server records; the screen reads the session and attaches live
-        // when a turn is already running on the service.
-        Engine::Service(mut client) => {
-            let open_run = backend::service::open_run(&mut client, session_id);
-            let socket = client.socket().map(Path::to_path_buf);
-            let workdir = std::env::current_dir().unwrap_or_default();
-            let mut service_backend = backend::service::ServiceBackend::new(
-                client,
-                Some(session_id.to_string()),
-                workdir,
-                actions.map(Path::to_path_buf),
-            );
-            if let Some(socket) = socket {
-                service_backend = service_backend.with_local_reconnect(state_dir.clone(), socket);
-            }
-            let hooks = service_backend.hooks();
-            if let Some(open) = open_run {
-                service_backend.seed_settings(open.settings);
-                match service_backend.attach_open_turn(&open.run_id) {
-                    Ok(Some(attached)) => {
-                        let stored = store
-                            .open(session_id)
-                            .map_err(|err| Error::new(err.to_string()))?;
-                        let (mut screen, in_flight) = ChatScreen::load_resumed_attaching(
-                            state_dir,
-                            &stored,
-                            &open.run_id,
-                            attached.snapshot_tip,
-                            attached.active_parent,
-                        );
-                        screen.service_hooks = Some(hooks);
-                        (
-                            screen,
-                            Box::new(service_backend),
-                            Some(PendingAttach {
-                                entries: in_flight,
-                                receiver: attached.receiver,
-                            }),
-                        )
-                    }
-                    Ok(None) | Err(_) => {
-                        let stored = store
-                            .open(session_id)
-                            .map_err(|err| Error::new(err.to_string()))?;
-                        let mut screen = ChatScreen::load_resumed_reading(state_dir, &stored);
-                        screen.service_hooks = Some(hooks);
-                        (screen, Box::new(service_backend), None)
-                    }
-                }
-            } else {
-                let stored = store
-                    .open(session_id)
-                    .map_err(|err| Error::new(err.to_string()))?;
-                let mut screen = ChatScreen::load_resumed_reading(state_dir, &stored);
-                screen.service_hooks = Some(hooks);
-                (screen, Box::new(service_backend), None)
-            }
-        }
-        // This chat writes the session, so it holds the file.
-        Engine::Standalone { .. } => {
-            let stored = store
-                .hold(session_id)
-                .map_err(|err| Error::new(err.to_string()))?;
-            let screen = ChatScreen::load_resumed(state_dir, stored);
-            let (backend, _) = backend_for(
-                state_dir,
-                engine,
-                &screen,
-                Some(session_id.to_string()),
-                actions,
-            );
-            (screen, backend, None)
-        }
-    };
-    screen.actions_file = actions.map(Path::to_path_buf);
+    let runtime = Runtime::open(state_dir);
+    let screen = runtime
+        .resume_chat(session_id, |stored| {
+            ChatScreen::load_resumed(state_dir, stored)
+        })
+        .map_err(|e| Error::new(e.message))?;
     interact_screen(
         state_dir,
         screen,
-        backend,
-        attached,
+        runtime,
+        Some(session_id.to_owned()),
+        true,
+        actions,
         appearance,
-        resume,
         reopen_picker,
     )
 }
 
-fn backend_for(
-    state_dir: &Directories,
-    engine: Engine,
-    screen: &ChatScreen,
-    session: Option<String>,
-    actions: Option<&Path>,
-) -> (
-    Box<dyn CompletionBackend>,
-    Option<backend::service::ServiceHooks>,
-) {
-    match engine {
-        Engine::Standalone { .. } => (
-            Box::new(
-                HttpBackend::new(state_dir.clone()).with_actions(actions.map(Path::to_path_buf)),
-            ),
-            None,
-        ),
-        Engine::Service(client) => {
-            // A local socket can be reached again after the server dies; a
-            // bridge cannot, its command is the operator's to restart.
-            let socket = client.socket().map(Path::to_path_buf);
-            let mut backend = backend::service::ServiceBackend::new(
-                client,
-                session,
-                screen.workspace_root.clone(),
-                actions.map(Path::to_path_buf),
-            );
-            if let Some(socket) = socket {
-                backend = backend.with_local_reconnect(state_dir.clone(), socket);
-            }
-            let hooks = backend.hooks();
-            (Box::new(backend), Some(hooks))
-        }
-    }
-}
-
+#[allow(clippy::too_many_arguments)]
 fn interact_screen(
     state_dir: &Directories,
     mut screen: ChatScreen,
-    mut backend: Box<dyn CompletionBackend>,
-    attached: Option<PendingAttach>,
+    runtime: Runtime,
+    id: Option<String>,
+    record: bool,
+    actions: Option<&Path>,
     appearance: appearance::Appearance,
-    mut resume: Option<program_resume::Reporter>,
     mut reopen_picker: impl FnMut(
         PickerView,
         &str,
@@ -3216,6 +2699,23 @@ fn interact_screen(
         .workspace_root
         .canonicalize()
         .map_err(|e| Error::new(e.to_string()))?;
+    screen.actions_file = actions.map(Path::to_owned);
+    screen.runtime = Some(runtime.clone());
+    let (updates, tasks) = std::sync::mpsc::channel();
+    screen.task_updates = Some(tasks);
+    let mut backend = ChatSession::new(
+        runtime,
+        screen.workspace_root.clone(),
+        screen.actions_file.clone(),
+        record,
+        id,
+        updates,
+    );
+    let mut resume = if record {
+        program_resume::Reporter::new(state_dir, actions)
+    } else {
+        None
+    };
     screen.modes = mode::Modes::startup(
         &screen.workspace_root,
         &state_dir.state,
@@ -3223,12 +2723,8 @@ fn interact_screen(
     )?;
     screen.appearance = appearance;
     screen.push_header();
-    if let Some(attached) = attached {
-        screen.apply_attached_turn(attached.entries, attached.receiver);
-    } else {
-        screen.report_status(crate::osc7501::State::Idle, "");
-    }
-    let backend = backend.as_mut();
+    screen.report_status(crate::osc7501::State::Idle, "");
+    let backend = &mut backend;
     loop {
         let mut terminal =
             crate::term::try_init().map_err(|err| Error::new(format!("terminal: {err}")))?;
@@ -3295,11 +2791,7 @@ fn session_loop(
     let mut needs_redraw = true;
     loop {
         if let Some(resume) = resume.as_deref_mut() {
-            resume.update(
-                backend
-                    .session_id()
-                    .or_else(|| screen.recorder.session_id()),
-            );
+            resume.update(backend.session_id());
         }
         if screen.mouse_capture != mouse_capture {
             if screen.mouse_capture {
@@ -3391,6 +2883,296 @@ mod tests {
     use ratatui_core::terminal::Terminal;
     use std::fs;
     use std::sync::mpsc::{self, Receiver};
+
+    use crate::agent::backend::{ApprovalRequest, ToolDecision};
+    use crate::session::{Kind, Status};
+    use serde_json::{json, Value};
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
+
+    /// One SSE response per connection, in order.
+    fn gateway(bodies: Vec<String>) -> (String, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let handle = thread::spawn(move || {
+            for body in bodies {
+                listener.set_nonblocking(true).unwrap();
+                let deadline = Instant::now() + Duration::from_secs(10);
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(err)
+                            if err.kind() == std::io::ErrorKind::WouldBlock
+                                && Instant::now() < deadline =>
+                        {
+                            thread::sleep(Duration::from_millis(5))
+                        }
+                        Err(err) => panic!("waiting for loopback chat request: {err}"),
+                    }
+                };
+                stream.set_nonblocking(false).unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if let Some((name, value)) = line.split_once(':') {
+                        if name.eq_ignore_ascii_case("content-length") {
+                            length = value.trim().parse().unwrap();
+                        }
+                    }
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                let mut discard = vec![0; length];
+                reader.read_exact(&mut discard).unwrap();
+                stream
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()+usize::from(!body.contains("[DONE]"))
+                        )
+                        .as_bytes(),
+                    )
+                    .unwrap();
+                if !body.contains("[DONE]") {
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(5)))
+                        .unwrap();
+                    let _ = stream.read(&mut [0; 1]);
+                }
+            }
+        });
+        (url, handle)
+    }
+
+    fn text_stream(text: &str) -> String {
+        format!(
+            "data: {}\n\ndata: [DONE]\n\n",
+            json!({"choices": [{"index": 0, "delta": {"content": text}, "finish_reason": "stop"}]})
+        )
+    }
+
+    fn calls_stream(name: &str, arguments: Value) -> String {
+        format!(
+            "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+            json!({"choices": [{"index": 0, "delta": {"tool_calls": [
+                {"index": 0, "id": "c1", "type": "function",
+                 "function": {"name": name, "arguments": arguments.to_string()}}]}}]}),
+            json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]})
+        )
+    }
+
+    fn request(prompt: &str) -> ChatRequest {
+        ChatRequest {
+            mode: Default::default(),
+            skills: Vec::new(),
+            selection: parse_selection("local/vendor/model"),
+            thinking: crate::agent::thinking::ThinkingLevel::Off,
+            messages: vec![ChatMessage::new(TranscriptRole::Operator, prompt)],
+        }
+    }
+
+    fn collect(
+        receiver: &Receiver<ResponseEvent>,
+        mut on_ask: impl FnMut(ApprovalRequest),
+    ) -> Vec<String> {
+        let mut seen = Vec::new();
+        loop {
+            let event = receiver
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap_or_else(|err| panic!("{err}; seen so far: {seen:?}"));
+            let done = matches!(
+                event,
+                ResponseEvent::Completed | ResponseEvent::Failed { .. }
+            );
+            match event {
+                ResponseEvent::ToolApprovalRequested(request) => {
+                    seen.push(format!("ask {}", request.calls[0].target));
+                    on_ask(request);
+                }
+                ResponseEvent::TextDelta(text) => seen.push(format!("text {text}")),
+                ResponseEvent::ToolCallsRequested { calls, .. } => {
+                    seen.push(format!("calls {}", calls[0].name))
+                }
+                ResponseEvent::ToolResult { exit_code, .. } => {
+                    seen.push(format!("result {exit_code}"))
+                }
+                ResponseEvent::Failed { message, .. } => seen.push(format!("failed {message}")),
+                other => seen.push(
+                    format!("{other:?}")
+                        .split_whitespace()
+                        .next()
+                        .unwrap()
+                        .to_string(),
+                ),
+            }
+            if done {
+                return seen;
+            }
+        }
+    }
+
+    #[test]
+    fn local_chat_relays_approvals_and_reopens_the_committed_turn() {
+        let (url, gateway) = gateway(vec![
+            calls_stream("read_file", json!({"path": "src/a.rs"})),
+            text_stream("read it"),
+            text_stream("fresh"),
+            text_stream("back"),
+        ]);
+        let dir = crate::fixture_directory::create_unique_fixture_directory("local-chat");
+        fs::create_dir_all(dir.join("work/src")).unwrap();
+        fs::create_dir_all(dir.join("state")).unwrap();
+        fs::write(dir.join("work/src/a.rs"), "1 | source text\n").unwrap();
+        fs::write(
+            dir.join("work/ahi.tools.yaml"),
+            "version: 1\nrules:\n- {id: reads, action: tool_call, match: {tool: read_file}, effect: approve, ask: true}\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("state/models.json"),
+            format!(
+                r#"{{"providers":{{"local":{{"baseUrl":"{url}","api":"openai-completions","apiKey":"gateway","models":[{{"id":"vendor/model"}}]}}}}}}"#
+            ),
+        )
+        .unwrap();
+        let state = Directories::single_root(dir.join("state"));
+        let mut backend = ChatSession::new(
+            Runtime::open(&state),
+            dir.join("work"),
+            None,
+            true,
+            None,
+            mpsc::channel().0,
+        );
+        let receiver = backend.submit(request("read a"));
+        let seen = collect(&receiver, |ask| {
+            ask.reply.send(vec![ToolDecision::Approve]);
+        });
+        assert_eq!(
+            seen,
+            [
+                "calls read_file",
+                "ask src/a.rs",
+                "result 0",
+                "ToolCallReturned",
+                "text read it",
+                "Completed"
+            ]
+        );
+        let session = backend.session_id().unwrap().to_owned();
+        let store = crate::session::open_store(&state);
+        let stored = store.open(&session).unwrap();
+        assert_eq!(
+            stored.entries().len(),
+            7,
+            "operator, attempt, calls, result, attempt, answer, turn"
+        );
+        assert_eq!(stored.summary().last_turn.unwrap().1, Status::Ok);
+        let Kind::Message(tool) = &stored.entries()[3].kind else {
+            panic!("expected tool result")
+        };
+        assert_eq!(
+            tool.presentation.as_ref().unwrap().detail,
+            Some(ahi_durable::ToolDetail::Read {
+                offset: None,
+                limit: None,
+                lines: 1,
+            })
+        );
+        let replayed = crate::session::stored_to_chat(tool, None);
+        assert_eq!(
+            replayed.text,
+            "read_file src/a.rs\n[lines 1-1 of 1]\n1 | source text"
+        );
+        assert!(matches!(
+            &replayed.tool,
+            Some(crate::agent::message::ToolPayload::Result { content, .. })
+                if content == "[lines 1-1 of 1]\n1 | 1 | source text\n"
+        ));
+        assert_eq!(
+            replayed.elapsed,
+            Some(tool.presentation.as_ref().unwrap().elapsed)
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("work/src/a.rs")).unwrap(),
+            "1 | source text\n"
+        );
+
+        // /clear: the next turn is a new session; a changed model is a setting.
+        backend.reset();
+        assert_eq!(backend.session_id(), None);
+        let mut changed = request("new");
+        changed.thinking = crate::agent::thinking::ThinkingLevel::High;
+        let receiver = backend.submit(changed);
+        assert_eq!(collect(&receiver, |_| {}), ["text fresh", "Completed"]);
+        let second = backend.session_id().unwrap().to_owned();
+        assert_ne!(second, session);
+        assert_eq!(store.open(&second).unwrap().settings().thinking, "high");
+        assert_eq!(store.list().unwrap().0.len(), 2);
+
+        drop(backend);
+        let mut backend = ChatSession::new(
+            Runtime::open(&state),
+            dir.join("work"),
+            None,
+            true,
+            Some(second.clone()),
+            mpsc::channel().0,
+        );
+        let mut again = request("again");
+        again.thinking = crate::agent::thinking::ThinkingLevel::High;
+        let receiver = backend.submit(again);
+        assert_eq!(collect(&receiver, |_| {}), ["text back", "Completed"]);
+        assert_eq!(backend.session_id(), Some(second.as_str()));
+        let continued = store.open(&second).unwrap();
+        assert_eq!(
+            continued.summary().turns,
+            2,
+            "the same session, one turn more"
+        );
+        assert_eq!(
+            continued.settings().thinking,
+            "high",
+            "settings read back from storage"
+        );
+        gateway.join().unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn local_chat(
+        state: &Path,
+        replies: Vec<String>,
+        record: bool,
+        session: Option<String>,
+    ) -> (ChatSession, thread::JoinHandle<()>) {
+        let (url, provider) = gateway(replies);
+        let dirs = Directories::single_root(state);
+        fs::write(state.join("models.json"),json!({"providers":{"fixture":{"baseUrl":url,"api":"openai-completions","apiKey":"gateway","models":[{"id":"gpt-4.1"},{"id":"gpt-5"}]}}}).to_string()).unwrap();
+        (
+            ChatSession::new(
+                Runtime::open(&dirs),
+                state.to_owned(),
+                None,
+                record,
+                session,
+                mpsc::channel().0,
+            ),
+            provider,
+        )
+    }
+
+    fn poll_until(screen: &mut ChatScreen, ready: impl Fn(&ChatScreen) -> bool) {
+        let end = Instant::now() + Duration::from_secs(8);
+        while !ready(screen) {
+            assert!(Instant::now() < end, "{:?}", screen.messages());
+            screen.poll_backend();
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
 
     struct RecordingBackend {
         requests: Vec<ChatRequest>,
@@ -3719,32 +3501,45 @@ mod tests {
         let state = crate::fixture_directory::create_unique_fixture_directory("chat-record");
         let dirs = Directories::single_root(&state);
         let store = session::open_store(&dirs);
-        let mut screen = screen_in(&state);
+        let mut screen = ChatScreen::load(&dirs, "fixture/gpt-4.1");
         assert!(
             store.list().unwrap().0.is_empty(),
             "nothing before the first turn"
         );
 
-        // A completed turn: operator line, answer, turn ok.
-        let mut backend = RecordingBackend {
-            requests: Vec::new(),
-        };
+        screen.workspace_root = state.clone();
+        let (mut backend, provider) = local_chat(
+            &state,
+            vec![
+                text_stream("hi there"),
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"half\"}}]}\n\n".into(),
+                text_stream("third answer"),
+            ],
+            true,
+            None,
+        );
         screen.set_input_text("hello");
         press(&mut screen, &mut backend, crossterm::event::KeyCode::Enter);
-        screen.apply_event(ResponseEvent::TextDelta("hi ".into()));
-        screen.apply_event(ResponseEvent::TextDelta("there".into()));
-        screen.apply_event(ResponseEvent::Completed);
-        // The poll loop clears these when it sees the final event.
-        screen.turn.set_active_for_test(false);
-        if let Some(active) = screen.turn.active_mut() {
-            active.receiver = None;
-        }
+        poll_until(&mut screen, |s| !s.turn.is_active());
 
         // A cancelled turn keeps its partial reply on a closed branch.
         screen.set_input_text("again");
         press(&mut screen, &mut backend, crossterm::event::KeyCode::Enter);
-        screen.apply_event(ResponseEvent::TextDelta("half".into()));
+        poll_until(&mut screen, |s| {
+            s.messages().iter().any(|m| m.text == "half")
+        });
         screen.cancel_response(&mut backend);
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while store
+            .open(backend.session_id().unwrap())
+            .unwrap()
+            .summary()
+            .turns
+            != 2
+        {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
 
         let (rows, _) = store.list().unwrap();
         assert_eq!(rows.len(), 1);
@@ -3759,6 +3554,7 @@ mod tests {
             .iter()
             .map(|entry| match &entry.kind {
                 Kind::Message(StoredMessage { role, text, .. }) => format!("{role:?} {text}"),
+                Kind::ProviderAttempt { .. } => "attempt".to_owned(),
                 Kind::Turn(turn) => format!("turn:{}", turn.status.as_str()),
                 other => format!("{other:?}"),
             })
@@ -3767,16 +3563,18 @@ mod tests {
             kinds,
             [
                 "Operator hello",
+                "attempt",
                 "Assistant hi there",
                 "turn:ok",
                 "Operator again",
+                "attempt",
                 "Assistant half",
                 "turn:cancelled",
             ]
         );
-        assert_eq!(stored.active_parent(), Some(3));
+        assert_eq!(stored.active_parent(), Some(4));
         assert!(matches!(
-            &stored.entries()[5].kind,
+            &stored.entries()[7].kind,
             Kind::Turn(turn) if turn.status == Status::Cancelled && turn.result["origin"] == "tui"
         ));
         assert!(matches!(
@@ -3790,14 +3588,11 @@ mod tests {
         // /clear starts another session at the next turn; /model is recorded.
         screen.set_input_text("/clear");
         press(&mut screen, &mut backend, crossterm::event::KeyCode::Enter);
-        screen.set_selection("openai/gpt-5");
+        screen.set_selection("fixture/gpt-5");
         screen.set_input_text("third");
         press(&mut screen, &mut backend, crossterm::event::KeyCode::Enter);
-        screen.apply_event(ResponseEvent::Completed);
-        screen.turn.set_active_for_test(false);
-        if let Some(active) = screen.turn.active_mut() {
-            active.receiver = None;
-        }
+        poll_until(&mut screen, |s| !s.turn.is_active());
+        provider.join().unwrap();
         let (rows, _) = store.list().unwrap();
         assert_eq!(rows.len(), 2);
         // Both sessions started within the same second, so pick by id.
@@ -3811,17 +3606,15 @@ mod tests {
             "gpt-5",
             "the header carries the model at the first turn"
         );
-        assert_eq!(newest.entries().len(), 2);
+        assert_eq!(newest.entries().len(), 4);
 
         // Without recording nothing is written.
-        let mut quiet = ChatScreen::load_recording(
-            &dirs,
-            "openai/gpt-4.1",
-            session::recorder::Recorder::new(false, crate::agent::Origin::Tui),
-        );
+        let mut quiet = ChatScreen::load(&dirs, "fixture/gpt-4.1");
+        let (mut backend, provider) = local_chat(&state, vec![text_stream("quiet")], false, None);
         quiet.set_input_text("silent");
         press(&mut quiet, &mut backend, crossterm::event::KeyCode::Enter);
-        quiet.apply_event(ResponseEvent::Completed);
+        poll_until(&mut quiet, |s| !s.turn.is_active());
+        provider.join().unwrap();
         assert_eq!(store.list().unwrap().0.len(), 2);
         assert_eq!(quiet.finish_session(&backend), None);
         fs::remove_dir_all(state).unwrap();
@@ -3834,7 +3627,7 @@ mod tests {
         let dirs = Directories::single_root(&state);
         let store = session::open_store(&dirs);
         let mut stored = store
-            .create(session::new_header("/w", "openai", "gpt-4.1", "low"))
+            .create(session::new_header("/w", "fixture", "gpt-4.1", "low"))
             .unwrap();
         let message = |role, text: &str| {
             Kind::Message(StoredMessage {
@@ -3867,7 +3660,7 @@ mod tests {
             Some(3),
             vec![
                 Kind::ModelChange {
-                    gateway: "openai".into(),
+                    gateway: "fixture".into(),
                     model: "gpt-5".into(),
                 },
                 Kind::ThinkingChange {
@@ -3882,10 +3675,10 @@ mod tests {
         let id = stored.id().to_string();
         drop(stored);
 
-        let mut screen = ChatScreen::load_resumed(&dirs, store.hold(&id).unwrap());
+        let mut screen = ChatScreen::load_resumed(&dirs, &store.open(&id).unwrap());
         assert_eq!(
             screen.selection,
-            parse_selection("openai/gpt-5"),
+            parse_selection("fixture/gpt-5"),
             "settings follow the changes"
         );
         assert_eq!(screen.thinking, ThinkingLevel::High);
@@ -3901,21 +3694,19 @@ mod tests {
             .iter()
             .any(|m| m.role == TranscriptRole::Notice && m.text.contains("resumed session")));
 
-        // The next turn hangs off the last success and sends the active path.
-        let mut backend = RecordingBackend {
-            requests: Vec::new(),
-        };
+        let (mut backend, provider) =
+            local_chat(&state, vec![text_stream("a3")], true, Some(id.clone()));
         screen.set_input_text("q3");
         press(&mut screen, &mut backend, crossterm::event::KeyCode::Enter);
-        screen.apply_event(ResponseEvent::Completed);
-        let sent: Vec<&str> = backend.requests[0]
-            .messages
-            .iter()
-            .map(|m| m.text.as_str())
-            .collect();
-        assert_eq!(sent, ["q1", "a1", "q3"]);
+        poll_until(&mut screen, |s| !s.turn.is_active());
+        provider.join().unwrap();
         let after = store.open(&id).unwrap();
-        assert_eq!(after.entries().len(), 10);
+        assert_eq!(after.entries().len(), 12);
+        let messages = session::active_messages(&after, None);
+        assert_eq!(
+            messages.iter().map(|m| m.text.as_str()).collect::<Vec<_>>(),
+            ["q1", "a1", "q3", "a3"]
+        );
         assert_eq!(after.entries()[8].parent, Some(3));
         assert_eq!(screen.finish_session(&backend), Some(id));
         screen.turn.set_active_for_test(false);
@@ -4664,7 +4455,7 @@ mod tests {
             record: None,
         });
         screen.apply_event(ResponseEvent::Completed);
-        let id = screen.recorder.session_id().unwrap().to_string();
+
         let tools = |screen: &ChatScreen| {
             screen
                 .messages()
@@ -4675,6 +4466,42 @@ mod tests {
         };
         let live = tools(&screen);
         assert_eq!(live.len(), 2);
+        let mut recording = session::recorder::Recorder::new(true, crate::agent::Origin::Tui);
+        recording.begin_turn(
+            &session::open_store(&dirs),
+            &state,
+            &screen.selection,
+            "off",
+            "change and test",
+            json!({}),
+        );
+        for message in &live {
+            let (
+                Some(ToolPayload::Result {
+                    call_id,
+                    name,
+                    content,
+                }),
+                TranscriptRole::Tool { exit_code },
+            ) = (&message.tool, message.role)
+            else {
+                panic!("tool result")
+            };
+            recording.tool_result(
+                call_id,
+                name,
+                &message.text,
+                content,
+                exit_code,
+                ahi_durable::ToolPresentation::new(
+                    message.detail.clone(),
+                    message.elapsed.unwrap(),
+                ),
+            );
+        }
+        recording.end_turn();
+        let id = recording.session_id().unwrap().to_owned();
+        drop(recording);
         let expected = transcript::render::wrapped_lines(&live, 80);
         assert!(expected.iter().any(|line| line
             .to_string()
@@ -4684,7 +4511,7 @@ mod tests {
             .any(|line| line.to_string().contains("cargo test · exit 1 · 3.8s")));
         drop(screen);
         let stored = session::open_store(&dirs).hold(&id).unwrap();
-        let resumed = ChatScreen::load_resumed(&dirs, stored);
+        let resumed = ChatScreen::load_resumed(&dirs, &stored);
         let restored = tools(&resumed);
         assert_eq!(restored.len(), 2);
         assert_eq!(transcript::render::wrapped_lines(&restored, 80), expected);
@@ -5832,7 +5659,7 @@ mod tests {
 
     fn press(
         screen: &mut ChatScreen,
-        backend: &mut RecordingBackend,
+        backend: &mut dyn CompletionBackend,
         code: crossterm::event::KeyCode,
     ) -> ScreenAction {
         screen
@@ -6990,104 +6817,6 @@ mod tests {
     }
 
     #[test]
-    fn load_resumed_attaching_slices_at_snapshot_tip_and_streams_without_duplication() {
-        let dir = crate::fixture_directory::create_unique_fixture_directory("chat-live-attach");
-        let state = Directories::single_root(dir.clone());
-        let store = session::open_store(&state);
-        let mut recorder = session::recorder::Recorder::new(true, crate::agent::Origin::Serve);
-        let selection = parse_selection("lab/m1");
-
-        // Turn 1 completes cleanly (active_parent = 3).
-        recorder.begin_turn(&store, &dir, &selection, "off", "turn 1");
-        recorder.text("answer 1");
-        recorder.end_turn();
-        let session_id = recorder.session_id().unwrap().to_string();
-        let active_parent = recorder.session().unwrap().active_parent();
-        assert_eq!(active_parent, Some(3));
-
-        // Turn 2 is in flight up to snapshot_tip (prompt + command_started).
-        recorder.begin_turn_as("run-2".into(), "turn 2");
-        recorder.command_started("call-1".into());
-        let snapshot_tip = recorder.session().unwrap().tip().unwrap();
-
-        // Simulate Turn 2 finishing on disk *after* subscribe_attach returned
-        // snapshot_tip, before the attaching client opens the file.
-        recorder.tool_result(
-            "call-1",
-            "run_command",
-            "ok",
-            "ok",
-            0,
-            ahi_durable::ToolPresentation::new(None, Duration::ZERO),
-        );
-        recorder.text("answer 2");
-        recorder.end_turn();
-
-        let stored = store.open(&session_id).unwrap();
-        let (mut screen, in_flight) = ChatScreen::load_resumed_attaching(
-            &state,
-            &stored,
-            "run-2",
-            snapshot_tip,
-            active_parent,
-        );
-        // Completed Turn 1 is present, no partial_notice, and Turn 2's
-        // post-snapshot entries are excluded from disk slicing.
-        assert!(screen
-            .messages
-            .iter()
-            .any(|m| m.role == TranscriptRole::Operator && m.text == "turn 1"));
-        assert!(screen
-            .messages
-            .iter()
-            .any(|m| m.role == TranscriptRole::Assistant && m.text == "answer 1"));
-        assert!(!screen
-            .messages
-            .iter()
-            .any(|m| m.text.contains("partial reply")));
-        assert!(!screen.messages.iter().any(|m| m.text == "answer 2"));
-        assert_eq!(in_flight.len(), 2);
-
-        let (tx, rx) = mpsc::channel();
-        screen.push_header();
-        screen.apply_attached_turn(in_flight, rx);
-        assert!(screen.response_in_progress());
-        assert!(screen
-            .messages
-            .iter()
-            .any(|m| m.role == TranscriptRole::Operator && m.text == "turn 2"));
-
-        // Live stream delivers post-snapshot events and transitions cleanly to Idle.
-        tx.send(ResponseEvent::ToolResult {
-            call_id: "call-1".into(),
-            tool: "run_command".into(),
-            output: "ok".into(),
-            content: "ok".into(),
-            exit_code: 0,
-            detail: None,
-            elapsed: Duration::from_millis(5),
-            record: None,
-        })
-        .unwrap();
-        tx.send(ResponseEvent::TextDelta("answer 2".into()))
-            .unwrap();
-        tx.send(ResponseEvent::Completed).unwrap();
-        assert!(screen.poll_backend());
-        assert!(!screen.response_in_progress());
-        let answer2_count = screen
-            .messages
-            .iter()
-            .filter(|m| m.role == TranscriptRole::Assistant && m.text == "answer 2")
-            .count();
-        assert_eq!(
-            answer2_count, 1,
-            "post-snapshot reply must appear exactly once"
-        );
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
     fn upsert_child_task_updates_single_notice_row_in_place_and_parses_worker_commands() {
         assert_eq!(command::parse("/workers"), ParsedCommand::ListWorkers);
         assert_eq!(command::parse("/tasks"), ParsedCommand::ListWorkers);
@@ -7095,32 +6824,9 @@ mod tests {
             command::parse("/worker cancel t1"),
             ParsedCommand::CancelWorker("t1".into())
         );
-        assert_eq!(
-            command::parse("/worker open t1"),
-            ParsedCommand::OpenWorker("t1".into())
-        );
-        assert_eq!(
-            command::parse("/worker auto-open"),
-            ParsedCommand::WorkerAutoOpen(None)
-        );
-        assert_eq!(
-            command::parse("/worker auto-open on"),
-            ParsedCommand::WorkerAutoOpen(Some(true))
-        );
-        assert_eq!(
-            command::parse("/worker auto-open off"),
-            ParsedCommand::WorkerAutoOpen(Some(false))
-        );
-
         let dir = crate::fixture_directory::create_unique_fixture_directory("chat-upsert-task");
         let state = Directories::single_root(dir.clone());
-        let mut screen = ChatScreen::load_recording(
-            &state,
-            "lab/m1",
-            session::recorder::Recorder::new(false, crate::agent::Origin::Tui),
-        );
-        screen.rex_target = None;
-        screen.rex_auto_open = false;
+        let mut screen = ChatScreen::load(&state, "lab/m1");
         let mut task = session::ChildTask {
             task_id: "t1".into(),
             label: "reviewer".into(),
@@ -7157,30 +6863,6 @@ mod tests {
             .unwrap()
             .text
             .contains("/worker cancel t1"));
-
-        // Without a Rex target, launch_worker_in_rex falls back to a manual resume hint.
-        screen.launch_worker_in_rex("reviewer", "11111111-1111-4111-8111-111111111111");
-        assert!(screen
-            .messages
-            .last()
-            .unwrap()
-            .text
-            .contains("ahi tui --session 11111111-1111-4111-8111-111111111111"));
-
-        // With a Rex target configured, running task cards advertise `/worker open`.
-        screen.rex_target = Some(crate::terminal_host::Target::Rex {
-            server: "main".into(),
-            session: "session:22222222-2222-4222-8222-222222222222".into(),
-        });
-        task.task_id = "t2".into();
-        task.status = session::ChildTaskStatus::Running;
-        screen.upsert_child_task(&task);
-        assert!(screen
-            .messages
-            .last()
-            .unwrap()
-            .text
-            .contains("/worker open t2"));
 
         let _ = fs::remove_dir_all(&dir);
     }

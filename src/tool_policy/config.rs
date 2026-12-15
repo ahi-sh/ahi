@@ -91,7 +91,6 @@ struct RawMatch {
     argv: Option<Vec<String>>,
     #[serde(default)]
     ssh_target: Option<String>,
-    /// `delegate` only: the worker label, required.
     #[serde(default)]
     worker: Option<String>,
     #[serde(default)]
@@ -160,7 +159,7 @@ fn compile_rules(raw: RawPolicy, origin: &str, builtin_tools: &[&str]) -> Result
             ));
         }
         if rule.action != "delegate" && rule.matcher.worker.is_some() {
-            return Err(fail("match.worker applies only to action: delegate".into()));
+            return Err(fail("match.worker is obsolete".into()));
         }
         if !matches!(rule.action.as_str(), "skill" | "skill_command")
             && rule.matcher.skill.is_some()
@@ -274,17 +273,17 @@ fn compile_rules(raw: RawPolicy, origin: &str, builtin_tools: &[&str]) -> Result
                     )));
                 }
                 if rule.matcher.path.is_some() {
+                    return Err(fail("match.path does not apply to action: delegate".into()));
+                }
+                if rule.matcher.worker.is_some() {
+                    return Err(fail("remote worker labels are no longer supported".into()));
+                }
+                if rule.matcher.local_profile.as_deref() != Some("workspace") {
                     return Err(fail(
-                        "match.path does not apply to action: delegate; a worker is named by its label"
-                            .into(),
+                        "delegate requires match.local_profile: workspace".into(),
                     ));
                 }
-                let selector=match (rule.matcher.worker.take(),rule.matcher.local_profile.take()) {
-                    (Some(w),None) if crate::util::rule_id::valid_rule_id(&w)=>w,
-                    (None,Some(p)) if p=="rex-scratch"=>super::LOCAL_DELEGATION_SELECTOR.to_owned(),
-                    _=>return Err(fail("match.worker must be a valid remote label, or set only match.local_profile: rex-scratch".into()))
-                };
-                argv = Some(vec![selector]);
+                argv = Some(vec![super::WORKSPACE_DELEGATION_SELECTOR.to_owned()]);
                 (ActionKind::Delegate, vec![DELEGATE_TOOL.to_string()])
             }
             "skill" => {

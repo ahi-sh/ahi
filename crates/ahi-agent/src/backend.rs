@@ -35,6 +35,10 @@ pub enum ResponseEvent {
         calls: Vec<ToolCall>,
         native: Option<NativeReplay>,
     },
+    /// Reply only after all preceding records have been synchronized.
+    ConfirmRecording(RecordingReply),
+    /// Confirm a logical provider request before sending its body.
+    ProviderAttempt(RecordingReply),
     Usage {
         input_tokens: u64,
         output_tokens: u64,
@@ -99,6 +103,25 @@ pub trait CompletionBackend {
 
     fn session_id(&self) -> Option<&str> {
         None
+    }
+}
+
+#[derive(Debug)]
+pub struct RecordingReply(Sender<Result<(), String>>);
+
+impl RecordingReply {
+    pub fn new(sender: Sender<Result<(), String>>) -> Self {
+        Self(sender)
+    }
+
+    pub fn send(self, result: Result<(), String>) {
+        let _ = self.0.send(result);
+    }
+}
+
+impl PartialEq for RecordingReply {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other)
     }
 }
 

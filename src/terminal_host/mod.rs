@@ -1,4 +1,4 @@
-//! Interface to external terminal multiplexers, not ahi's TUI or session protocol.
+//! Operator interface to external terminal multiplexers.
 //!
 //! Rex is the default choice at the operator boundary; hc is an explicit alternative.
 //! A client targets one server/core for its entire lifetime. Calls are never retried or

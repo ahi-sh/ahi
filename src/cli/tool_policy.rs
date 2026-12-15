@@ -240,23 +240,10 @@ pub fn summary(root: &Path) -> Result<Option<Summary>> {
 /// Doctor lines for `root`, the same text whether or not a file exists.
 pub fn doctor_lines(root: &Path) -> Vec<String> {
     let mut lines = policy_lines(root);
-    lines.push(delegate_via_line());
-    lines
-}
-
-/// The connect command `delegate` would run, parsed the way it will be.
-fn delegate_via_line() -> String {
-    let Some(template) = crate::tools::delegate::via_template() else {
-        return "delegate via: unconfigured; set AHI_DELEGATE_VIA to an ahi session-protocol connector (for example, ssh {worker} ahi connect); hc connect speaks a different protocol".into();
-    };
-    let source = "AHI_DELEGATE_VIA";
-    match crate::service::via::split(&template) {
-        Ok(argv) => format!(
-            "delegate via: {} ({source}; `{{worker}}` is the label)",
-            argv.join(" ")
-        ),
-        Err(err) => format!("delegate via: {err} ({source}: {template})"),
+    if let Some(error) = crate::tools::delegate::configuration_error() {
+        lines.push(format!("delegation disabled: {error}"));
     }
+    lines
 }
 
 fn policy_lines(root: &Path) -> Vec<String> {

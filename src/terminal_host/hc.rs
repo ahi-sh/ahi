@@ -1,5 +1,5 @@
 //! hc 0.1.21 OpenRPC contracts (`hc schema`). Its connect transport carries hc
-//! JSON-RPC, never ahi's session protocol. Using the API preserves literal argv
+//! JSON-RPC. Using the API preserves literal argv
 //! even for a single executable containing spaces; `hc run` has shell shorthand.
 use super::*;
 use serde_json::json;

@@ -1,5 +1,7 @@
 # GLM Flash tool and terminal acceptance — 2026-11-21
 
+This report records a historical run. The reproduction commands below use the current local runtime.
+
 **30/30 behavior checks passed** in a single post-fix sweep: ten fresh model turns, 26 recorded tool results, eight tool names, one model (`home/GLM-5.3-Flash-EXL3`), macOS arm64. This is not a count of bugs or a pass-rate estimate for future model runs. After the final wording changes, both affected groups ran again: 9/9. A separate live standalone TUI turn was observed at 100×36 and 62×24.
 
 Follow-up: [tool results across the TUI, model request, and session store](tool-interface-boundaries.md) documents the five interface regressions and their deterministic checks.
@@ -36,12 +38,11 @@ The exploratory baseline was **21/28**, not 21/30: the two search-presentation c
 
 ## Terminal and reproduction
 
-The installed CLI accepts `-p` under **`exec`**, not at the root. The runner executes the branch using `cargo run --quiet --locked -- --state-dir <scratch-state> exec -p <prompt> --model <model> --workdir <scratch-work> --tools <scratch-policy> --standalone …`. To rerun (**sends live model requests**):
+The runner uses `cargo run --quiet --locked -- --state-dir <scratch-state> exec -p <prompt> --model <model> --workdir <scratch-work> --tools <scratch-policy> …`. The following commands **send live model requests**.
 
 ```sh
-python3 scripts/probe-live-tools.py --live --model home/GLM-5.3-Flash-EXL3
-# Smaller repro, two independent turns:
-python3 scripts/probe-live-tools.py --live --model home/GLM-5.3-Flash-EXL3 --group page --group oversize
+uv run --offline --no-project scripts/probe-live-tools.py --live --model home/GLM-5.3-Flash-EXL3
+uv run --offline --no-project scripts/probe-live-tools.py --live --model home/GLM-5.3-Flash-EXL3 --group page --group oversize
 ```
 
 For the live TUI check, we resumed the initial exec session in a private tmux server, asked GLM to read line 2 from `notes α.txt`, inspected the collapsed row, expanded with Ctrl+O, resized to 62×24, quit, and reopened the recording without submitting another prompt. The tool header showed `line 2`, the gutter showed `2 Row <marker>`, and the final answer matched. Separate offline PTYs exercised both standalone and service-backed resumed tool views and the full picker workflow. Local captures: `target/probe-tool-render/`; local run logs: `target/live-tools-{before,final,wording}.log`. These generated artifacts are not published.

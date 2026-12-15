@@ -649,7 +649,6 @@ def run_case(binary: Path, case_name: str) -> dict:
                 "exec",
                 "--model",
                 f"eval/{MODEL_ID}",
-                "--standalone",
                 "-p",
                 f"Run domain workflow {case_name}.",
                 "--tools",

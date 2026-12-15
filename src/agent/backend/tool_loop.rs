@@ -1,6 +1,5 @@
 //! One round of model tool calls: policy, operator approval, execution, and
-//! results. Every requested call produces exactly one result, including calls
-//! that were invalid, denied, cancelled, or over a limit.
+//! results. Recording failures interrupt a batch before dependent work.
 //!
 //! Authority comes from two places only: rules in `ahi.tools.yaml` and
 //! decisions received on the `ApprovalReply` channel the screen holds. Model
@@ -33,6 +32,7 @@ static NEXT_BATCH: AtomicU64 = AtomicU64::new(1);
 /// What one turn brings to the runtime besides policy: who is asking, how
 /// long the turn may take, and the flag that stops it.
 pub(super) struct TurnContext {
+    pub(super) recorded: bool,
     pub(super) frozen: Option<ActionPolicy>,
     pub(super) scratch: crate::tools::Scratch,
     pub(super) local_delegator: Option<Arc<dyn crate::tools::delegate::LocalDelegator>>,
@@ -126,6 +126,9 @@ impl ToolRuntime {
             .collect();
         let mut advertised = policy.advertised_tools();
         advertised.retain(|tool| turn.mode.allows(tool));
+        if turn.local_delegator.is_none() {
+            advertised.retain(|tool| tool != tools::DELEGATE);
+        }
         if skills.is_empty() {
             advertised.retain(|tool| tool != tools::LOAD_SKILL);
         }
@@ -258,7 +261,6 @@ impl ToolRuntime {
 
     /// Decide and run one batch, emitting `ToolResult` then `ToolCallReturned`
     /// for every call in request order. Returns the `role: "tool"` messages.
-    /// An `Err` is returned only after every call has its result.
     pub(super) fn run_round(
         &mut self,
         calls: &[ToolCall],
@@ -277,6 +279,7 @@ impl ToolRuntime {
                 }
             })
             .collect();
+        self.confirm_recording(sender)?;
         let cancelled = self.ask(calls, &mut plans, sender)?;
         let mut messages = Vec::with_capacity(calls.len());
         let mut reads = Vec::new();
@@ -308,6 +311,7 @@ impl ToolRuntime {
                 }),
             };
             messages.push(deliver(call, outcome, sender)?);
+            self.confirm_recording(sender)?;
         }
         self.finish_reads(&mut reads, sender, &mut messages)?;
         if cancelled {
@@ -316,6 +320,13 @@ impl ToolRuntime {
             ));
         }
         Ok(messages)
+    }
+
+    fn confirm_recording(&self, sender: &Sender<ResponseEvent>) -> Result<()> {
+        if !self.turn.recorded {
+            return Ok(());
+        }
+        super::confirm_recording(sender, ResponseEvent::ConfirmRecording)
     }
 
     fn finish_reads(
@@ -350,6 +361,7 @@ impl ToolRuntime {
             });
             self.workspace.parallelism = width;
             delivered?;
+            self.confirm_recording(sender)?;
         }
         reads.clear();
         Ok(())
@@ -361,6 +373,17 @@ impl ToolRuntime {
                 &prepared,
                 "Plan blocks workspace writes, commands and delegation",
             )));
+        }
+        if prepared.tool == tools::DELEGATE {
+            if let Some(error) = tools::delegate::configuration_error() {
+                return Plan::Done(Box::new(denied(&prepared, error)));
+            }
+            if self.turn.local_delegator.is_none() {
+                return Plan::Done(Box::new(denied(
+                    &prepared,
+                    "local delegation requires a recorded parent session",
+                )));
+            }
         }
         if prepared.tool == tools::LOAD_SKILL
             && self
@@ -501,6 +524,7 @@ impl ToolRuntime {
             Ok(decisions) if decisions.len() == pending.len() => decisions,
             _ => return Ok(true),
         };
+        self.confirm_recording(sender)?;
         for (index, decision) in pending.into_iter().zip(decisions) {
             let Plan::Ask(prepared, verdict) =
                 std::mem::replace(&mut plans[index], Plan::Done(Box::new(empty())))
@@ -703,7 +727,7 @@ impl ToolRuntime {
                 }
                 if prepared.tool == tools::DELEGATE {
                     let none = tools::delegate::DelegationReport {
-                        via: tools::delegate::via_command(prepared.target()).unwrap_or_default(),
+                        via: vec!["local".into()],
                         worker: prepared.target().to_string(),
                         session: String::new(),
                         run_id: String::new(),
@@ -981,8 +1005,6 @@ fn preview(content: &str, detail: Option<&ToolDetail>) -> String {
         .take(PREVIEW_LINES)
         .enumerate()
         .map(|(index, line)| {
-            // Service protocol 1 stores source text in the local preview. The
-            // numbered result is kept separately for provider replay.
             let line = match detail {
                 Some(ToolDetail::Read { lines, .. }) if (1..=*lines).contains(&index) => {
                     line.split_once(" | ").map_or(line, |(_, text)| text)

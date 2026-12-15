@@ -5,8 +5,8 @@ use std::fs;
 use serde_json::json;
 
 use super::{
-    active_messages, append_now, new_header, open_store, uuid, Entry, Kind, ReadSession, Role,
-    Settings, Status, StoreError, StoredMessage, Summary, Turn, SESSION_BUDGET,
+    active_messages, append_now, new_header, open_store, uuid, Kind, ReadSession, Role, Settings,
+    Status, StoreError, StoredMessage, Summary, Turn, SESSION_BUDGET,
 };
 use crate::directories::Directories;
 
@@ -111,7 +111,11 @@ fn a_session_is_a_tree_whose_active_path_skips_failed_branches() {
     );
     assert_eq!(reopened.find_turn("r2").map(|e| e.seq), Some(6));
     assert_eq!(reopened.answer_of(10), Some("a3".into()));
-    assert_eq!(reopened.answer_of(6), Some("a1".into()));
+    assert_eq!(
+        reopened.answer_of(6),
+        None,
+        "no answer on the failed branch"
+    );
     assert_eq!(reopened.entries_after(8).len(), 2);
     assert_eq!(reopened.entries_after(99).len(), 0);
     let summary = reopened.summary();
@@ -133,8 +137,6 @@ fn a_session_is_a_tree_whose_active_path_skips_failed_branches() {
     assert_eq!(store.open(&id).unwrap().entries().len(), 10);
     // Holding the session cuts the torn line, so an append starts whole.
     let mut held = store.hold(&id).unwrap();
-    // No advisory locks off Unix: the stub says every holder holds it.
-    #[cfg(unix)]
     assert!(matches!(store.hold(&id), Err(StoreError::Conflict(_))));
     append_now(&mut held, Some(10), vec![message(Role::Operator, "q4")]).unwrap();
     drop(held);
@@ -206,8 +208,6 @@ fn list_export_and_import_move_whole_files() {
     let other = open_store(&Directories::single_root(dir.join("other")));
     let (imported, added) = other.import(&out).unwrap();
     assert_eq!((imported.id(), added), (a.id(), 2));
-    // While a process holds the session, import refuses it (Unix locks).
-    #[cfg(unix)]
     assert!(matches!(other.import(&out), Err(StoreError::Conflict(_))));
     drop(imported);
     let (again, added) = other.import(&out).unwrap();
@@ -224,20 +224,16 @@ fn list_export_and_import_move_whole_files() {
     let (extended, added) = other.import(&longer).unwrap();
     assert_eq!((extended.entries().len(), added), (4, 2));
     drop(extended);
-    let mut forked = fs::read_to_string(&out).unwrap();
-    forked.push_str(
-        &Entry {
-            seq: 3,
-            parent: Some(2),
-            timestamp: String::new(),
-            kind: message(Role::Operator, "elsewhere"),
-        }
-        .to_json()
-        .to_string(),
-    );
-    forked.push('\n');
+    let divergent = open_store(&Directories::single_root(dir.join("divergent")));
+    let (mut forked, _) = divergent.import(&out).unwrap();
+    append_now(
+        &mut forked,
+        Some(2),
+        vec![message(Role::Operator, "elsewhere")],
+    )
+    .unwrap();
     let fork = dir.join("fork.jsonl");
-    fs::write(&fork, forked).unwrap();
+    divergent.export(a.id(), &fork).unwrap();
     assert!(matches!(other.import(&fork), Err(StoreError::Conflict(_))));
     fs::remove_dir_all(dir).unwrap();
 }
@@ -271,12 +267,11 @@ fn a_skill_load_round_trips_and_an_unknown_entry_keeps_its_place() {
     )
     .unwrap();
     let id = session.id().to_string();
-    let path = store.dir().join(format!("{id}.jsonl"));
+    let unknown = json!({"seq":5,"parent":4,"time":"t","type":"telemetry","watts":3});
+    session
+        .append_at(Some(4), "t".into(), vec![Kind::Unknown(unknown)])
+        .unwrap();
     drop(session);
-    // A newer ahi wrote an entry type this one does not know.
-    let mut text = fs::read_to_string(&path).unwrap();
-    text.push_str("{\"seq\":5,\"parent\":4,\"time\":\"t\",\"type\":\"telemetry\",\"watts\":3}\n");
-    fs::write(&path, text).unwrap();
     let reopened = store.open(&id).unwrap();
     assert_eq!(reopened.entries().len(), 5);
     assert_eq!(
@@ -337,11 +332,15 @@ fn a_session_at_its_budget_is_listed_but_takes_no_new_turn() {
     assert!(skipped.is_empty(), "{skipped:?}");
     assert_eq!(rows[0].turns, 1);
     assert!(rows[0].bytes >= SESSION_BUDGET);
-    let service = crate::service::Service::open(&state);
-    let err = service
-        .submit(
-            &id,
-            crate::service::TurnRequest {
+    let runtime = crate::agent::runtime::Runtime::open(&state);
+    let err = runtime
+        .execute(
+            Some(&id),
+            &crate::agent::backend::Selection {
+                gateway: "local".into(),
+                model: "m".into(),
+            },
+            crate::agent::runtime::TurnRequest {
                 mode: Default::default(),
                 skills: Vec::new(),
                 prompt: "more".into(),
@@ -356,7 +355,8 @@ fn a_session_at_its_budget_is_listed_but_takes_no_new_turn() {
                 client: "test".into(),
             },
         )
-        .unwrap_err();
+        .err()
+        .expect("session budget reached");
     assert_eq!(err.kind, "limit");
     assert!(
         err.message.contains("start a new session"),

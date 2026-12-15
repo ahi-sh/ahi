@@ -5,11 +5,12 @@
 **Workflow harness, not a model benchmark.** Build a pre-prompt binary from the merge of #124 (`d44f2f0`) and the candidate binary. On Unix:
 
 ```sh
-python3 scripts/eval-core-prompt.py --baseline /path/to/pre-prompt/ahi \
-  --candidate target/debug/ahi --out target/prompt-eval-offline
+comparison_directory=$(mktemp -d /tmp/ahi-prompt.XXXXXXXX)
+uv run --offline --no-project scripts/eval-core-prompt.py --baseline /path/to/pre-prompt/ahi \
+  --candidate target/debug/ahi --out "$comparison_directory/results"
 ```
 
-By default two real `ahi exec --standalone` binaries talk to a **scripted loopback provider**. The scripted comparison passed all four cases on both binaries (repository fact, scoped edit, catalog without loads, explicit preload). This verifies the apparatus, not that a model answers better. No paid inference was used for these results.
+The historical comparison ran `ahi exec` against a **scripted loopback provider**. Local execution is now the default. Use a temporary output directory outside any checkout so skill discovery sees only the fixture. The scripted comparison passed all four cases on both binaries (repository fact, scoped edit, catalog without loads, explicit preload). This verifies the apparatus, not that a model answers better. No paid inference was used for these results.
 
 To run the same comparison against a model, explicitly add `--live-url <gateway-base-url> --model <served-id>` and set `AHI_EVAL_API_KEY` if needed. Use HTTPS except on loopback. Use a fresh `--out` directory; the runner will not overwrite a previous comparison. No real skill bodies, operator configuration or prior sessions are loaded. Only the comparison process can see the upstream credential; neither ahi nor its tools inherit it.
 

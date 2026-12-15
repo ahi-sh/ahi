@@ -1,10 +1,10 @@
 use super::*;
 use crate::agent::backend::parse_selection;
 use crate::agent::backend::sse::FRAME_CAP;
-// `Caller` is used by the Unix-only cancel tests.
+use crate::agent::backend::tool_loop::ToolRuntime;
 #[cfg_attr(not(unix), allow(unused_imports))]
 use crate::agent::backend::{Caller, ProposedAction, ToolDecision};
-use crate::agent::message::ChatMessage;
+use crate::agent::message::{ChatMessage, ToolPayload, TranscriptRole};
 use crate::agent::thinking::ThinkingLevel;
 use crate::error::ErrorKind;
 use crate::harness::{ModelMetadata, Protocol};
@@ -15,6 +15,7 @@ use serde_json::json;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
+use std::path::Path;
 use std::sync::mpsc;
 use std::thread;
 
@@ -177,7 +178,7 @@ fn write_models(state: &Path, url: &str, model: serde_json::Value) {
 fn backend(state: &Path) -> HttpBackend {
     let workspace = state.join("empty-workspace");
     fs::create_dir_all(&workspace).unwrap();
-    HttpBackend::new(Directories::single_root(state.to_path_buf())).in_workspace(workspace)
+    HttpBackend::new(Directories::single_root(state.to_path_buf()), false).in_workspace(workspace)
 }
 
 #[test]
@@ -1136,7 +1137,7 @@ impl ToolFixture {
     }
 
     fn backend(&self) -> HttpBackend {
-        HttpBackend::new(Directories::single_root(self.state.clone()))
+        HttpBackend::new(Directories::single_root(self.state.clone()), false)
             .in_workspace(self.workspace.clone())
     }
 }
@@ -1193,7 +1194,7 @@ fn read_only_blocks_effects_even_under_a_permissive_policy_and_read_write_is_exp
                 (
                     "delegate",
                     "delegate",
-                    json!({"worker":"unconfigured", "prompt":"change files"}),
+                    json!({"local_profile":"workspace", "prompt":"change files"}),
                 ),
             ]);
         }
@@ -2596,6 +2597,7 @@ fn measure_parallel_read_batch() {
         Default::default(),
         None,
         TurnContext {
+            recorded: false,
             frozen: None,
             scratch: Default::default(),
             local_delegator: None,
@@ -2730,8 +2732,8 @@ fn tools_never_read_the_state_directory_inside_the_workspace() {
     // Run with the state directory nested inside an approved prefix.
     let nested = fixture.workspace.join("src/state");
     fs::rename(&fixture.state, &nested).unwrap();
-    let mut backend =
-        HttpBackend::new(Directories::single_root(nested)).in_workspace(fixture.workspace.clone());
+    let mut backend = HttpBackend::new(Directories::single_root(nested), false)
+        .in_workspace(fixture.workspace.clone());
     let (events, _) = collect_answering(&mut backend, request(), vec![]);
     assert_eq!(
         results(&events),
