@@ -7,13 +7,13 @@ This describes a target layout, not an approved bulk migration.
 
 The first implementation slice establishes `tools`, `tool_policy`, `cli::tool_policy`, and `precommit`, adds the canonical `ahi precommit` CLI with temporary deprecated aliases, and stores typed tool-omission reasons with legacy-string read compatibility. Tool implementations have one file per tool name; common lexical argument preparation and schema construction remain centralized in `tools::mod` for now. CLI entry wiring has moved out of `main.rs`, with precommit-specific handling in `cli::precommit`.
 
-The next slice implements `terminal_host::{rex,hc}` and an operator-only `ahi terminal-host` CLI, and removes delegation's invalid implicit hc connector. The adapters are tested with disposable native-CLI fixtures; live backend interoperability is not yet verified. Runtime/provider extraction, execution/containment restructuring, TUI consolidation, and session-store extraction remain proposals. Existing shared environment, rule-identifier, and audit helpers still reside under `precommit` and have non-precommit callers; the follow-up boundary work must assign those helpers a shared owner rather than duplicate them. See [MIGRATING.md](../MIGRATING.md) for public-command and stored-record compatibility.
+The checkout includes `terminal_host::{rex,hc}`, the operator-only `ahi terminal-host` CLI and the session store in `ahi-durable`. The current release still uses a session service. The [local runtime rewrite plan](STORAGE_FIRST_RUNTIME.md#rewrite-sequence) moves execution into one local runtime and removes `ahi serve` entirely. The layout below describes that target. See [MIGRATING.md](../MIGRATING.md) for current public-command and stored-record compatibility.
 
 ## Design decisions
 
 - Use Rust modules inside the main `ahi` crate by default. Extract a crate only for a demonstrated dependency, safety, or reuse boundary.
 - Keep the existing `ahi-durable`, `ahi-widgets`, `ahi-unix`, and `ahi-win32` crates. Do not introduce a generic `ahi-core` or a crate for every subsystem.
-- No plugin system, general workflow framework, or new coordinator/node binaries.
+- Build the smallest complete local agent runtime first. Defer [tool extension evaluation](TOOLS_AND_IP_ARCHITECTURE.md#after-the-local-runtime). Keep plugin infrastructure and background coordinators out of the foundation.
 - Use temporary deprecated CLI aliases with actionable migration guidance when moving commands into the `precommit` namespace. Do not silently break existing automation or installed Git shims.
 - `terminal_host` is the interface to external terminal multiplexers: Rex is primary, and hc is a supported alternative. External servers own terminal lifetime. This is not a TUI backend, UI-client manager, or agent orchestrator.
 - Separate the agent runtime from terminal chat presentation.
@@ -53,7 +53,7 @@ ahi/
 │   └── ahi-win32/                     # Existing narrow Windows platform boundary
 │       ├── Cargo.toml
 │       └── src/
-├── tests/                             # Cross-module, CLI, service, storage tests
+├── tests/                             # Cross-module, CLI, runtime, storage tests
 ├── examples/                          # Reviewed configuration and usage examples
 ├── scripts/                           # Maintained verification/release tooling
 └── docs/
@@ -62,7 +62,7 @@ ahi/
 
 Existing workspace files not shown are retained. This proposal does not redesign the internal layouts of the widget or platform crates.
 
-`ahi-durable` currently contains the ledger, tool records, and tool-presentation types. Its session/entry/store files above are proposed extractions from `src/session/`, not existing functionality. Conversation resume is not crash recovery.
+`ahi-durable` contains the session schema, store, ledger, tool records and tool presentation types. The current schema defines entries in `session.rs`. The [commit contract](STORAGE_FIRST_RUNTIME.md#commit-contract) describes the proposed recovery changes.
 
 ## Main crate: `src/`
 
@@ -75,7 +75,6 @@ src/
 │   ├── mod.rs
 │   ├── args.rs                        # Command definitions and options
 │   ├── exec.rs                        # Headless turn command and output
-│   ├── serve.rs                       # Server lifecycle/connect commands
 │   ├── session.rs                     # Session list/show/import/export commands
 │   ├── precommit.rs                   # Precommit operator commands
 │   ├── tool_policy.rs                 # Inspect/create tool policy; not execution
@@ -152,17 +151,8 @@ src/
 │
 ├── session/                           # Application-side session integration
 │   ├── mod.rs
-│   ├── recording.rs                   # Execution events → persistent records
-│   ├── restore.rs                     # Persistent records → runtime context
-│   ├── protocol.rs                    # Session-service wire contract
-│   ├── client.rs                      # Local/remote client, no server startup
-│   └── transport.rs                   # Client socket/stdio connection mechanics
-│
-├── service/                           # Server implementation and process lifetime
-│   ├── mod.rs
-│   ├── server.rs                      # Requests, subscriptions, turn supervision
-│   ├── lifecycle.rs                   # Start, discover, stop, shutdown
-│   └── transport.rs                   # Listener and server connection handling
+│   ├── recording.rs                   # Commit requests and storage acknowledgements
+│   └── restore.rs                     # Persistent records → runtime context
 │
 ├── terminal_host/                     # Interface to external terminal multiplexers
 │   ├── mod.rs                         # Targets, handles, operations, observed results
@@ -232,7 +222,7 @@ src/
     └── shlex.rs
 ```
 
-Unit tests remain beside their owners; the tree omits most test modules and individual check/provider implementations. Splitting client and server transport responsibilities does not require duplicating shared framing helpers: place any genuinely shared wire helpers with the session protocol.
+The tree omits most test modules and individual check and provider implementations. Keep existing tests beside their owners.
 
 ## Vocabulary and ownership
 
@@ -267,15 +257,15 @@ The `precommit` name does not restrict the subsystem to Git's `pre-commit` stage
 
 `agent` owns a turn's lifecycle, model/tool iteration, approval waits, cancellation, and typed events. It must not import the terminal UI or concrete HTTP adapters. `providers` and `tools` implement the internal contracts needed by the runtime; application wiring selects implementations. These are ordinary internal Rust interfaces, not extension/plugin APIs.
 
-The CLI, TUI, and service are entry points to that runtime. They must not contain separate implementations of the turn loop. The TUI presents approval requests; policy owns the authority of the answer and the executor enforces it before effects occur.
+The TUI, exec and local children call the same turn loop directly. The TUI presents approval requests. Policy determines the scope of the answer. The executor requires current authorization and, for recorded turns, a confirmed intent before dispatch.
 
 ### Persistence
 
-`ahi-durable` owns persistent representations and storage. `ahi::session` owns conversion to and from application execution and the service-facing session API.
+`ahi-durable` owns persistent representations and storage. `ahi::session` owns the local session handle, conversion between runtime and stored types, and recovery views.
 
 `tool_presentation.rs` contains a persisted data model, not a rendering adapter: structured tool details and execution duration, without widgets, colors, layout, or diff rendering. Details that cannot be retained use a typed omission reason; application presentation code supplies the human-readable wording. Historical string reasons remain readable and preserve their original text through an explicit legacy variant. Newly written typed reasons require a reader that supports the object representation; see the migration guide before downgrading.
 
-The store receives its location from the application. It does not discover global configuration, contact a provider, or create TUI rows. Transcript, runtime context, and wire responses may be different projections of the same stored records; they must not become competing authoritative stores.
+The store receives its location from the application. It does not discover global configuration, contact a provider, or create TUI rows. The transcript, provider context and exec result are separate views of the same records.
 
 Session extraction does not choose a new database or introduce automatic replay, recovery, or restored approval grants. Those require separate format and behavior decisions.
 
@@ -286,7 +276,7 @@ Session extraction does not choose a new database or introduce automatic replay,
 Three boundaries stay separate:
 
 1. **Terminal control:** `terminal_host::{rex,hc}` starts programs, inspects process evidence, captures bounded snapshots, sends input/keys, interrupts, and requests termination. Handles include the backend and execution namespace; native terminal IDs are distinct from ahi session IDs. Native Windows and WSL require separately selected targets. Local hc handles must not be moved to another machine's core.
-2. **Structured agent communication:** delegation uses ahi's session API through an explicitly configured connector such as `ssh {worker} ahi connect`. `hc connect` carries hc JSON-RPC, not ahi's methods. Removing the nonexistent `hc connect --worker` default resolves the invalid assumption in #75; automatic label discovery remains unimplemented. The service client still lives under `service`; its proposed move is separate work.
+2. **Local delegation.** The runtime admits a child under the parent's permission ceiling and records its session ID. The rewrite retires the current `ahi connect` bridge and remote session delegation. Terminal handles cannot authorize or identify an agent run.
 3. **Advisory reporting:** `program_status` emits OSC 7501 without backend-specific adapters or negotiation. Reports do not authorize actions or prove process completion. Live receipt by either backend remains to be checked separately.
 
 The implemented operator command defaults to Rex; hc requires `--backend hc`. Every call explicitly selects a server/core and session. There is no availability fallback or target configuration file in this slice. Calls do not retry, including after uncertain creation or partial submission. `--dry-run` validates and prints native requests without launching a process. Model tools and their authorization remain unchanged; terminal hosting is not exposed to the model.
@@ -310,7 +300,7 @@ Contract sources: hc 0.1.21's installed `hc schema`; Rex's [CLI](https://www.sup
 
 `dev` provisions and enters an environment. Containment governs what the executing process can access: files, processes, network, and credentials. A container launcher or in-process path check is not by itself a complete security boundary.
 
-When tools run in `ahi serve`, that service must be inside the intended containment boundary. Isolating only its TUI client does not isolate tool execution. The proposed `sandbox` module does not imply that all these controls exist today.
+Place the process that executes tools inside the intended containment boundary. Apply the same rule to local child processes. The proposed `sandbox` module does not imply that all these controls exist today.
 
 ### Configuration and presentation
 
@@ -344,15 +334,15 @@ ahi precommit migrate                 → cli::precommit
 
 ## Dependency rules
 
-1. Headless execution and service execution do not import TUI modules.
+1. Headless execution and the local runtime do not import TUI modules.
 2. The runtime depends on internal model/tool contracts, not concrete provider HTTP implementations.
 3. Widgets know nothing about sessions, credentials, or execution policy.
 4. Persistent records contain no terminal rendering types.
 5. Provider adapters do not control the tool loop.
 6. Tool execution has no model-accessible path around authorization and enforcement.
 7. Skills, model output, and tool results cannot create authority.
-8. The session client does not depend on server startup or the server implementation.
-9. Terminal-host control, ahi session transport, and advisory program status remain separate; none grows into an embedded coordinator.
+8. Local session operations call the runtime directly and require no server, socket or wire dispatcher.
+9. Terminal-host control, local session execution and advisory program status remain separate.
 10. A new crate requires a demonstrated boundary, not naming symmetry.
 
 ## Migration assessment
@@ -369,12 +359,12 @@ ahi precommit migrate                 → cli::precommit
 | Precommit dispatch and command logic in `main.rs` | `src/cli/precommit.rs` |
 | `src/chat/` presentation and interaction | `src/tui/chat/` |
 | `src/program_status.rs` | Remains backend-neutral; no terminal-host dependency |
-| Implicit worker connector inside delegation | Removed; explicit ahi-protocol connector required |
+| Worker connectors inside delegation | Remove remote session delegation. Admit local children through the runtime. |
 | External terminal control | Implemented in `src/terminal_host/`, operator CLI in `src/cli/terminal_host.rs` |
 | Persistent types/store in `src/session/` | `crates/ahi-durable/` |
 | Session recorder and runtime conversion | `src/session/` |
-| Service wire/client code | `src/session/protocol.rs`, `client.rs`, `transport.rs` |
-| `src/serve.rs` | CLI adapter plus `src/service/lifecycle.rs` |
+| Turn supervision, approvals and child admission in `src/service/mod.rs` | Local execution in `src/agent/` with recording in `src/session/` |
+| Service wire, client, bridge and `src/serve.rs` | Remove after local callers and verification have migrated. |
 | Headless command behavior in `src/exec.rs` | CLI adapter; shared execution remains in `agent` |
 | `src/sandbox.rs` | `src/execution/sandbox.rs` |
 | `src/dev.rs` | `src/dev/`, with CLI handling separated |
@@ -389,6 +379,6 @@ Sequence approved moves in small units, migrate callers directly, and verify eac
 - Consider target configuration or pre-operation availability selection only if needed; never fail over an operation already started. Focus, UI-client management, and orchestration remain out of scope.
 - Decide whether the next development-environment milestone is reproducibility, enforced containment, or both.
 - Assign shared environment construction, identifier validation, and execution-audit helpers to their actual owners; their current reuse from `precommit` is not the desired end-state layering.
-- Define which persistent types and storage operations move into `ahi-durable` in the next extraction, without introducing new recovery semantics.
+- Validate the proposed transaction format, writer exclusivity and recovery behavior against the [local completion criteria](STORAGE_FIRST_RUNTIME.md#when-the-foundation-is-complete).
 - Record the introduction and removal versions for the temporary deprecated CLI aliases when scheduling releases, honoring the documented minimum support window.
 - Reconcile this module-first plan with the earlier crate-oriented proposal in issue #56. That issue's new crates, binaries, and versioning changes are not prerequisites here.

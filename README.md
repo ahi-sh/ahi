@@ -614,7 +614,7 @@ For children, sessions, runs, and turns, see the [delegation glossary](#delegati
 | **Containment / development environment** | Containment restricts what a process can access. `ahi dev` launches a development container; software path checks and terminal multiplexing are not OS sandboxes. |
 
 See the [module plan](docs/MODULE_STRUCTURE.md) for implemented versus proposed ownership.
-The [storage-first runtime audit](docs/STORAGE_FIRST_RUNTIME.md) evaluates local execution, tool recovery, and performance against Pi Durable. It describes a proposed change to session hosting.
+The [local runtime rewrite plan](docs/STORAGE_FIRST_RUNTIME.md) proposes removing `ahi serve` entirely. It covers tool recovery, performance measurements and the [later evaluation of tool extensions](docs/TOOLS_AND_IP_ARCHITECTURE.md#after-the-local-runtime). The commands above describe the current release.
 
 ## Files and directories
 

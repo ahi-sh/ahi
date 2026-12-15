@@ -1,10 +1,12 @@
 # Storage-first execution in ahi
 
-Design audit and recommendation, December 2026. No runtime behavior changes here.
+Design audit and rewrite plan, December 2026. The current release still includes the session service. The sections below distinguish observations about that release from the target design.
 
-**Start from main. Extract the execution logic that already works in the service into one local session owner. Make its storage commits control when work may proceed. Switch the TUI and exec defaults together after both use that owner.** Keep the draft as a reference for request identity, call progress and recovery cases. Do not merge its default switch in isolation.
+**Build the smallest complete local agent runtime first.** Remove `ahi serve` entirely. A chat, a headless turn and a local child each call the same Rust runtime directly. The running process owns execution. The session file holds the facts needed to resume. No session server, local RPC, background coordinator or remote adapter remains in the target.
 
-An operator should be able to start ahi without a session service, close the process, and reopen a specific session. The record must explain what finished, what can safely continue and what needs inspection. A stopped process makes no progress. If a job must run after the terminal closes, an explicitly chosen worker must stay alive.
+Start from main. Use the draft for recovery cases and discard its separate runtime and routing switch. Each stage of the [rewrite](#rewrite-sequence) has an acceptance criterion. The [domain package plan](TOOLS_AND_IP_ARCHITECTURE.md#after-the-local-runtime) keeps IP, signal and HDL outside the rewrite. Plugin development starts only after the local runtime passes the [completion criteria](#when-the-foundation-is-complete).
+
+The first complete workflow is small. Open a session, accept a prompt, ask a model, authorize and execute tools, commit the answer, exit and reopen by ID. Interrupt it at any step. The record must show what completed, what can safely continue and what needs inspection. Reopening a session alone must cause no inference or tool execution.
 
 ## What the comparison establishes
 
@@ -20,7 +22,7 @@ This audit compares [main at 85cafc1](https://github.com/ahi-sh/ahi/tree/85cafc1
 | --- | --- | --- |
 | Blocker | [Tool execution](https://github.com/ahi-sh/ahi/blob/2a9ac22/src/agent/backend/tool_loop.rs#L300-L369) sends an event and runs. The [receiver](https://github.com/ahi-sh/ahi/blob/2a9ac22/src/service/mod.rs#L1348-L1360) writes later. [The recorder](../src/session/recorder.rs#L118-L144) latches failures. | A permitted file edit can succeed without a session record of the call. A second provider request can follow. Reproduced on both revisions. |
 | Blocker | [append_at](../crates/ahi-durable/src/store.rs#L320-L401) writes separate JSON lines and syncs only batches containing a turn or child task. It decodes UTF-8 before cutting the incomplete tail. | Cutting a file after the submission line exposed an intent without its prompt. Cutting a multibyte character made the file unreadable. A successful channel send also gives no power-loss guarantee. |
-| Blocker | [Runtime::submit and settle](https://github.com/ahi-sh/ahi/blob/2a9ac22/src/runtime/harness.rs#L102-L200) use one replaceable pending slot and ignore the saved digest on retry. | Submitting A then B and settling A's answer closed B. Retrying B with different text returned that answer. Both cases reproduced. The [service admission checks](../src/service/mod.rs#L770-L846) are stronger. |
+| Blocker | [Runtime::submit and settle](https://github.com/ahi-sh/ahi/blob/2a9ac22/src/runtime/harness.rs#L102-L200) use one replaceable pending slot and ignore the saved digest on retry. | Submitting A then B and settling A's answer closed B. Retrying B with different text returned that answer. Both cases reproduced. The [service admission checks](https://github.com/ahi-sh/ahi/blob/85cafc1/src/service/mod.rs#L770-L846) are stronger. |
 | High | [The TUI switch](https://github.com/ahi-sh/ahi/blob/2a9ac22/src/tui/mod.rs#L77-L108) selects the existing standalone backend. [exec](../src/exec.rs#L245-L265) still probes for a service by default. The prototype has no production caller of `Runtime::open`. | Recorded CLI traces contained `tool_started` but no `submission`. Standalone lacks service-side local delegation injection, live attach and the full turn ledger. The [piped CLI check](https://github.com/ahi-sh/ahi/blob/2a9ac22/tests/cli.rs) returns before interactive engine selection. |
 | High | [Recovery](https://github.com/ahi-sh/ahi/blob/2a9ac22/src/runtime/harness.rs#L282-L359) treats a tool start and command spawn as independent work. It scans only after the last closed turn for calls. | One interrupted command produced two reports. A close after cancellation can hide an unresolved effect. A proposed call without a start has no recovery state. |
 | High | [Root selection](https://github.com/ahi-sh/ahi/blob/2a9ac22/src/runtime/harness.rs#L242-L260) scans the directory and picks its oldest readable root. [Locks](../crates/ahi-unix/src/lib.rs#L179-L203) cover one file on Unix and report success unconditionally on non-Unix. | An older import or a skipped corrupt file can change identity. Concurrent first opens can create different roots. A directory of independent ahi sessions is the wrong scope for a singleton. |
@@ -32,32 +34,31 @@ Eight draft harness tests passed. They exercise the prototype directly. The CLI 
 
 | Draft | Keep | Change before adoption |
 | --- | --- | --- |
-| [Runtime prototype](https://github.com/ahi-sh/ahi/commit/1d59e44) | Open, submit, inspect and follow as the public concepts | Put those operations on the existing session owner. Eliminate the prototype's independent pending state. |
+| [Runtime prototype](https://github.com/ahi-sh/ahi/commit/1d59e44) | Open, submit and inspect as local operations | Put those operations on the existing session owner. Eliminate the prototype's independent pending state. |
 | [Submission intent](https://github.com/ahi-sh/ahi/commit/4f596c3) | A client can look up a submission after a lost acknowledgement | Commit request identity and input together. Enforce the same conflict checks during and after a run. |
 | [Call intent](https://github.com/ahi-sh/ahi/commit/4d879a5) | Separate logical dispatch from observed OS spawn. Default to no retry. | Use a verified storage receipt to release work. Derive progress events from the committed call state. |
-| [Local TUI default](https://github.com/ahi-sh/ahi/commit/2a9ac22) | Local execution as the normal user experience | Change routing last. The old `--standalone` flag must reject a conflicting remote destination instead of becoming a warning that permits remote execution. |
+| [Local TUI default](https://github.com/ahi-sh/ahi/commit/2a9ac22) | Direct local execution | Replace both engine choices with one local path in TUI and exec. Retire the routing flags. |
 
 ## Target design
 
 ```text
-ahi tui       ahi exec       local child       optional remote adapter
-    └────────────┴────────────────┴────────────────────┘
-                     typed session operations
-                                │
-             session owner, one writer per session
-               ├── ahi-durable   commits, reads, revision
-               ├── agent         turn and call state, cancellation
-               ├── ahi-policy    decisions and scoped authorization
-               └── providers and tools through typed interfaces
-                                │
-              snapshots and revision notifications
+ahi tui             ahi exec             local child
+   └───────────────────┼──────────────────────┘
+               direct Rust calls
+                       │
+          one local owner per open session
+            ├── agent          turn, approvals, cancellation
+            ├── session        recording and recovery
+            │   └── ahi-durable     session file and writer lock
+            ├── ahi-policy     scoped authorization
+            └── providers and built-in tools
 ```
 
 **Keep the owner small.** Use one serialized decision path per session. Run slow provider work and approved tools outside it. Return typed completions to the owner. Never hold the session state mutex across network I/O, a tool run or an approval wait. Retain the writer lock for the lifetime of the owner. Different sessions can run concurrently. This lock cannot prevent two sessions from editing the same workspace.
 
 The data model needs four kinds of information. Keep immutable messages on the conversation tree. Keep accepted submissions, generation attempts and call states addressable by ID. Keep the operator's current selection and child links outside provider history. Treat streamed text, spinners and terminal rows as replaceable views. Recovery reads the latest committed work state. It never plays UI events back through an executor.
 
-Use the [module plan](MODULE_STRUCTURE.md#dependency-rules) as the ownership guide. The session and store extraction into `ahi-durable` has already happened. Keep turn transitions in `src/agent`, storage conversion in `src/session`, and protocol translation in the optional service. Keep HTTP and terminal types out of the transition logic. The existing [local service transport](../src/service/client.rs#L224-L251) already avoids a socket but still constructs a wire request. Call the typed methods directly. Do not add a second public harness or generic task framework.
+Follow the [module boundaries](MODULE_STRUCTURE.md#dependency-rules). Keep turn transitions in `src/agent` and conversion to durable records in `src/session`. Keep HTTP and terminal types out of the transition logic. The existing [local service transport](https://github.com/ahi-sh/ahi/blob/85cafc1/src/service/client.rs#L224-L251) already avoids a socket but still constructs a wire request. Bypass that dispatcher. An internal function call can return a typed result or error. A local progress channel can carry display updates. Neither needs a session protocol.
 
 ### Hosting and session identity
 
@@ -65,10 +66,9 @@ Use the [module plan](MODULE_STRUCTURE.md#dependency-rules) as the ownership gui
 | --- | --- |
 | Start a new chat or exec turn | Create a new session in the selected state directory. No daemon startup, discovery or health check. Defer creation until a recorded input needs it. |
 | Resume by ID | Open exactly that ID. Show the last committed state and unresolved work before any new inference. If busy, identify the conflict and offer a read-only view. Never silently change execution hosts. |
-| Inspect or follow | Read complete committed revisions without acquiring a writer lock. A reader must never truncate a file. Local steering belongs to the owner. Cross-process steering needs an explicit connection. |
-| Continue after terminal exit | Use an explicitly supervised worker, for example a child in Rex. Give it its own session ID and durable parent link. Closing a viewer and cancelling work are separate actions. |
-| Remote attach or shared control | Retain `ahi serve`, `connect`, `--via` and explicit sockets during migration as adapters. Preserve peer checks and version negotiation. No dependency on them for local work. |
-| Request no history | Use an in-memory implementation of the same state transitions. Disclose the absence of recovery. Reject a recording-only host or resume combination before accepting sensitive input. |
+| Inspect an active session | A second process can inspect complete records read-only. It cannot truncate, approve, submit or cancel work in the owner. The owner alone reports confirmed progress while it runs. |
+| Exit | Stop admitting work. Request cancellation, drain owned calls within a deadline, record unknown effects where necessary and release the lock. A stopped process makes no progress. |
+| Request no history | Run the same transitions in memory. Disclose the absence of recovery. Reject a combination with resume before accepting sensitive input. |
 
 Treat the existing [chat queue](CHAT_QUEUE.md) as editable drafts until dispatch. Preserve pause, reorder, selected skills and dispatch-time mode selection. If durable queueing is desired, make explicit acceptance persist the input separately from the transcript. Promote it only at dispatch. Do not put unsent drafts into model history or start paid work on reopen. Start with one active turn and a busy response for a second submission.
 
@@ -79,7 +79,7 @@ Prefer **one versioned JSONL file per session** for the first implementation. Th
 1. Validate the current revision and transition. Encode one complete transaction before appending. Read bytes to the last complete frame before decoding. Discard only a demonstrably incomplete tail under the writer lock. Report interior corruption and invalid complete frames.
 2. Wait for the required storage acknowledgement before accepting input, releasing an effect, issuing dependent work or reporting completion. Sync these boundaries and new-file directory metadata. Keep token deltas and command output previews off this path. Publish committed revisions only after acknowledgement. Readers that require that guarantee must obtain a confirmed revision from the owner or wait for writer handoff. File visibility alone cannot prove a sync completed.
 3. On an uncertain write or sync failure, stop scheduling, cancel outstanding work where possible, and return an explicit storage failure. Reopen and resolve the request by ID before deciding what happened. Never downgrade a recorded turn to memory-only operation.
-4. Maintain request, active path, pending call and child indexes as commits arrive. Use a rebuildable catalog for listing only. Page transcript windows. Snapshot and register a watcher at the same revision. Send bounded revision ranges. A gap requires a new snapshot. Stream tentative text separately.
+4. Maintain request, active path and pending call indexes as commits arrive. Page transcript windows. The local view can refresh from a known revision if it misses a progress update. Stream tentative text separately. Defer catalogs and subscription infrastructure until measurements justify them.
 
 A prefix log still costs a scan of the selected session. Evaluate SQLite with indexed submissions, calls and conversation heads if large-session reopen, memory, or atomic cross-conversation updates exceed measured budgets. It would simplify indexed recovery and concurrent readers at the cost of a new dependency and migration. It cannot make an external command atomic with its result. Avoid maintaining two authoritative stores. [Pi Durable's storage notes](https://github.com/earendil-works/pi/blob/main/packages/durable/README.md#storage) also distinguish process failure from power loss. Validate each supported platform before promising either guarantee.
 
@@ -113,9 +113,9 @@ Keep scheduling and recovery separate in exhaustive matches on the existing type
 
 ### Capabilities worth retaining
 
-- **Discovery and bounded reads.** Keep `inspect_repo`, `inspect_source`, `git_inspect`, symbol lookup, file slices, `read_files` and scoped search. Preserve build evidence and optional HDL, signal and IP packages. Advertise applicable capabilities under policy. Avoid putting every schema on every request.
+- **Discovery and bounded reads.** Keep `inspect_repo`, `inspect_source`, `git_inspect`, symbol lookup, file slices, `read_files` and scoped search. Preserve build evidence. Advertise applicable capabilities under policy. Avoid putting every schema on every request.
 - **Edits with evidence.** Keep preview, dry run, prevalidation, multi-hunk edits and hash checks. [edit_files](../src/tools/edit_files.rs#L445-L525) replaces paths individually and attempts rollback on handled failures. Its [undo snapshots](../src/tools/checkpoint.rs#L47-L85) are bounded and volatile. Persist before and after evidence for each path. Do not promise crash-atomic multi-file edits. Keep undo data private, bounded and separate from the model transcript.
-- **Children with independent lifetimes.** Keep the child session, parent task link, permission ceiling and fresh admission. Reserve a stable child ID in the parent before launch. A retry finds the same child and run. Repair a missing parent summary from the child result. Never use terminal output as proof of completion. Keep local child execution available without Rex. Require an explicit host for detached lifetime.
+- **Local children.** Give each child its own session, a durable parent task link, a permission ceiling and fresh admission. Reserve a stable child ID in the parent before launch. A retry finds the same child and run. Repair a missing parent summary from the child result. The parent process owns local child execution. Keep terminal hosting separate. A terminal transcript cannot prove completion.
 - **Limits and audit.** Keep path confinement, mode rules, explicit skills, capped outputs, process cancellation, per-turn deadlines and provider request-size checks. Apply the same recording contract to explicit skill loads before inference. Leave precommit, container launching and terminal control outside the runtime migration.
 
 ## What to make faster
@@ -154,17 +154,66 @@ The important difference is seven fewer provider round trips. The two grouped va
 4. **Keep persistence off the rendering path.** Count durable flushes per read group and effect, bytes per result, queue lag and p95 commit time. Combine related transitions when safe. Never acknowledge a mutation before its required commit. Measure transcript paging, slow subscribers and time to first usable frame.
 5. **Profile request construction.** The [provider loop](../src/agent/backend/http.rs#L376-L449) builds the next request from history on each round. Measure encoding cost and prefix reuse before caching unchanged parts. Invalidate on branch, tool, model, policy and instruction changes. Verify all three protocols and keep exact final size checks.
 
-For a release decision, compare cold and warm local start, an already running service, first useful frame, resume and first request separately. Include a 64 MiB history, many unrelated sessions, mixed reads and writes, denied calls, and concurrent children. Report distributions and peak memory. The data above cannot justify a process-startup or end-to-end latency claim.
+Measure cold and warm local start, first useful frame, resume and first request separately. Include a 64 MiB history, many unrelated sessions, mixed reads and writes, denied calls, and concurrent children. Report distributions and peak memory. The data above cannot justify a process-startup or end-to-end latency claim.
 
-## Migration and acceptance
+## Rewrite sequence
 
-1. **Close the recording gap on main first.** Make the execution path wait for a fallible commit before an approved edit and before its continuation. Start where [the provider hands off calls](../src/agent/backend/http.rs#L412-L446) and [the service consumes results](../src/service/mod.rs#L1198-L1295). Extend to commands, explicit skills, reads, child launches and model attempts. A UI or subscriber must never be responsible for committing an effect.
-2. **Move existing admission and completion into the shared owner.** Retain digest, mode, ordered skills, budget, cancellation, ledger and delegation checks. Exercise identical requests through local exec, TUI and the explicit service. Preserve the [turn protocol invariants](../specs/README.md). Remove duplicate recorder ownership.
-3. **Introduce the new commit format and recovery together.** Keep schema 1 readable. Use a distinct version and storage location for new writes. Prevent older writers from extending records whose execution state they cannot interpret. Preserve original files during conversion. Verify branch, unknown entry, replay, export and import behavior. Update exact member versions, root pins, lockfile and migration notes. Roll back to the untouched original only before new work starts. Preserve newer work for recovery after that point.
-4. **Change defaults after parity.** Run without a socket, with a stale socket, and with an unrelated live service. All three must select the same local path. Test a locked session, revocation during recovery, no-history, child interruption and lost acknowledgements. Retain explicit remote access. Document that the old standalone flag cannot silently redirect work.
-5. **Defer generalization.** Add cross-process steering, persistent queued inputs, fork navigation or compaction only for a demonstrated workflow. A process that owns multiple conversations, a general extension registry and a second storage engine are unnecessary for the first release.
+Each stage has a condition for moving on. Keep the existing service usable during the transition. Remove it as soon as its local responsibilities have moved. Freeze the wire protocol during the transition. Do not add a replacement transport or preserve a hidden server mode.
 
-### Verification evidence and next checks
+### 1. Make a recorded edit safe
+
+Start with the [recording conflict reproduced below](#verification-evidence-and-next-checks). At the [provider handoff](../src/agent/backend/http.rs#L412-L446), separate the decision to execute from progress reporting. Return a storage failure directly to the running turn. Require confirmation of the call intent before dispatch and of its result before another provider request. Apply this in the execution path shared by both current front ends. A successful channel send cannot satisfy the check.
+
+**Pass when** the control edit completes and the conflict case leaves the file unchanged, returns failure and sends no second request. Fail the result write after an edit too. Show unknown effects and prevent an automatic repeat. This stage addresses ordering. Crash consistency also requires stage 2.
+
+### 2. Establish the durable session boundary
+
+Implement the [commit contract](#commit-contract) in `ahi-durable`. Enforce the writer lock on each supported platform or refuse a write when exclusivity cannot be established. Commit input and request identity together. Bind completion to the active run and store its exact outcome. Keep schema 1 readable. Convert into a distinct versioned location and preserve the original. Reject incompatible writers. Update published member versions, exact pins, the lockfile and migration notes together.
+
+**Pass when** a second writer cannot enter, a retry of the same ID and input returns the same work, different input conflicts, and a competing submission cannot replace the active run. Terminate at each boundary and reopen. Verify torn UTF-8 tails, interior corruption, interrupted effects, unknown entries, branches and export/import. Revert to an old file only before new work starts. Preserve the new history after it diverges.
+
+### 3. Give local exec one complete turn
+
+Extract admission, run identity, mode and skill checks, budgets, approval waits, cancellation, deadlines and the effect ledger from the [current service](https://github.com/ahi-sh/ahi/blob/85cafc1/src/service/mod.rs#L763-L1037). Put them in the local owner. Move model and tool iteration out of the HTTP adapter. Route `ahi exec` and headless execution directly through this path. Cover commands, explicit skill loads, grouped reads and provider attempts with the same recording contract.
+
+**Pass when** a disposable headless run performs a real read, an approved edit and a denied call against a loopback provider. Compare file bytes, provider requests, result JSON, exit status and reopened history. An unattended approval must fail closed. A retry after a lost acknowledgement must not repeat the edit.
+
+### 4. Move chat and local children onto that path
+
+Replace the TUI engine selector and both front-end recording paths with the same owner used by exec. The TUI handles input, approval prompts and display. Preserve queue behavior, provider replay, partial-answer notices and cancellation. Give each local child the same runtime with its own session. Recheck the parent's authority before each admission. Keep local tools usable without Rex.
+
+**Pass when** matching TUI and exec requests produce equivalent committed results under the same policy. Check cancellation during a command, policy revocation on reopen, a locked session, no-history, child interruption and follow-up. Reopening must never automatically repeat work. Compare actual terminal output with session history.
+
+### 5. Delete the session service
+
+| Remove | Preserve or replace |
+| --- | --- |
+| `ahi serve` including start, stop and version, `ahi connect`, `ahi version protocol` | Keep release version reporting and `ahi session list/show/export/import`. |
+| Session `--socket`, `--via`, `--standalone`, implicit socket discovery, startup checks and reconnect | Keep `ahi`, `ahi tui`, `ahi exec`, `--session`, `--state-dir` and terminal resume by session ID. Reject obsolete routing options. Never execute a remote request locally by accident. |
+| `src/serve.rs`, `src/service/`, `src/agent/backend/service.rs`, wire dispatch and subscription handlers | Keep local supervision and a single writer in the runtime. Remove service-only imports, configuration, diagnostics and protocol version checks. |
+| `AHI_DELEGATE_VIA`, remote session delegation, cross-process approval and live steering | Reject obsolete connector configuration for delegation. Do not reinterpret a remote worker label as a local grant. Preserve independent policy-gated SSH commands and model provider connections. |
+| Service-mediated Rex launch, claim and follow-up | Preserve operator terminal control, child history and lineage. Defer detached agent supervision. Do not silently downgrade an existing detached request to an in-process child. |
+
+Publish migration instructions with the breaking change. Operators must finish or explicitly cancel old jobs using the old binary before retirement. Never kill a running daemon or remove its files during upgrade. Update the README, CLI help, `just tui-dev`, terminal resume arguments, smoke scripts, skills and examples. Move the applicable [turn invariants](../specs/README.md) and [state-machine checks](../tests/dst.rs) onto the local owner before retiring service-specific coverage.
+
+**Pass when** TUI and exec start directly in all three cases. Test with no socket, a stale socket and an unrelated listener in the old location. The listener receives no connection. Removed commands and flags fail before any effect. The deployed binary exposes no session listener or bridge.
+
+## When the foundation is complete
+
+All five stages must pass. Verify the ordinary local workflow on a build without domain packages. Keep the full workspace checks to catch regressions in the existing distribution.
+
+```sh
+cargo build --locked --no-default-features --bin ahi
+just check-features
+just check-arch
+just check
+```
+
+Use disposable state and scripted loopback model replies for execution checks. Compare the [performance baselines](#measured-on-the-draft) under the same workload. Report cold start, time to first usable frame, grouped read latency, request count, storage flushes and resume cost independently. A faster run that skips an approval or loses a record fails.
+
+Only then evaluate [fast tool extensions](TOOLS_AND_IP_ARCHITECTURE.md#after-the-local-runtime). Defer persistent queues, multiplayer, remote adapters, fork navigation, background compaction and a second storage engine. None is required to close and reopen a correct local turn.
+
+## Verification evidence and next checks
 
 Both revisions were built from clean Git archives with locked, offline dependencies. In the control run, an approved `edit_file` changed one disposable file and the turn closed. In the fault run, the loopback fixture appended a blank line to the disposable session immediately before returning the first tool call. This triggered the writer length check. On **both revisions**, the edit ran, the provider received two requests and exec returned exit 0 with `status=ok` and `recording_error`. Only the header and operator message remained as session records. Policy allowed the edit. The failure was in persistence ordering.
 
@@ -178,4 +227,4 @@ cargo test --release --locked --offline --all-features --lib runtime::harness::t
 cargo test --release --locked --offline --all-features --lib measure_parallel_read_batch -- --ignored --nocapture
 ```
 
-For the [offline verification procedure](../.agents/skills/verify-live-harness/SKILL.md#session-recording-failures), use disposable state only. Instrumented file cuts and writer conflicts do not simulate a power outage. Still required before adoption are process termination at each commit boundary, real filesystem sync failures, competing writers on supported platforms, interactive parity, and remote disconnect recovery. No live model was used.
+For the [offline verification procedure](../.agents/skills/verify-live-harness/SKILL.md#session-recording-failures), use disposable state only. Instrumented file cuts and writer conflicts do not simulate a power outage. Process termination, filesystem sync failures, competing writers, interactive parity and service removal still require verification during the rewrite. No live model was used.
