@@ -1,6 +1,6 @@
 # Local exec
 
-`ahi exec` and `ahi exec --headless` now use the local process even when a daemon is listening. Existing `--standalone` scripts have the same behavior. A script that depends on a service must select it explicitly with `--socket <path>` or `--via <command>` during the transition. A writer conflict stops local execution. Inspect the session or wait for its owner to release it. The TUI still has its own routing.
+`ahi exec` and `ahi exec --headless` now use the local process even when a daemon is listening. Existing `--standalone` scripts have the same behavior. A script that depends on a service must select it explicitly with `--socket <path>` or `--via <command>` during the transition. A writer conflict stops local execution. Inspect the session or wait for its owner to release it. The TUI uses the local runtime. A chat that holds a session prevents a second writer. Use `ahi session show <id>` for read-only inspection.
 
 # Session transactions
 

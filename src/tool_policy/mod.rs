@@ -20,6 +20,8 @@ pub(crate) use config::{load, load_file};
 
 use std::path::Path;
 
+pub(crate) const WORKSPACE_DELEGATION_SELECTOR: &str = "local:workspace";
+
 pub(crate) fn workspace_file(root: &Path) -> std::path::PathBuf {
     let primary = root.join(FILE_NAME);
     if primary.symlink_metadata().is_err() && root.join(LEGACY_FILE_NAME).symlink_metadata().is_ok()

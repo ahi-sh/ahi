@@ -1,17 +1,4 @@
-//! `delegate`: hand a task to a worker and wait for its answer.
-//!
-//! The worker is another `ahi serve`. An explicitly configured
-//! `AHI_DELEGATE_VIA` command carries ahi's session protocol over stdio;
-//! `{worker}` is replaced after argv splitting. The operator's connector
-//! resolves labels to workers. Neither `hc connect` nor a Rex terminal
-//! control connection speaks ahi's protocol. There is no implicit connector.
-//!
-//! One call is one turn on the worker: a session is created on the worker
-//! (continuing `task` when given) in the directory its server runs in, the
-//! prompt is submitted unattended with the call's timeout, and the turn's
-//! result document becomes the tool result: the answer, the status, and the
-//! worker's `effects`, which is what a coordinator reads before deciding
-//! whether to look at the working directory again.
+//! A workspace child runs in the parent process. Remote labels require an explicit connector.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -73,35 +60,16 @@ pub(crate) fn via_command(worker: &str) -> Result<Vec<String>, String> {
         .collect())
 }
 
-/// In-process sub-agent launcher injected by `Service` when running a turn.
-/// Allows `delegate` to spawn detached local worker sessions backed by
-/// `ahi-durable` without importing `service` from `tools`.
 pub(crate) trait LocalDelegator: Send + Sync {
-    fn spawn(
+    fn execute(
         &self,
-        worker: &str,
         prompt: &str,
         task: Option<&str>,
         timeout_secs: u64,
+        cancel: &AtomicBool,
     ) -> Result<Outcome, &'static str>;
 }
 
-/// Format the immediate tool result returned to the parent model when a local
-/// detached worker starts running.
-pub(crate) fn format_local_started(
-    task_id: &str,
-    worker: &str,
-    session: &str,
-    run_id: &str,
-) -> String {
-    format!(
-        "status: running\ntask_id: {task_id}\nworker: {worker}\nsession: {session}\nrun_id: {run_id}\neffects: unknown\nresume: ahi tui --session {session}\n\nDetached local worker started in its own durable session. You can continue answering the operator now; progress and completion appear in the parent chat. Pass task: \"{session}\" in a later delegate call to send a follow-up turn to this worker."
-    )
-}
-
-/// Route `delegate`: explicit `AHI_DELEGATE_VIA` remote connector takes
-/// precedence; otherwise fall back to the injected in-process `Service`
-/// sub-agent runner when available.
 pub(super) fn run_with_local(
     local: Option<&dyn LocalDelegator>,
     worker: &str,
@@ -110,11 +78,13 @@ pub(super) fn run_with_local(
     timeout_secs: u64,
     cancel: &AtomicBool,
 ) -> Result<Outcome, &'static str> {
-    if via_template().is_some() {
-        return run(worker, prompt, task, timeout_secs, cancel);
-    }
-    if let Some(local) = local {
-        return local.spawn(worker, prompt, task, timeout_secs);
+    if worker == crate::tool_policy::WORKSPACE_DELEGATION_SELECTOR {
+        if std::env::var_os("AHI_DELEGATE_VIA").is_some() {
+            return Err("AHI_DELEGATE_VIA is incompatible with local delegation");
+        }
+        return local
+            .ok_or("local delegation requires a recorded parent session")?
+            .execute(prompt, task, timeout_secs, cancel);
     }
     run(worker, prompt, task, timeout_secs, cancel)
 }
@@ -272,7 +242,7 @@ fn run_on(
     ))
 }
 
-fn outcome(
+pub(crate) fn outcome(
     via: &[String],
     worker: &str,
     session: &str,

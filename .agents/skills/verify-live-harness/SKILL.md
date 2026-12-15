@@ -18,9 +18,9 @@ cargo build --locked --bin ahi
 uv run scripts/smoke-model-picker.py --binary target/debug/ahi --queue-manager-only --capture-directory target/chat-queue-captures
 ```
 
-This probe uses disposable state and a loopback HTTP fixture in standalone and service-backed chat. It needs POSIX pseudo-terminals, local listeners, and Unix sockets. It does not need personal credentials or an external model service. Inspect the request-order assertions and the 80×24 and 40×12 captures. The controls and dispatch contract are documented in `docs/CHAT_QUEUE.md`.
+This probe uses disposable state and a loopback HTTP fixture in local chat. It needs POSIX pseudo-terminals, local listeners, and Unix sockets. It does not need personal credentials or an external model service. Inspect the request-order assertions and the 80×24 and 40×12 captures. The controls and dispatch contract are documented in `docs/CHAT_QUEUE.md`.
 
-If local listener creation fails with `Operation not permitted`, rerun with the required local execution permission. Preserve failure output and captures when an assertion fails. Correct the implementation or fixture, then repeat only this focused probe. The probe removes its disposable state and stops its own service. Do not restart an existing user service or broaden this check into paid inference.
+If local listener creation fails with `Operation not permitted`, rerun with the required local execution permission. Preserve failure output and captures when an assertion fails. Correct the implementation or fixture, then repeat only this focused probe. The probe removes its disposable state. Do not broaden this check into paid inference.
 
 ## Model instruction context without live inference
 
@@ -31,7 +31,7 @@ cargo build --locked --bin ahi
 uv run --no-project --offline scripts/smoke-model-picker.py --binary target/debug/ahi --model-instructions-only --capture-directory target/model-instruction-captures
 ```
 
-The POSIX fixture supplies disposable home, repository, policy, and state directories. Its loopback HTTP service captures all three provider encodings. It verifies standalone and service chat, next-turn refresh, fixed continuation snapshots, actual permitted effects, runtime denials, protected instruction files, invalid instruction files, and exclusion of instructions from durable history. Do not substitute a real home or credentials for this probe. No external model authorization is needed for the local fixture. See `docs/MODEL_CONTEXT.md` for the source and precedence contract.
+The POSIX fixture supplies disposable home, repository, policy, and state directories. Its loopback HTTP service captures all three provider encodings. It verifies local chat, next-turn refresh, fixed continuation snapshots, actual permitted effects, runtime denials, protected instruction files, invalid instruction files, and exclusion of instructions from durable history. Do not substitute a real home or credentials for this probe. No external model authorization is needed for the local fixture. See `docs/MODEL_CONTEXT.md` for the source and precedence contract.
 
 Check the reported Git layout results. The fixture exercises nested linked worktrees and separate metadata. SHA-256 and reftable cases require local Git support for initializing those formats.
 
@@ -39,7 +39,19 @@ For request-size, tool-output, or skill-visibility changes, also run `cargo test
 
 For skill discovery, start in a subdirectory of the fixture worktree. Check the first request for the scoped skill ID and permitted relative script paths. Use a marker in the command working directory to verify that the first tool call ran there. The focused HTTP fixture exercises the script independently of a skill load.
 
-Local listeners, Unix sockets, and pseudo-terminals must be permitted. Keep failure captures for diagnosis. The probe stops its own service and removes its disposable state; it does not restart a user service. After a failure, correct the implementation or fixture and rerun this focused workflow before considering live inference.
+Local listeners, Unix sockets, and pseudo-terminals must be permitted. Keep failure captures for diagnosis. The probe removes its disposable state. After a failure, correct the implementation or fixture and rerun this focused workflow before considering live inference.
+
+## Local chat and child sessions
+
+Use disposable POSIX terminals, loopback listeners and the checkout binary after changes to admission, cancellation, history or delegation. Run from the repository root.
+
+```sh
+cargo build --locked --bin ahi
+uv run --offline --no-project scripts/smoke-model-picker.py --binary target/debug/ahi --local-runtime-only
+uv run --offline --no-project .agents/skills/verify-live-harness/scripts/verify_local_children.py --binary target/debug/ahi
+```
+
+Check the TUI and exec result records, writer exclusion, no-history behavior, policy changes and command cancellation. The old socket location must remain untouched with no socket, a stale socket and a listening socket. Check that child work requires an active authorized parent. A killed child can have effects. Inspect both disposable histories before investigating a mismatch. Never retry an uncertain edit against operator data. See the [local runtime design](../../../docs/STORAGE_FIRST_RUNTIME.md#4-move-chat-and-local-children-onto-that-path).
 
 ## Session recording failures
 
@@ -105,7 +117,7 @@ For numbered reads, line edits, or search context, run `cargo test --all-feature
 ## Run and report
 
 1. Run `cargo build --locked --bin ahi` from the repo; save the binary's absolute path before changing directory. Seed only the chosen fixtures. For policy tests put a narrowly scoped `--tools` file **outside** the workspace. For workspace policy discovery, put the intended `ahi.modes.yaml` **inside** it instead. Use only schema supported by the binary under test.
-2. From the fixture root, start the binary with `tui --standalone` (plus `--tools` if applicable). Keep recording enabled. Select the authorized model and intended mode. For service or Rex changes use that actual surface, explicitly noting the difference; don't substitute standalone or `exec` and call it an interactive pass.
+2. From the fixture root, start the binary with `tui` (plus `--tools` if applicable). Keep recording enabled. Select the authorized model and intended mode. For Rex changes exercise Rex itself.
 3. Submit a natural-language request. Don't supply the JSON template or the expected hidden value. Observe picker state, approval prompt, streaming, and exit only where relevant. On failure, don't broaden permissions or spend another turn without authorization.
 4. Inspect `ahi session show "$id" --json` with the same binary/state. Pair each assistant `calls[].id` with its tool `result.call_id`; inspect arguments, exit code and content/presentation. Compare against the fixture and the observed screen. Distinguish a malformed request, a policy decision, an execution error and a display-only failure.
 5. Report binary version, model, surface, requested/active mode, fixture, session ID and separate verdicts for invocation, effect and display. Mark unobserved layers **not tested**. Keep captures local, then remove only the disposable fixture.

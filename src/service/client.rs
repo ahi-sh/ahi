@@ -122,12 +122,6 @@ impl Client {
         Ok(client)
     }
 
-    /// A handle to the subscription's events, for a reader on another
-    /// thread that must not hold the client while it waits.
-    pub(crate) fn events(&self) -> Events {
-        Arc::clone(&self.events)
-    }
-
     /// Over the stdin and stdout of `argv`: a bridge such as
     /// `ssh host ahi connect`. The command runs with the hook runner's
     /// scrubbed environment plus `PATH` and the ssh agent variables, so a

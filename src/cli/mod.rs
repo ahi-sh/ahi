@@ -148,16 +148,16 @@ enum Command {
         /// Continue a recorded session by id (see `ahi session list`) instead of opening the picker.
         #[arg(long = "session", visible_alias = "resume", value_name = "ID")]
         resume: Option<String>,
-        /// Do not record this chat as a session (standalone only; the server always records).
+        /// Keep this chat in memory. Cannot be used with --session.
         #[arg(long)]
         no_history: bool,
-        /// Run turns in this process instead of through `ahi serve`.
+        /// Use the default local runtime.
         #[arg(long)]
         standalone: bool,
-        /// The server's socket instead of the default; started there when none answers.
+        /// Legacy routing option. Chat runs locally and rejects this option.
         #[arg(long, value_name = "PATH")]
         socket: Option<PathBuf>,
-        /// Attach to a server elsewhere through this command's stdio, e.g. "ssh host ahi connect".
+        /// Legacy routing option. Chat runs locally and rejects this option.
         #[arg(long, value_name = "COMMAND")]
         via: Option<String>,
     },

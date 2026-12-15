@@ -109,6 +109,11 @@ impl HttpBackend {
         self
     }
 
+    pub(crate) fn with_grants(mut self, grants: SessionGrants) -> Self {
+        self.grants = grants;
+        self
+    }
+
     pub(crate) fn with_scratch(mut self, scratch: crate::tools::Scratch) -> Self {
         self.scratch = scratch;
         self

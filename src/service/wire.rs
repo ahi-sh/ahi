@@ -162,6 +162,7 @@ pub(crate) fn require_skill_selection(health: &Value) -> ServiceResult<()> {
 
 /// Full Access is a distinct service capability, separate from execution
 /// modes: a service that lacks it must never receive a `full-access` turn.
+#[cfg(test)]
 pub(crate) fn require_full_access(health: &Value) -> ServiceResult<()> {
     if health["full_access"] == true {
         Ok(())

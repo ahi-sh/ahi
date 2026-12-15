@@ -169,11 +169,39 @@ impl Runtime {
         id: &str,
         request: TurnRequest,
         policy_override: Option<crate::tool_policy::ActionPolicy>,
-        direct: Option<(&Selection, mpsc::Sender<Progress>)>,
+        direct: Option<(&Selection, Delivery)>,
     ) -> RuntimeResult<Submitted> {
         request.validate()?;
         let live_arc = self.live(id)?;
         let mut live = lock(&live_arc);
+        let recorded = live.recorder.enabled();
+        if live
+            .recorder
+            .session()
+            .is_some_and(|stored| stored.header().lineage.is_some())
+            && policy_override.is_none()
+        {
+            return Err(RuntimeError::new(
+                "session",
+                "a child session requires admission through its parent",
+            ));
+        }
+        let settings = match live.recorder.session() {
+            Some(session) => session.settings(),
+            None => {
+                let Some((selection, Delivery::Chat(_, Some(_)))) = &direct else {
+                    return Err(RuntimeError::new(
+                        "session",
+                        "missing in-memory chat history",
+                    ));
+                };
+                Settings {
+                    gateway: selection.gateway.clone(),
+                    model: selection.model.clone(),
+                    thinking: request.thinking.clone().unwrap_or_else(|| "off".into()),
+                }
+            }
+        };
         if let Some((selection, _)) = &direct {
             if live.turn.is_open() {
                 return Err(RuntimeError::new(
@@ -181,7 +209,6 @@ impl Runtime {
                     "a turn is running on this session",
                 ));
             }
-            let settings = live.session().settings();
             if settings.gateway != selection.gateway || settings.model != selection.model {
                 return Err(RuntimeError::new(
                     "session",
@@ -203,9 +230,9 @@ impl Runtime {
                 "the prompt does not match prompt_sha256; it may have arrived changed",
             ));
         }
-        if let Some(run_id) = request.run_id.as_deref() {
+        if let Some(run_id) = request.run_id.as_deref().filter(|_| recorded) {
             if let Some(submission) = live.session().submission(run_id) {
-                request.check_retry(submission, &digest, &live.session().settings())?;
+                request.check_retry(submission, &digest, &settings)?;
                 if live.turn.is_run_open(run_id) {
                     return Ok(Submitted::Running {
                         run_id: run_id.to_owned(),
@@ -268,8 +295,10 @@ impl Runtime {
                 "a turn is running on this session",
             ));
         }
-        live.check_interruption()?;
-        if live.session().over_budget() {
+        if recorded {
+            live.check_interruption()?;
+        }
+        if live.recorder.over_budget() {
             return Err(RuntimeError::new(
                 "limit",
                 format!(
@@ -281,7 +310,12 @@ impl Runtime {
         let requested = request
             .workdir
             .clone()
-            .unwrap_or_else(|| PathBuf::from(&live.session().header().cwd));
+            .or_else(|| {
+                live.recorder
+                    .session()
+                    .map(|s| PathBuf::from(&s.header().cwd))
+            })
+            .ok_or_else(|| RuntimeError::new("usage", "missing working directory"))?;
         let workdir = requested
             .canonicalize()
             .ok()
@@ -305,7 +339,6 @@ impl Runtime {
                 ));
             }
         }
-        let settings = live.session().settings();
         let thinking = match request.thinking.as_deref() {
             Some(level) => ThinkingLevel::parse(level).ok_or_else(|| {
                 RuntimeError::new("usage", format!("unknown thinking level `{level}`"))
@@ -348,7 +381,7 @@ impl Runtime {
             gateway: settings.gateway,
             model: settings.model,
         };
-        let delegator = (request.origin != crate::agent::Origin::Delegate).then(|| {
+        let delegator = (recorded && request.origin != crate::agent::Origin::Delegate).then(|| {
             Arc::new(ChildLauncher {
                 runtime: self.clone(),
                 parent_session: id.to_string(),
@@ -364,7 +397,16 @@ impl Runtime {
         let deadline = request
             .timeout
             .map(|timeout| self.inner.clock.now() + timeout);
-        let backend = Arc::new(Mutex::new(recorded_backend(BackendConfig {
+        if matches!(direct, Some((_, Delivery::Chat(..)))) {
+            let scope = (policy.clone(), request.mode.clone(), workdir.clone());
+            if live.grant_scope.as_ref() != Some(&scope) {
+                live.grants = Default::default();
+                live.grant_scope = Some(scope);
+            }
+        }
+        let backend = Arc::new(Mutex::new(completion_backend(BackendConfig {
+            recorded,
+            grants: live.grants.clone(),
             state: self.inner.state.clone(),
             workdir,
             policy,
@@ -377,19 +419,31 @@ impl Runtime {
             deadline,
             delegator,
         })));
-        live.recorder
-            .begin_turn_as(run_id.clone(), &request.prompt, identity);
-        live.recorder
-            .confirm()
-            .map_err(|message| RuntimeError::new("session", message))?;
-        live.progress = direct.map(|(_, progress)| progress);
+        if recorded {
+            live.recorder
+                .begin_turn_as(run_id.clone(), &request.prompt, identity);
+            live.recorder
+                .confirm()
+                .map_err(|message| RuntimeError::new("session", message))?;
+        }
+        let mut messages = None;
+        match direct {
+            Some((_, Delivery::Exec(sender))) => live.progress = Some(sender),
+            Some((_, Delivery::Chat(sender, history))) => {
+                live.chat = Some(sender);
+                messages = history;
+            }
+            None => {}
+        }
         live.fan_out_fresh(id);
+        live.delegation_revoked = false;
         live.turn.start(OpenTurn {
             run_id: run_id.clone(),
             backend: Arc::clone(&backend),
         });
         let origin = request.origin;
         let turn = Turn {
+            messages,
             runtime: self.inner.clone(),
             session: id.to_string(),
             live: Arc::clone(&live_arc),
@@ -415,6 +469,9 @@ impl Runtime {
         {
             let message = format!("cannot start the turn: {err}");
             close_failed(&live_arc, id, &run_id, &message);
+            if !recorded {
+                return Err(RuntimeError::new("session", message));
+            }
             return lock(&live_arc)
                 .result_of(&run_id)
                 .map(Submitted::Replayed)

@@ -1,7 +1,9 @@
 //! Session ownership and execution shared by direct callers and the session protocol.
 
 mod admission;
+mod chat;
 mod children;
+pub(crate) use chat::ChatSession;
 mod observation;
 #[cfg(test)]
 mod tests;
@@ -21,7 +23,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use crate::agent::backend::{
-    recorded_backend, ApprovalReply, BackendConfig, Caller, ChatRequest, CompletionBackend,
+    completion_backend, ApprovalReply, BackendConfig, Caller, ChatRequest, CompletionBackend,
     ProposedAction, ResponseEvent, Selection, ToolDecision,
 };
 use crate::agent::message::{ChatMessage, TranscriptRole};
@@ -105,7 +107,21 @@ impl Inner {
 }
 
 /// One session this process has open.
+enum Delivery {
+    Exec(mpsc::Sender<Progress>),
+    Chat(mpsc::Sender<ResponseEvent>, Option<Vec<ChatMessage>>),
+}
+
 struct Live {
+    delegation_revoked: bool,
+    chat: Option<mpsc::Sender<ResponseEvent>>,
+    task_updates: Option<mpsc::Sender<crate::session::ChildTask>>,
+    grants: crate::tool_policy::grants::SessionGrants,
+    grant_scope: Option<(
+        crate::tool_policy::ActionPolicy,
+        crate::tool_policy::ExecutionMode,
+        PathBuf,
+    )>,
     progress: Option<mpsc::Sender<Progress>>,
     scratch: crate::tools::Scratch,
     recorder: Recorder,
@@ -548,6 +564,11 @@ impl Live {
             turn: LiveTurn::Idle,
             subscribers: Vec::new(),
             progress: None,
+            delegation_revoked: false,
+            chat: None,
+            task_updates: None,
+            grants: Default::default(),
+            grant_scope: None,
             recording_failure: None,
         }
     }
@@ -636,7 +657,9 @@ impl Live {
     }
 
     fn finish(&mut self, session: &str, run_id: &str, status: Status, result: Value) {
-        if let Some(progress) = self.progress.take() {
+        if let Some(chat) = self.chat.take() {
+            let _ = chat.send(chat::completion(&result));
+        } else if let Some(progress) = self.progress.take() {
             let _ = progress.send(Progress::Finished(result));
         } else {
             self.emit(Event::Turn {
@@ -656,8 +679,13 @@ impl Live {
     fn fan_out_fresh(&mut self, session: &str) {
         let entries = self.recorder.take_fresh();
         for entry in entries {
+            if let (Some(updates), crate::session::Kind::ChildTask(task)) =
+                (&self.task_updates, &entry.kind)
+            {
+                let _ = updates.send(task.clone());
+            }
             if self.subscribers.is_empty() {
-                break;
+                continue;
             }
             let event = Event::Entry {
                 session: session.to_owned(),
@@ -720,7 +748,12 @@ impl Runtime {
             }
         };
         let (sender, progress) = mpsc::channel();
-        match self.submit_inner(&id, request, None, Some((selection, sender)))? {
+        match self.submit_inner(
+            &id,
+            request,
+            None,
+            Some((selection, Delivery::Exec(sender))),
+        )? {
             Submitted::Replayed(result) => Ok(Execution::Replayed(result)),
             Submitted::Running { run_id } => Ok(Execution::Running {
                 session: id,

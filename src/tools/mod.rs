@@ -748,16 +748,17 @@ pub(super) fn schemas(
             }),
             BuiltinTool::Delegate => Some(ToolSchema {
                 name: DELEGATE,
-                description: "Hand a task to a worker named by label and wait for its answer. The worker is another ahi on a host the operator configured; policy approves labels. Returns the worker's answer, its status, and whether it changed anything (effects: none, some, or unknown). Pass the returned task id to continue the same worker conversation.".into(),
+                description: "Delegate one task and wait for its answer, status and effects. Choose local_profile workspace for an unattended child in this workspace, or worker for an explicitly configured remote label. Pass the returned session ID as task to continue the same conversation.".into(),
                 parameters: json!({
                     "type": "object",
                     "properties": {
-                        "worker": string("The worker's label, as the policy names it"),
+                        "worker": string("A remote label approved by policy"),
+                        "local_profile": {"type": "string", "enum": ["workspace"]},
                         "prompt": string("The task, verbatim"),
                         "task": string("A task id from an earlier delegate result, to continue that conversation"),
                         "timeout": integer("Seconds to wait for the worker", 1)
                     },
-                    "required": ["worker", "prompt"],
+                    "required": ["prompt"],
                     "additionalProperties": false
                 }),
             }),
@@ -871,6 +872,7 @@ struct RawArguments {
     structured_output: Option<bool>,
     diagnostics: Option<diagnostics::Request>,
     worker: Option<String>,
+    local_profile: Option<String>,
     prompt: Option<String>,
     task: Option<String>,
     name: Option<String>,
@@ -1011,7 +1013,10 @@ pub(super) fn prepare_with_targets(
         && raw.script.is_none()
         && raw.args.is_none()
         && (raw.timeout.is_none() || tool == DELEGATE);
-    let no_delegate = raw.worker.is_none() && raw.prompt.is_none() && raw.task.is_none();
+    let no_delegate = raw.worker.is_none()
+        && raw.local_profile.is_none()
+        && raw.prompt.is_none()
+        && raw.task.is_none();
     if tool != RUN_COMMAND {
         only(no_command)?;
     }
@@ -1055,10 +1060,14 @@ pub(super) fn prepare_with_targets(
         }
         BuiltinTool::Delegate => {
             only(path.is_empty() && no_paging && no_search && no_write)?;
-            let worker = raw.worker.ok_or(INVALID)?;
-            if !crate::util::rule_id::valid_rule_id(&worker) {
-                return Err("worker is a label of 1 to 64 letters, digits, '-', '_', or '.'");
-            }
+            let worker = match (raw.worker, raw.local_profile.as_deref()) {
+                (Some(worker), None) if crate::util::rule_id::valid_rule_id(&worker) => worker,
+                (None, None) => return Err(INVALID),
+                (None, Some("workspace")) => {
+                    crate::tool_policy::WORKSPACE_DELEGATION_SELECTOR.to_owned()
+                }
+                _ => return Err("select one remote worker label or local_profile workspace"),
+            };
             let prompt = raw.prompt.ok_or(INVALID)?;
             if prompt.trim().is_empty() {
                 return Err("prompt must not be empty");

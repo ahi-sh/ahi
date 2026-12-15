@@ -8,7 +8,6 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use crate::chat::Engine;
 use crate::{directories::Directories, util::base64::encode_standard};
 
 pub(in crate::chat) struct Reporter {
@@ -23,7 +22,7 @@ fn encoded(text: &str) -> Option<String> {
 }
 
 impl Reporter {
-    pub fn new(dirs: &Directories, engine: &Engine, actions: Option<&Path>) -> Option<Self> {
+    pub fn new(dirs: &Directories, actions: Option<&Path>) -> Option<Self> {
         if !io::stdout().is_terminal() {
             return None;
         }
@@ -49,11 +48,6 @@ impl Reporter {
             "--cache-dir",
             dirs.cache.to_str()?,
         ]);
-        match engine {
-            Engine::Standalone { record: true } => args.push("--standalone"),
-            Engine::Standalone { record: false } => return None,
-            Engine::Service(client) => args.extend(["--socket", client.socket()?.to_str()?]),
-        }
         if let Some(actions) = actions {
             args.extend(["--tools", actions.to_str()?]);
         }

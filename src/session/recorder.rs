@@ -1,6 +1,6 @@
 //! Recording a conversation as it happens.
 //!
-//! The screen owns one of these for its lifetime. The session is created at
+//! The runtime owns one recorder per open session. The session is created at
 //! the first turn, so a chat that is opened and closed again leaves nothing
 //! behind; `/clear` starts a new one at the next turn. Every step is
 //! appended when it happens: the operator's message before the request,
@@ -9,6 +9,7 @@
 //! turn is cancelled. A write failure stops the recorded turn and prevents
 //! further execution in the damaged session.
 
+#[cfg(test)]
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -17,50 +18,19 @@ const CHECKPOINT_INTERVAL: Duration = Duration::from_millis(500);
 const CHECKPOINT_BYTES: usize = 8 * 1024;
 
 use ahi_durable::Submission;
-use serde_json::{json, Value};
+#[cfg(test)]
+use serde_json::json;
+use serde_json::Value;
 
-use super::{HeldSession, Kind, ReadSession, Role, Status, Store, StoredMessage, Turn};
+#[cfg(test)]
+use super::Store;
+use super::{HeldSession, Kind, ReadSession, Role, Status, StoredMessage, Turn};
 use crate::agent::backend::Selection;
 use crate::agent::{NativeReplay, Origin, ToolPayload};
 use crate::tools::ToolCall;
 
-/// Write-failure lifecycle of a `Recorder`: either healthy, failed and not yet
-/// surfaced to the operator, or already surfaced once.
-enum RecordFailure {
-    None,
-    Pending(String),
-    Reported(String),
-}
-
-impl RecordFailure {
-    fn is_failed(&self) -> bool {
-        !matches!(self, Self::None)
-    }
-
-    fn message(&self) -> Option<&str> {
-        match self {
-            Self::None => None,
-            Self::Pending(msg) | Self::Reported(msg) => Some(msg.as_str()),
-        }
-    }
-
-    fn take_once(&mut self) -> Option<String> {
-        match std::mem::replace(self, Self::None) {
-            Self::None => None,
-            Self::Pending(msg) => {
-                *self = Self::Reported(msg.clone());
-                Some(msg)
-            }
-            Self::Reported(msg) => {
-                *self = Self::Reported(msg);
-                None
-            }
-        }
-    }
-}
-
 pub(crate) struct Recorder {
-    /// Named in every `turn` result.
+    #[cfg(test)]
     origin: Origin,
     state: RecorderState,
 }
@@ -71,7 +41,7 @@ pub(crate) struct Recorder {
 /// - `Attached`: holds an exclusive session lock and optional active turn state.
 enum RecorderState {
     Disabled,
-    Deferred { failure: RecordFailure },
+    Deferred { failure: Option<String> },
     Attached(Box<AttachedSession>),
 }
 
@@ -85,7 +55,7 @@ struct AttachedSession {
     /// Active turn buffering assistant text and checkpoints. Dropping this
     /// clears `segment`, `checkpointed`, and `checkpoint_due` automatically.
     turn: Option<ActiveRecordTurn>,
-    failure: RecordFailure,
+    failure: Option<String>,
 }
 
 struct ActiveRecordTurn {
@@ -123,14 +93,14 @@ impl AttachedSession {
     }
 
     fn record_batch(&mut self, kinds: Vec<Kind>) {
-        if self.failure.is_failed() {
+        if self.failure.is_some() {
             return;
         }
         match super::append_now(&mut self.session, self.parent, kinds) {
             Ok(entries) => {
                 self.parent = entries.last().map(|entry| entry.seq);
             }
-            Err(err) => self.failure = RecordFailure::Pending(err.to_string()),
+            Err(err) => self.failure = Some(err.to_string()),
         }
     }
 
@@ -138,12 +108,12 @@ impl AttachedSession {
     /// `self.parent`, so background worker updates never splice into an
     /// active parent turn's branch chain.
     fn record_detached(&mut self, kind: Kind) {
-        if self.failure.is_failed() {
+        if self.failure.is_some() {
             return;
         }
         let anchor = self.session.active_parent();
         if let Err(err) = super::append_now(&mut self.session, anchor, vec![kind]) {
-            self.failure = RecordFailure::Pending(err.to_string());
+            self.failure = Some(err.to_string());
         }
     }
 }
@@ -151,13 +121,12 @@ impl AttachedSession {
 impl Recorder {
     /// Records into the store from the first turn on; `enabled = false` is
     /// `--no-history`.
-    pub(crate) fn new(enabled: bool, origin: Origin) -> Self {
+    pub(crate) fn new(enabled: bool, _origin: Origin) -> Self {
         Self {
-            origin,
+            #[cfg(test)]
+            origin: _origin,
             state: if enabled {
-                RecorderState::Deferred {
-                    failure: RecordFailure::None,
-                }
+                RecorderState::Deferred { failure: None }
             } else {
                 RecorderState::Disabled
             },
@@ -165,17 +134,18 @@ impl Recorder {
     }
 
     /// Continues an existing session: new turns hang off its active parent.
-    pub(crate) fn resumed(session: HeldSession, origin: Origin) -> Self {
+    pub(crate) fn resumed(session: HeldSession, _origin: Origin) -> Self {
         let parent = session.active_parent();
         let published = session.entries().len();
         Self {
-            origin,
+            #[cfg(test)]
+            origin: _origin,
             state: RecorderState::Attached(Box::new(AttachedSession {
                 session,
                 parent,
                 published,
                 turn: None,
-                failure: RecordFailure::None,
+                failure: None,
             })),
         }
     }
@@ -195,6 +165,7 @@ impl Recorder {
     }
 
     /// The session being written, once it exists.
+    #[cfg(test)]
     pub(crate) fn session_id(&self) -> Option<&str> {
         self.attached().map(|a| a.session.id())
     }
@@ -221,28 +192,18 @@ impl Recorder {
     }
 
     /// `/clear`: the next turn starts a new session.
+    #[cfg(test)]
     pub(crate) fn reset(&mut self) {
         if !matches!(self.state, RecorderState::Disabled) {
-            self.state = RecorderState::Deferred {
-                failure: RecordFailure::None,
-            };
-        }
-    }
-
-    /// The first write failure, once. The screen shows it as an alert.
-    pub(crate) fn take_failure(&mut self) -> Option<String> {
-        match &mut self.state {
-            RecorderState::Disabled => None,
-            RecorderState::Deferred { failure } => failure.take_once(),
-            RecorderState::Attached(attached) => attached.failure.take_once(),
+            self.state = RecorderState::Deferred { failure: None };
         }
     }
 
     pub(crate) fn failure(&self) -> Option<&str> {
         match &self.state {
             RecorderState::Disabled => None,
-            RecorderState::Deferred { failure } => failure.message(),
-            RecorderState::Attached(attached) => attached.failure.message(),
+            RecorderState::Deferred { failure } => failure.as_deref(),
+            RecorderState::Attached(attached) => attached.failure.as_deref(),
         }
     }
 
@@ -260,13 +221,14 @@ impl Recorder {
             .ok_or_else(|| "no active recorded turn".to_owned())?;
         attached.session.sync_data().map_err(|error| {
             let message = error.to_string();
-            attached.failure = RecordFailure::Pending(message.clone());
+            attached.failure = Some(message.clone());
             message
         })
     }
 
     /// The operator sent `prompt`: open the session when this is its first
     /// turn, then put the message on disk before the request goes out.
+    #[cfg(test)]
     pub(crate) fn begin_turn(
         &mut self,
         store: &Store,
@@ -285,6 +247,7 @@ impl Recorder {
         self.begin_turn_as(super::run_id(), prompt, settings);
     }
 
+    #[cfg(test)]
     pub(crate) fn ensure_session(
         &mut self,
         store: &Store,
@@ -295,7 +258,7 @@ impl Recorder {
         let RecorderState::Deferred { failure } = &mut self.state else {
             return;
         };
-        if failure.is_failed() {
+        if failure.is_some() {
             return;
         }
         let header = super::new_header(
@@ -311,10 +274,10 @@ impl Recorder {
                     parent: None,
                     published: 0,
                     turn: None,
-                    failure: RecordFailure::None,
+                    failure: None,
                 }));
             }
-            Err(err) => *failure = RecordFailure::Pending(err.to_string()),
+            Err(err) => *failure = Some(err.to_string()),
         }
     }
 
@@ -324,11 +287,11 @@ impl Recorder {
         let Some(attached) = self.attached_mut() else {
             return;
         };
-        if attached.failure.is_failed() {
+        if attached.failure.is_some() {
             return;
         }
         if let Some(pending) = attached.session.pending_submission() {
-            attached.failure = RecordFailure::Pending(format!(
+            attached.failure = Some(format!(
                 "run {} is unresolved. Inspect its effects before starting a new session",
                 pending.run_id
             ));
@@ -350,7 +313,7 @@ impl Recorder {
                 attached.parent = entries.last().map(|entry| entry.seq);
                 attached.turn = Some(ActiveRecordTurn::new(run_id, prompt_sha256));
             }
-            Err(err) => attached.failure = RecordFailure::Pending(err.to_string()),
+            Err(err) => attached.failure = Some(err.to_string()),
         }
     }
 
@@ -370,7 +333,7 @@ impl Recorder {
         let Some(attached) = self.attached_mut() else {
             return;
         };
-        if attached.failure.is_failed() {
+        if attached.failure.is_some() {
             return;
         }
         loop {
@@ -398,7 +361,7 @@ impl Recorder {
                 delta
             };
             attached.record(Kind::TextCheckpoint { delta: next_delta });
-            if attached.failure.is_failed() {
+            if attached.failure.is_some() {
                 break;
             }
         }
@@ -502,6 +465,7 @@ impl Recorder {
     }
 
     /// The turn completed.
+    #[cfg(test)]
     pub(crate) fn end_turn(&mut self) {
         self.close(
             Status::Ok,
@@ -510,6 +474,7 @@ impl Recorder {
     }
 
     /// The turn failed with an error of `kind`.
+    #[cfg(test)]
     pub(crate) fn fail_turn(&mut self, kind: &str, message: &str) {
         self.close(
             Status::Failed,
@@ -519,6 +484,7 @@ impl Recorder {
 
     /// The operator cancelled the turn. The partial reply, if any, is kept
     /// as an assistant message so the branch shows what was said.
+    #[cfg(test)]
     pub(crate) fn cancel_turn(&mut self) {
         self.close(
             Status::Cancelled,
@@ -799,7 +765,7 @@ mod tests {
         );
         recorder.text("half");
         recorder.cancel_turn();
-        assert!(recorder.take_failure().is_none());
+        assert!(recorder.failure().is_none());
 
         let id = recorder.session_id().unwrap().to_string();
         let session = store.open(&id).unwrap();

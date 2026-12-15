@@ -1,7 +1,9 @@
 use super::*;
 
-/// Maximum concurrent non-terminal local child workers per parent session.
-const MAX_CONCURRENT_CHILDREN: usize = 4;
+use crate::session::{ChildTask, ChildTaskStatus};
+use crate::tool_policy::{ActionKind, ActionPolicy, ExecutionMode, WORKSPACE_DELEGATION_SELECTOR};
+use crate::tools::delegate;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 impl Runtime {
     fn create_child_session(
@@ -23,29 +25,56 @@ impl Runtime {
             header.id.clone(),
             Arc::new(Mutex::new(Live::new(Recorder::resumed(
                 session,
-                crate::agent::Origin::Serve,
+                crate::agent::Origin::Delegate,
             )))),
         );
         Ok(header)
     }
 
-    /// Folded child-task records for `id` in first-seen order.
-    pub(crate) fn session_tasks(&self, id: &str) -> RuntimeResult<Vec<Value>> {
-        if let Some(live) = self.existing_live(id) {
-            let live = lock(&live);
-            return Ok(live
-                .session()
+    pub(crate) fn tasks(&self, id: &str) -> RuntimeResult<Vec<ChildTask>> {
+        let mut tasks = self.inspect(id, |session, _| {
+            session
                 .child_tasks()
                 .into_iter()
-                .map(child_task_json)
-                .collect());
+                .cloned()
+                .collect::<Vec<_>>()
+        })?;
+        for task in tasks.iter_mut().filter(|task| {
+            task.label == WORKSPACE_DELEGATION_SELECTOR
+                && task.connector.is_none()
+                && !task.status.is_terminal()
+        }) {
+            let Some(run_id) = &task.child_run else {
+                continue;
+            };
+            let state = self.inspect(&task.child_session, |child, open| {
+                if !child.header().lineage.as_ref().is_some_and(|lineage| {
+                    lineage.parent_session == id && lineage.label.as_deref() == Some(&task.label)
+                }) {
+                    return None;
+                }
+                if open == Some(run_id) {
+                    return Some(task.clone());
+                }
+                let crate::session::Kind::Turn(turn) = &child.find_turn(run_id)?.kind else {
+                    return None;
+                };
+                let mut completed = task.clone();
+                settle(&mut completed, &turn.result);
+                Some(completed)
+            });
+            if let Ok(Some(recovered)) = state {
+                *task = recovered;
+            } else {
+                task.status = ChildTaskStatus::Unknown;
+                task.effects = Some("unknown".into());
+            }
         }
-        let session = self.inner.store.open(id)?;
-        Ok(session
-            .child_tasks()
-            .into_iter()
-            .map(child_task_json)
-            .collect())
+        Ok(tasks)
+    }
+
+    pub(crate) fn session_tasks(&self, id: &str) -> RuntimeResult<Vec<Value>> {
+        Ok(self.tasks(id)?.iter().map(child_task_json).collect())
     }
 
     /// Explicitly cancel a delegated child task on `parent_id`, matching by
@@ -58,6 +87,7 @@ impl Runtime {
             let tasks = live.session().child_tasks();
             tasks
                 .iter()
+                .rev()
                 .copied()
                 .find(|t| t.task_id == selector || t.child_session == selector)
                 .or_else(|| {
@@ -93,19 +123,54 @@ impl Runtime {
                 ),
             ));
         };
+        let active = target.label == WORKSPACE_DELEGATION_SELECTOR
+            && target.connector.is_none()
+            && self
+                .existing_live(&target.child_session)
+                .is_some_and(|child| {
+                    let child = lock(&child);
+                    child.turn.is_run_open(&child_run)
+                        && child
+                            .session()
+                            .header()
+                            .lineage
+                            .as_ref()
+                            .is_some_and(|lineage| {
+                                lineage.parent_session == parent_id
+                                    && lineage.label.as_ref() == Some(&target.label)
+                            })
+                });
+        if !active {
+            return Err(RuntimeError::new(
+                "conflict",
+                "this process does not own an active run for this child",
+            ));
+        }
         let mut cancel_req = target.clone();
         cancel_req.status = crate::session::ChildTaskStatus::CancelRequested;
         {
             let mut live = lock(&live_arc);
+            if live
+                .session()
+                .child_tasks()
+                .into_iter()
+                .any(|task| task.task_id == target.task_id && task.status.is_terminal())
+            {
+                return Err(RuntimeError::new(
+                    "conflict",
+                    "worker finished before cancellation",
+                ));
+            }
             live.recorder.child_task(cancel_req);
+            if let Some(message) = live.recorder.failure() {
+                return Err(RuntimeError::new("session", message));
+            }
             live.fan_out_fresh(parent_id);
         }
-        match self.cancel(&target.child_session, &child_run) {
-            Ok(()) => {}
-            Err(err) if err.kind == "not_found" => {
-                // Child completion raced with cancel; watcher settles terminal status.
+        if let Err(error) = self.cancel(&target.child_session, &child_run) {
+            if error.kind != "not_found" {
+                return Err(error);
             }
-            Err(err) => return Err(err),
         }
         Ok(json!({
             "task_id": target.task_id,
@@ -115,6 +180,7 @@ impl Runtime {
         }))
     }
 }
+
 pub(super) struct ChildLauncher {
     pub(super) runtime: Runtime,
     pub(super) parent_session: String,
@@ -127,114 +193,141 @@ pub(super) struct ChildLauncher {
     pub(super) actions: Option<PathBuf>,
 }
 
-impl crate::tools::delegate::LocalDelegator for ChildLauncher {
-    fn spawn(
-        &self,
-        worker: &str,
-        prompt: &str,
-        task: Option<&str>,
-        timeout_secs: u64,
-    ) -> Result<crate::tools::delegate::Outcome, &'static str> {
-        let started = Instant::now();
-        let parent_live = self
-            .runtime
-            .live(&self.parent_session)
-            .map_err(|_| "cannot open parent session for worker delegation")?;
+impl ChildLauncher {
+    fn check_parent(&self, parent: &Live, cancel: &AtomicBool) -> Result<(), &'static str> {
+        if !parent.turn.is_run_open(&self.parent_run)
+            || parent.turn.is_cancelled()
+            || cancel.load(Ordering::Acquire)
         {
-            let parent = lock(&parent_live);
-            let active_children = parent
-                .session()
-                .child_tasks()
-                .into_iter()
-                .filter(|t| !t.status.is_terminal())
-                .count();
-            if active_children >= MAX_CONCURRENT_CHILDREN {
-                return Err("maximum concurrent worker tasks reached for this session; wait for one to finish or cancel it");
+            return Err("parent turn is no longer active");
+        }
+        if parent.delegation_revoked {
+            return Err("parent authority was revoked before child admission");
+        }
+        Ok(())
+    }
+
+    fn child_policy(&self) -> Result<ActionPolicy, &'static str> {
+        let mut current = crate::tool_policy::resolve_policy(
+            &self.workdir,
+            self.actions.as_deref(),
+            &self.parent_mode,
+        )
+        .map_err(|_| "parent policy is unavailable for child admission")?;
+        if current != self.parent_policy {
+            return Err("parent policy changed before child admission");
+        }
+        current
+            .rules
+            .retain(|rule| rule.action != ActionKind::Delegate);
+        current.named.clear();
+        Ok(current)
+    }
+
+    fn record(&self, parent: &mut Live, task: &ChildTask) -> Result<(), &'static str> {
+        parent.recorder.child_task(task.clone());
+        if parent.recorder.failure().is_some() {
+            return Err("cannot record child task");
+        }
+        parent.fan_out_fresh(&self.parent_session);
+        Ok(())
+    }
+
+    fn child_session(&self, previous: Option<&str>) -> Result<String, &'static str> {
+        if let Some(id) = previous {
+            if !crate::session::valid_id(id) || id == self.parent_session {
+                return Err("invalid worker task session id");
+            }
+            let child = self
+                .runtime
+                .live(id)
+                .map_err(|_| "cannot acquire worker session")?;
+            let child = lock(&child);
+            let header = child.session().header();
+            if !header.lineage.as_ref().is_some_and(|lineage| {
+                lineage.parent_session == self.parent_session
+                    && lineage.label.as_deref() == Some(WORKSPACE_DELEGATION_SELECTOR)
+            }) {
+                return Err("worker task does not belong to this parent session");
+            }
+            if Path::new(&header.cwd) != self.workdir {
+                return Err("worker task belongs to another workspace");
+            }
+            if child.turn.is_open() || child.session().pending_submission().is_some() {
+                return Err("worker task has an unfinished run");
+            }
+            return Ok(id.to_owned());
+        }
+        self.runtime
+            .create_child_session(
+                &self.workdir,
+                &self.parent_selection,
+                &self.parent_thinking,
+                crate::session::ChildLineage {
+                    parent_session: self.parent_session.clone(),
+                    parent_run: Some(self.parent_run.clone()),
+                    label: Some(WORKSPACE_DELEGATION_SELECTOR.to_owned()),
+                },
+            )
+            .map(|header| header.id)
+            .map_err(|_| "cannot create durable worker session")
+    }
+}
+
+impl delegate::LocalDelegator for ChildLauncher {
+    fn execute(
+        &self,
+        prompt: &str,
+        previous: Option<&str>,
+        timeout_secs: u64,
+        cancel: &AtomicBool,
+    ) -> Result<delegate::Outcome, &'static str> {
+        let started = Instant::now();
+        let parent = self
+            .runtime
+            .existing_live(&self.parent_session)
+            .ok_or("parent session is no longer open")?;
+        self.check_parent(&lock(&parent), cancel)?;
+        if let Some(id) = previous {
+            let tasks = self
+                .runtime
+                .tasks(&self.parent_session)
+                .map_err(|_| "cannot inspect parent task history")?;
+            let task = tasks
+                .iter()
+                .rev()
+                .find(|task| {
+                    task.child_session == id
+                        && task.connector.is_none()
+                        && task.label == WORKSPACE_DELEGATION_SELECTOR
+                })
+                .ok_or("worker task does not belong to this parent session")?;
+            if !task.status.is_terminal()
+                || !matches!(task.effects.as_deref(), Some("none" | "some"))
+            {
+                return Err("inspect the unresolved worker task before starting a new task");
             }
         }
-        let child_session = match task {
-            Some(existing) => {
-                if !crate::session::valid_id(existing) {
-                    return Err("task is a session id from an earlier delegate result");
-                }
-                let child_header = self
-                    .runtime
-                    .inner
-                    .store
-                    .open(existing)
-                    .map_err(|_| "unknown worker task session id")?
-                    .header()
-                    .clone();
-                let owned = child_header
-                    .lineage
-                    .as_ref()
-                    .is_some_and(|l| l.parent_session == self.parent_session);
-                if !owned {
-                    return Err("worker task does not belong to this parent session");
-                }
-                existing.to_string()
-            }
-            None => {
-                self.runtime
-                    .create_child_session(
-                        &self.workdir,
-                        &self.parent_selection,
-                        &self.parent_thinking,
-                        crate::session::ChildLineage {
-                            parent_session: self.parent_session.clone(),
-                            parent_run: Some(self.parent_run.clone()),
-                            label: Some(worker.to_string()),
-                        },
-                    )
-                    .map_err(|_| "cannot create durable worker session")?
-                    .id
-            }
-        };
-
-        let task_id = crate::session::run_id();
+        let policy = self.child_policy()?;
+        let child_session = self.child_session(previous)?;
         let child_run = crate::session::run_id();
-        let summary = truncate_summary(prompt);
-        let child_events = self
-            .runtime
-            .subscribe(&child_session, 0)
-            .map_err(|_| "cannot subscribe to worker session")?;
-
-        let mut record = crate::session::ChildTask {
-            task_id: task_id.clone(),
-            label: worker.to_string(),
-            summary,
+        let mut task = ChildTask {
+            task_id: crate::session::run_id(),
+            label: WORKSPACE_DELEGATION_SELECTOR.to_owned(),
+            summary: truncate_summary(prompt),
             child_session: child_session.clone(),
-            child_run: None,
+            child_run: Some(child_run.clone()),
             connector: None,
-            status: crate::session::ChildTaskStatus::Submitted,
+            status: ChildTaskStatus::Submitted,
             effects: None,
             detail: None,
         };
-        {
-            let mut parent = lock(&parent_live);
-            parent.recorder.child_task(record.clone());
-            if parent.recorder.failure().is_some() {
-                return Err("cannot record worker submission");
-            }
-            parent.fan_out_fresh(&self.parent_session);
-        }
-
-        // Narrow policy strictly: never inherit Full Access, never allow recursive delegation.
-        let child_mode = match &self.parent_mode {
-            crate::tool_policy::ExecutionMode::FullAccess => {
-                crate::tool_policy::ExecutionMode::ReadWrite
-            }
-            other => other.clone(),
-        };
-        let mut child_policy = self.parent_policy.clone();
-        child_policy
-            .rules
-            .retain(|rule| rule.action != crate::tool_policy::ActionKind::Delegate);
-        child_policy.named.clear();
-
-        let child_request = TurnRequest {
-            mode: child_mode,
-            prompt: prompt.to_string(),
+        let request = TurnRequest {
+            mode: match self.parent_mode {
+                ExecutionMode::FullAccess => ExecutionMode::ReadWrite,
+                _ => self.parent_mode.clone(),
+            },
+            prompt: prompt.to_owned(),
             skills: Vec::new(),
             run_id: Some(child_run.clone()),
             prompt_sha256: None,
@@ -244,107 +337,81 @@ impl crate::tools::delegate::LocalDelegator for ChildLauncher {
             thinking: Some(self.parent_thinking.clone()),
             unattended: true,
             origin: crate::agent::Origin::Delegate,
-            client: format!("ahi subagent ({})", self.parent_session),
+            client: format!("ahi child ({})", self.parent_session),
         };
-        match self
-            .runtime
-            .submit_inner(&child_session, child_request, Some(child_policy), None)
         {
-            Ok(Submitted::Running { run_id }) => {
-                record.child_run = Some(run_id.clone());
-                record.status = crate::session::ChildTaskStatus::Running;
-                {
-                    let mut parent = lock(&parent_live);
-                    parent.recorder.child_task(record.clone());
-                    parent.fan_out_fresh(&self.parent_session);
-                }
-                let runtime = self.runtime.clone();
-                let parent_session = self.parent_session.clone();
-                let watch_run = run_id.clone();
-                std::thread::spawn(move || {
-                    watch_child_turn(runtime, parent_session, watch_run, record, child_events);
-                });
-                let content = crate::tools::delegate::format_local_started(
-                    &task_id,
-                    worker,
-                    &child_session,
-                    &run_id,
-                );
-                Ok(crate::tools::delegate::Outcome {
-                    content,
-                    report: crate::tools::delegate::DelegationReport {
-                        via: vec!["local".into()],
-                        worker: worker.to_string(),
-                        session: child_session,
-                        run_id,
-                        status: "running".into(),
-                        effects: "unknown".into(),
-                        duration_ms: started.elapsed().as_millis(),
-                    },
-                })
-            }
-            Ok(Submitted::Replayed(_)) => Err("unexpected replayed run id for worker task"),
-            Err(err) => {
-                record.status = crate::session::ChildTaskStatus::Failed;
-                record.detail = Some(err.message);
-                {
-                    let mut parent = lock(&parent_live);
-                    parent.recorder.child_task(record);
-                    parent.fan_out_fresh(&self.parent_session);
-                }
-                Err("cannot start local worker turn; check session logs or wait for an active run to finish")
-            }
+            let mut parent = lock(&parent);
+            self.check_parent(&parent, cancel)?;
+            self.record(&mut parent, &task)?;
         }
+
+        let (sender, updates) = mpsc::channel();
+        let result = self.runtime.submit_inner(
+            &child_session,
+            request,
+            Some(policy),
+            Some((&self.parent_selection, Delivery::Exec(sender))),
+        );
+        let document = match result {
+            Ok(Submitted::Running { .. }) => {
+                task.status = ChildTaskStatus::Running;
+                let mut stopping = self.record(&mut lock(&parent), &task).is_err();
+                if stopping {
+                    let _ = self.runtime.cancel(&child_session, &child_run);
+                }
+                loop {
+                    if !stopping && cancel.load(Ordering::Acquire) {
+                        stopping = true;
+                        let _ = self.runtime.cancel(&child_session, &child_run);
+                    }
+                    match updates.recv_timeout(Duration::from_millis(50)) {
+                        Ok(Progress::Finished(result)) => break result,
+                        Ok(_) | Err(RecvTimeoutError::Timeout) => {}
+                        Err(RecvTimeoutError::Disconnected) => {
+                            task.status = ChildTaskStatus::Unknown;
+                            task.effects = Some("unknown".into());
+                            self.record(&mut lock(&parent), &task)?;
+                            return Err("child closed without a recorded outcome");
+                        }
+                    }
+                }
+            }
+            Ok(Submitted::Replayed(result)) => result,
+            Err(error) => {
+                task.status = ChildTaskStatus::Failed;
+                task.detail = Some(truncate_summary(&error.message));
+                task.effects = Some("none".into());
+                self.record(&mut lock(&parent), &task)?;
+                return Err("cannot admit child turn");
+            }
+        };
+        settle(&mut task, &document);
+        self.record(&mut lock(&parent), &task)?;
+        Ok(delegate::outcome(
+            &["local".into()],
+            WORKSPACE_DELEGATION_SELECTOR,
+            &child_session,
+            &child_run,
+            &document,
+            started.elapsed().as_millis(),
+        ))
     }
 }
 
-/// Event-driven watcher thread for one in-process detached child turn.
-/// Blocks on `child_events.recv()` (zero polling) and writes the terminal
-/// `Kind::ChildTask` record back to the parent session.
-fn watch_child_turn(
-    runtime: Runtime,
-    parent_session: String,
-    child_run: String,
-    mut record: crate::session::ChildTask,
-    child_events: Receiver<Event>,
-) {
-    loop {
-        match child_events.recv() {
-            Ok(Event::Turn {
-                run_id,
-                status,
-                result,
-                ..
-            }) if run_id == child_run => {
-                record.status = match status {
-                    Status::Ok => crate::session::ChildTaskStatus::Ok,
-                    Status::Failed => crate::session::ChildTaskStatus::Failed,
-                    Status::Cancelled => crate::session::ChildTaskStatus::Cancelled,
-                    Status::Timeout => crate::session::ChildTaskStatus::Timeout,
-                };
-                record.effects = result["effects"].as_str().map(str::to_string);
-                record.detail = match status {
-                    Status::Ok => result["text"]
-                        .as_str()
-                        .map(truncate_summary)
-                        .filter(|s| !s.is_empty()),
-                    Status::Failed => result["error"]["message"].as_str().map(truncate_summary),
-                    Status::Cancelled | Status::Timeout => None,
-                };
-                break;
-            }
-            Ok(_) => {}
-            Err(_) => {
-                record.status = crate::session::ChildTaskStatus::Disconnected;
-                break;
-            }
-        }
-    }
-    if let Ok(parent_live) = runtime.live(&parent_session) {
-        let mut parent = lock(&parent_live);
-        parent.recorder.child_task(record);
-        parent.fan_out_fresh(&parent_session);
-    }
+fn settle(task: &mut ChildTask, result: &Value) {
+    task.status = result["status"]
+        .as_str()
+        .and_then(ChildTaskStatus::parse)
+        .unwrap_or(ChildTaskStatus::Unknown);
+    task.effects = result["effects"].as_str().map(str::to_owned);
+    task.detail = match task.status {
+        ChildTaskStatus::Ok => result["text"]
+            .as_str()
+            .map(truncate_summary)
+            .filter(|text| !text.is_empty()),
+        ChildTaskStatus::Failed => result["error"]["message"].as_str().map(truncate_summary),
+        _ => None,
+    };
 }
 
 fn truncate_summary(text: &str) -> String {

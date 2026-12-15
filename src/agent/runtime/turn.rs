@@ -2,6 +2,7 @@ use super::*;
 
 /// One turn, on its own thread.
 pub(super) struct Turn {
+    pub(super) messages: Option<Vec<ChatMessage>>,
     pub(super) runtime: Arc<Inner>,
     pub(super) session: String,
     pub(super) live: Arc<Mutex<Live>>,
@@ -28,14 +29,17 @@ impl Turn {
         }
     }
 
-    fn drive(self) {
+    fn drive(mut self) {
         let receiver = {
             let live = lock(&self.live);
-            let mut messages = crate::session::active_messages(live.session(), None);
-            messages.push(ChatMessage::new(
-                TranscriptRole::Operator,
-                self.request.prompt.clone(),
-            ));
+            let messages = self.messages.take().unwrap_or_else(|| {
+                let mut messages = crate::session::active_messages(live.session(), None);
+                messages.push(ChatMessage::new(
+                    TranscriptRole::Operator,
+                    self.request.prompt.clone(),
+                ));
+                messages
+            });
             let mut backend = lock(&self.backend);
             let events = backend.submit(ChatRequest {
                 mode: self.request.mode.clone(),
@@ -203,7 +207,9 @@ impl Turn {
                 if text.len() <= TEXT_CAP {
                     text.push_str(&delta);
                 }
-                if !live.subscribers.is_empty() {
+                if let Some(chat) = &live.chat {
+                    let _ = chat.send(ResponseEvent::TextDelta(delta));
+                } else if !live.subscribers.is_empty() {
                     live.emit(Event::Text {
                         session: self.session.clone(),
                         run_id: self.run_id.clone(),
@@ -212,7 +218,9 @@ impl Turn {
                 }
             }
             ResponseEvent::CommandStdout { call_id, bytes } => {
-                if !live.subscribers.is_empty() {
+                if let Some(chat) = &live.chat {
+                    let _ = chat.send(ResponseEvent::CommandStdout { call_id, bytes });
+                } else if !live.subscribers.is_empty() {
                     live.emit(Event::CommandStdout {
                         session: self.session.clone(),
                         run_id: self.run_id.clone(),
@@ -222,12 +230,18 @@ impl Turn {
                 }
             }
             ResponseEvent::CommandStarted { call_id } => {
-                live.recorder.command_started(call_id);
+                live.recorder.command_started(call_id.clone());
+                if let Some(chat) = &live.chat {
+                    let _ = chat.send(ResponseEvent::CommandStarted { call_id });
+                }
                 live.fan_out_fresh(&self.session);
             }
             ResponseEvent::ToolCallsRequested { calls, native } => {
                 ledger.requested(calls.len());
                 live.recorder.calls(&calls, native.as_ref());
+                if let Some(chat) = &live.chat {
+                    let _ = chat.send(ResponseEvent::ToolCallsRequested { calls, native });
+                }
                 live.fan_out_fresh(&self.session);
             }
             ResponseEvent::ProviderAttempt(reply) => {
@@ -243,11 +257,13 @@ impl Turn {
                 reply.send(result);
             }
             ResponseEvent::ToolApprovalRequested(request) => {
-                if self.request.unattended {
+                if self.request.unattended || live.turn.is_cancelled() {
                     ledger.unattended(request.calls.len());
                     request
                         .reply
                         .send(vec![ToolDecision::Unattended; request.calls.len()]);
+                } else if let Some(chat) = &live.chat {
+                    let _ = chat.send(ResponseEvent::ToolApprovalRequested(request));
                 } else {
                     let ask_id = format!("{}-{}", self.run_id, request.batch);
                     let count = request.calls.len();
@@ -334,12 +350,23 @@ impl Turn {
                     &output,
                     &content,
                     exit_code,
-                    ahi_durable::ToolPresentation::new(detail, elapsed),
+                    ahi_durable::ToolPresentation::new(detail.clone(), elapsed),
                 );
                 if let Some(record) = record.as_deref() {
                     live.recorder.skill_load(record);
                 }
-                if let Some(progress) = live
+                if let Some(chat) = &live.chat {
+                    let _ = chat.send(ResponseEvent::ToolResult {
+                        call_id,
+                        tool,
+                        output,
+                        content,
+                        exit_code,
+                        detail,
+                        elapsed,
+                        record,
+                    });
+                } else if let Some(progress) = live
                     .progress
                     .as_ref()
                     .filter(|_| live.recorder.failure().is_none())
@@ -365,6 +392,14 @@ impl Turn {
                 cached_input_tokens,
                 cost_usd,
             } => {
+                if let Some(chat) = &live.chat {
+                    let _ = chat.send(ResponseEvent::Usage {
+                        input_tokens,
+                        output_tokens,
+                        cached_input_tokens,
+                        cost_usd,
+                    });
+                }
                 *usage = Some(json!({
                     "input_tokens": input_tokens,
                     "output_tokens": output_tokens,
@@ -373,7 +408,11 @@ impl Turn {
                 }));
             }
             ResponseEvent::ContextWindow(window) => *context_window = Some(window),
-            ResponseEvent::ToolCallReturned | ResponseEvent::Reconnecting { .. } => {}
+            ResponseEvent::ToolCallReturned | ResponseEvent::Reconnecting { .. } => {
+                if let Some(chat) = &live.chat {
+                    let _ = chat.send(event);
+                }
+            }
             ResponseEvent::Completed => *outcome = Some(Ok(())),
             ResponseEvent::Failed { message, kind } => *outcome = Some(Err((kind, message))),
         }
@@ -438,7 +477,7 @@ pub(super) fn close_failed(live: &Arc<Mutex<Live>>, session: &str, run_id: &str,
             "message": message,
         },
     });
-    if let Some(submission) = live.session().submission(run_id) {
+    if let Some(submission) = live.recorder.session().and_then(|s| s.submission(run_id)) {
         doc["prompt_sha256"] = json!(submission.prompt_sha256);
         if let Some(skills) = submission.settings["skills"]
             .as_array()

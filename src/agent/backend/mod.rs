@@ -1,10 +1,9 @@
-//! Concrete completion backends (HTTP, session service, SSE, protocols, tool loop)
+//! Concrete completion backends (HTTP, SSE, protocols, tool loop)
 //! implementing the pure contracts from `ahi-agent`.
 
 mod http;
 mod iteration;
 mod protocol;
-pub(crate) mod service;
 mod sse;
 mod tool_call;
 mod tool_loop;
@@ -27,6 +26,8 @@ pub(crate) use tool_loop::PREVIEW_LINES;
 
 pub(crate) struct BackendConfig {
     pub(crate) state: Directories,
+    pub(crate) recorded: bool,
+    pub(crate) grants: crate::tool_policy::grants::SessionGrants,
     pub(crate) workdir: PathBuf,
     pub(crate) policy: ActionPolicy,
     pub(crate) scratch: crate::tools::Scratch,
@@ -36,8 +37,9 @@ pub(crate) struct BackendConfig {
     pub(crate) delegator: Option<Arc<dyn crate::tools::delegate::LocalDelegator>>,
 }
 
-pub(crate) fn recorded_backend(config: BackendConfig) -> Box<dyn CompletionBackend + Send> {
-    let mut backend = HttpBackend::new(config.state, true)
+pub(crate) fn completion_backend(config: BackendConfig) -> Box<dyn CompletionBackend + Send> {
+    let mut backend = HttpBackend::new(config.state, config.recorded)
+        .with_grants(config.grants)
         .in_workspace(config.workdir)
         .with_frozen_policy(config.policy)
         .with_scratch(config.scratch)

@@ -1,6 +1,6 @@
 # Storage-first execution in ahi
 
-Design audit and rewrite plan, December 2026. Stages 1 through 3 are implemented locally. Exec runs directly by default. Next move [chat and local children](#4-move-chat-and-local-children-onto-that-path) onto the same path. The comparison below describes the two original revisions.
+Design audit and rewrite plan, December 2026. Stages 1 through 4 are implemented locally. Chat, exec and child sessions share a runtime. Next [remove the service](#5-delete-the-session-service). The comparison below describes the two original revisions.
 
 **Build the smallest complete local agent runtime first.** Remove `ahi serve` entirely. A chat, a headless turn and a local child each call the same Rust runtime directly. The running process owns execution. The session file holds the facts needed to resume. No session server, local RPC, background coordinator or remote adapter remains in the target.
 
@@ -188,7 +188,7 @@ Run `ahi session show <id>` before deciding how to recover. It shows unfinished 
 
 **Implemented for [exec](../src/exec.rs) and headless runs.** Both call [Runtime::execute](../src/agent/runtime/mod.rs) with a typed request. The runtime takes the session writer, checks the selected model and resolves run identity under that lock. [Admission](../src/agent/runtime/admission.rs) checks settings, workspace, policy, skill IDs and session limits. A settled retry returns before provider setup. A new run commits its submission before work starts.
 
-The [turn owner](../src/agent/runtime/turn.rs) handles approvals, deadlines, cancellation, the effect ledger and settlement. Local exec receives tool progress, approval requests and the final document directly. It does not subscribe to serialized session entries. Only [explicit connections](../src/exec/connected.rs) use the wire. The service calls the same runtime while chat migration proceeds.
+The [turn owner](../src/agent/runtime/turn.rs) handles approvals, deadlines, cancellation, the effect ledger and settlement. Local exec receives tool progress, approval requests and the final document directly. It does not subscribe to serialized session entries. Only [explicit connections](../src/exec/connected.rs) use the wire. The service calls the same runtime for explicit exec connections.
 
 The [iteration loop](../src/agent/backend/iteration.rs) loads explicit skills before inference and passes model calls through the same ordered tool loop. Commands and edits wait for confirmation. Independent reads can share a barrier. After request serialization, the [HTTP adapter](../src/agent/backend/http.rs) waits for a synchronized `provider_attempt` before dispatch. Each entry identifies the run, ordinal and previous input through its parent. It excludes credentials and provider payloads. A transport reconnect or credential renewal within that generation does not create another ordinal. A crash or cancellation between recording and transmission can leave an attempt with no corresponding provider request.
 
@@ -196,9 +196,11 @@ The [local exec check](../.agents/skills/verify-live-harness/scripts/verify_loca
 
 ### 4. Move chat and local children onto that path
 
-Replace the TUI engine selector and both front-end recording paths with the same owner used by exec. The TUI handles input, approval prompts and display. Preserve queue behavior, provider replay, partial-answer notices and cancellation. Give each local child the same runtime with its own session. Recheck the parent's authority before each admission. Keep local tools usable without Rex.
+**Implemented in [ChatSession](../src/agent/runtime/chat.rs) and [child admission](../src/agent/runtime/children.rs).** The screen submits prompts and handles display and approval input. The runtime chooses the active branch, records provider and tool exchanges, and settles the turn before reporting completion. Queue entries stay editable until dispatch. Reopening takes the writer lock and reads saved messages without starting inference. No-history chat uses the same turn loop with the recorder disabled. It cannot resume a file or delegate a recorded child.
 
-**Pass when** matching TUI and exec requests produce equivalent committed results under the same policy. Check cancellation during a command, policy revocation on reopen, a locked session, no-history, child interruption and follow-up. Reopening must never automatically repeat work. Compare actual terminal output with session history.
+The parent waits for each local child. The child uses a separate writer, the same workspace and a narrower policy. A follow-up needs a matching parent, child ID, profile and resolved prior outcome. On interruption, inspect both histories. Direct execution against the child ID is refused. See the [workspace rule](../README.md#local-child-sessions).
+
+The [terminal checks](../scripts/smoke-model-picker.py) compared TUI and exec results, checked policy revocation on reopen, denied a second writer, and cancelled a running command. The [child checks](../.agents/skills/verify-live-harness/scripts/verify_local_children.py) exercised policy changes, unattended approval, cancellation and interruption. No live provider is needed.
 
 ### 5. Delete the session service
 
