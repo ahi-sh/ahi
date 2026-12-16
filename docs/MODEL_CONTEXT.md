@@ -82,6 +82,12 @@ The instruction snapshot is not appended to durable conversation history. Resumi
 
 The running binary supplies the compiled instructions. Restart the command after a binary upgrade to load the new core instructions.
 
+## Thinking levels and gateway defaults
+
+`ahi exec --thinking` accepts `off`, `minimal`, `low`, `medium` and `high`. The [request builder](../src/agent/backend/protocol/mod.rs) checks the effective model metadata. For [Chat Completions](../src/agent/backend/protocol/chat_completions.rs), a non-off selection sends `reasoning_effort` only if both `reasoning` and `compat.supportsReasoningEffort` are true. Missing flags and false flags both suppress the field. Off also omits the field. The server can apply its own default.
+
+When investigating repeated tool calls, check the outgoing field on every request with a disposable relay. A saved level alone cannot establish that two runs used different effort settings. Even if the endpoint accepts a field, server-side evidence is needed to confirm how it applied the value. Compare repeated runs of one binary on identical inputs and record tool order, repeated calls, answer quality and provider attempts.
+
 ## Choosing searches and reads
 
 One tool round starts with a provider response containing one or more calls. After ahi returns their results, the provider can answer or request another round. Four independent reads in four responses require five requests including the answer. The same reads in one response require two. The scheduler can group calls it has already received. It cannot see a call the model will request later.

@@ -75,6 +75,13 @@ For multiple models, use the same synthetic files across models. Each additional
 
 For coding-project exercises, derive the question from the workflow and use invented code, fixtures and identifiers. Keep the answer key outside the model workspace. Verify it by running the synthetic programs independently. Then exercise the read-only harness with a scripted provider. A passing scripted run demonstrates that the tool results contain the required fields. It does not evaluate the model's interpretation. Budget two live turns per project question per model for a paired comparison. Record rounds after the first complete evidence separately from rounds needed to obtain missing fields.
 
+## Compare thinking levels
+
+1. Use one binary, one synthetic fixture and fresh state per turn. With a scripted Chat Completions relay, run `ahi exec --thinking` for each selected level. Compare the actual `reasoning_effort` on every outgoing request with the [metadata rules](../../../docs/MODEL_CONTEXT.md#thinking-levels-and-gateway-defaults). Off leaves the server default in effect.
+2. For a catalog check, obtain permission for metadata reads. Preserve both the advertised model flags and provider defaults. Treat an unlisted model as unknown. Record only the flags and the observed field values. Keep responses scripted.
+3. Stop before inference if different selections produce identical effort fields. Exercise overrides only in disposable metadata. Obtain explicit permission for any live override, model IDs and exact turn count. Multiply models, tasks, levels and repetitions. Keep the build fixed and rotate the level order.
+4. Compare variation in grouped tool names within each level before comparing levels. Check exact repeats, rounds after coverage and strict answer scores separately. On rejection, keep sanitized partial results and stop. Do not infer server behavior from an HTTP success alone.
+
 ## Local chat and child sessions
 
 Use disposable POSIX terminals, loopback listeners and the checkout binary after changes to admission, cancellation, history or delegation. Run from the repository root.
