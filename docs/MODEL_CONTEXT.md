@@ -84,7 +84,20 @@ The running binary supplies the compiled instructions. Restart the command after
 
 ## Thinking levels and gateway defaults
 
-New sessions use `default` unless a selection has been saved or supplied. A resumed session keeps its recorded selection. Use `/thinking default` to return to the server setting, or pass `--thinking default` on a single execution. The server can enable reasoning by default.
+Select a model in chat and type `/thinking low` to save low for that gateway and model. Switch to another model and choose its level independently. Type `/thinking` to see the current setting. Use `/thinking default` to follow the server setting. A server can enable reasoning by default.
+
+Fresh chat and `ahi exec` sessions use the [local preference](../src/agent/thinking.rs) for the selected model. Switching models in chat loads the destination model's preference. A resumed session keeps its recorded level. An explicit `--thinking` overrides either setting for one execution. For example, `ahi exec --model lab/example-model --thinking default -p "Summarize the project"` follows the server for that turn and preserves the saved preference.
+
+The selector writes `thinking.json` in the state directory. Keys include the gateway and the entire model ID. The following example selects low on one gateway and off on another.
+
+```json
+{
+  "lab/example-model": "low",
+  "other/example-model": "off"
+}
+```
+
+Missing keys use `default`. Until the first per-model save, chat still reads the older `thinking` file. Exec ignores that legacy file. An unreadable preference file or unsupported saved level produces a notice and uses `default` for the new session. Repair malformed JSON before saving. If a save reports an existing `thinking.json.tmp`, check for an active writer and inspect the temporary file before moving it aside.
 
 For Chat Completions, a qualified model entry supplies both capability flags and a `reasoningEffort` profile. Here is an example of a recipe with thinking enabled by default.
 
@@ -110,7 +123,7 @@ For Chat Completions, a qualified model entry supplies both capability flags and
 
 For this profile, **Shift+Tab** and **Ctrl+T** cycle through `default (high)`, `off`, `low`, `high` and `max`. Type `/thinking ` with a trailing space to see the same choices. Default stays separate because an omitted field follows the server after a recipe change. An explicit high selection continues to request high.
 
-The [chat selector](../src/chat/thinking.rs) accepts typed aliases. For example, `/thinking medium` displays `medium (high)`. The next cycle moves to max. An unsupported command leaves the saved preference intact. If a saved choice is unavailable after a model switch, select `/thinking default` or a supported level. Reopen `/model` and select the model again to refresh the displayed profile after a local configuration change.
+The [chat selector](../src/chat/thinking.rs) accepts typed aliases. For example, `/thinking medium` displays `medium (high)`. The next cycle moves to max. An unsupported command leaves the saved preference intact. Reopen `/model` and select the model again to refresh the displayed profile after a local configuration change. If the current session's level is unavailable, choose `/thinking default` or a supported level.
 
 When comparing clients, distinguish startup preferences from provider defaults. [Pi's model configuration](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/models-configuration.md) uses `thinkingLevelMap`. Pi's off key needs the value `none` to disable thinking on this recipe. A clean Pi profile can start at medium and send high through the alias. Compare the fields sent on each request before interpreting differences in latency or tool use.
 

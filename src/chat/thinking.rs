@@ -2,7 +2,7 @@
 //! `crate::agent::thinking`.
 
 use super::backend::Selection;
-pub(crate) use crate::agent::thinking::{read, write, ThinkingLevel};
+pub(crate) use crate::agent::thinking::{write, ThinkingLevel};
 use crate::directories::Directories;
 use crate::harness::{chat_effort_profile, ReasoningEffort};
 
@@ -18,13 +18,18 @@ impl Choices {
         ))
     }
 
+    pub(super) fn preference(
+        &self,
+        state: &Directories,
+        selection: &Selection,
+    ) -> (ThinkingLevel, Option<String>) {
+        crate::agent::thinking::read(state, selection, crate::agent::Origin::Tui, |level| {
+            self.accepts(level)
+        })
+    }
+
     fn effective<'a>(&'a self, level: &'a str) -> Option<&'a str> {
-        match (&self.0, level) {
-            (_, "default") => Some("default"),
-            (None, "max") => None,
-            (None, _) => Some(level),
-            (Some(profile), _) => profile.resolve(level).map(display_level),
-        }
+        crate::agent::thinking::resolve(self.0.as_ref(), level).map(display_level)
     }
 
     pub(crate) fn visible(&self, level: &str) -> bool {

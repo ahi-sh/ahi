@@ -209,10 +209,19 @@ fn execute(state: &Directories, options: &Options) -> Outcome<Exit> {
     if let Some(tools) = &options.tools {
         crate::agent::check_actions_file(tools).map_err(|err| (Exit::Policy, err.to_string()))?;
     }
+    let thinking = if options.thinking.is_none() && options.session.is_none() {
+        let (level, notice) = crate::agent::thinking::exec_preference(state, &selection);
+        if let Some(notice) = notice {
+            eprintln!("warning: {notice}");
+        }
+        Some(level.as_str().to_owned())
+    } else {
+        options.thinking.clone()
+    };
     if options.check {
         crate::harness::completion_connection(state, &selection.gateway, &selection.model)
             .and_then(|connection| {
-                connection.check_thinking(options.thinking.as_deref().unwrap_or("default"))
+                connection.check_thinking(thinking.as_deref().unwrap_or("default"))
             })
             .map_err(|err| {
                 (
@@ -249,7 +258,7 @@ fn execute(state: &Directories, options: &Options) -> Outcome<Exit> {
         workdir: Some(workdir.clone()),
         tools: options.tools.clone(),
         timeout: Some(timeout),
-        thinking: options.thinking.clone(),
+        thinking,
         unattended: !attended,
         origin: crate::agent::Origin::Exec,
         client: "ahi exec".to_string(),
