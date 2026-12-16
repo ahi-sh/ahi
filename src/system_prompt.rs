@@ -21,7 +21,7 @@ fn append_tool_guidance(instructions: &mut String, tools: &[&str]) {
         ("list_dir", " Use list_dir with depth for a directory tree."),
     ];
     if retrieval.iter().any(|(name, _)| tools.contains(name)) {
-        instructions.push_str(" Request independent searches and reads together in one response. Use another round only when the next lookup depends on a result. Reuse evidence and stop when it answers the question.");
+        instructions.push_str(" Request independent searches and reads together in one response. After each round, check the results against every part of the request. For a lookup, if the evidence covers the requested scope and supports each answer, stop calling tools and answer now. Do not reopen matching files or repeat a search just to confirm those facts. If evidence is missing, conflicting or truncated, target only that gap. Still complete requested actions and verification.");
     }
     let other = [
         ("read_pdf", " Use read_pdf for PDF pages."),
