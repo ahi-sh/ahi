@@ -65,6 +65,10 @@ Scripted replies fix the tool choices. Use [recorded tool groups](../../../docs/
 4. For the discovery pair, add `list_dir` and `find_files` to both policies. Put a 600-line `production.ini` and a decoy `example.ini` in each of four region directories under `records/`. Place the codes on lines 365, 418, 471 and 524 after the station headings. Fill other lines with comments. Ask “What are the station codes configured in production under records/? Report the code for each region in region number order.” Reverse build order for this pair.
 5. Check each answer against the hidden codes and the successful tool results. Report tool groups, individual call errors, provider attempts, elapsed time and any changes to files. Distinguish repeated pages from targeted reads that depend on search matches. Keep actual model choices separate from scripted controls. A single pair cannot establish a change in loop frequency.
 
+For a context comparison, keep the tool's zero-line default fixed. Record the requested context radius for every search and the first round whose successful results contain all four codes. Count later file reads separately from later searches. A model can skip a file read and still request another round. Compare aggregate request bytes as well as round counts. A large read can increase traffic even when the model finishes in fewer rounds.
+
+For multiple models, use the same synthetic files across models. Each additional model requires its own authorized four turns. Check the served model list and record whether catalog metadata was available. Keep gateway addresses, credentials, session IDs, raw transcripts and file contents out of shared results.
+
 ## Local chat and child sessions
 
 Use disposable POSIX terminals, loopback listeners and the checkout binary after changes to admission, cancellation, history or delegation. Run from the repository root.
