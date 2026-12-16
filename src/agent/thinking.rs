@@ -8,23 +8,23 @@ pub(crate) use ahi_agent::ThinkingLevel;
 use crate::directories::Directories;
 use crate::error::{Error, Result};
 
-/// Read the stored level. A missing file is `medium` with no notice.
+/// Read the stored level. A missing file is `default` with no notice.
 pub(crate) fn read(state_dir: &Directories) -> (ThinkingLevel, Option<String>) {
     let path = state_dir.state.join("thinking");
     if !path.exists() {
-        return (ThinkingLevel::Medium, None);
+        return (ThinkingLevel::Default, None);
     }
     match fs::read_to_string(&path) {
         Ok(text) => match ThinkingLevel::parse(text.trim()) {
             Some(level) => (level, None),
             None => (
-                ThinkingLevel::Medium,
-                Some("unknown thinking level; using medium".to_string()),
+                ThinkingLevel::Default,
+                Some("unknown thinking level; using default".to_string()),
             ),
         },
         Err(_) => (
-            ThinkingLevel::Medium,
-            Some("thinking level unreadable; using medium".to_string()),
+            ThinkingLevel::Default,
+            Some("thinking level unreadable; using default".to_string()),
         ),
     }
 }

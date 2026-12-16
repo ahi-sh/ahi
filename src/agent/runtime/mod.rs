@@ -639,7 +639,7 @@ impl Runtime {
                     request.workdir.as_deref(),
                     &selection.gateway,
                     &selection.model,
-                    request.thinking.as_deref().unwrap_or("off"),
+                    request.thinking.as_deref().unwrap_or("default"),
                 )?
                 .id
             }

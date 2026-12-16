@@ -4126,14 +4126,14 @@ mod tests {
             .unwrap();
         assert_eq!(screen.scroll_from_bottom, 0);
 
-        assert_eq!(screen.thinking(), ThinkingLevel::Medium);
+        assert_eq!(screen.thinking(), ThinkingLevel::Default);
         screen
             .apply_action(KeyAction::CycleThinkingLevel, &mut backend)
             .unwrap();
-        assert_eq!(screen.thinking(), ThinkingLevel::High);
+        assert_eq!(screen.thinking(), ThinkingLevel::Off);
         assert_eq!(
             fs::read_to_string(state.join("thinking")).unwrap().trim(),
-            "high"
+            "off"
         );
         let _ = fs::remove_dir_all(state);
     }
@@ -4285,7 +4285,7 @@ mod tests {
         assert!(idle
             .last()
             .unwrap()
-            .ends_with("(openai) gpt-6.1-sol • medium"));
+            .ends_with("(openai) gpt-6.1-sol • default"));
         assert!(!idle
             .iter()
             .any(|row| row.contains("↑139k") || row.contains("R1.2M") || row.contains("$0.502")));
@@ -4384,7 +4384,7 @@ mod tests {
             assert!(buffer[(context_start, 12)].modifier.contains(Modifier::DIM));
             assert_eq!(buffer[(width - 1, 12)].fg, Color::Cyan);
             assert!(!buffer[(width - 1, 12)].modifier.contains(Modifier::DIM));
-            let expected = "(openai) gpt-6.1-sol • medium";
+            let expected = "(openai) gpt-6.1-sol • default";
             let start = width - expected.chars().count() as u16;
             for (offset, character) in expected.chars().enumerate() {
                 let cell = &buffer[(start + offset as u16, 15)];
@@ -4760,7 +4760,7 @@ mod tests {
         let menu = draw_lines(&mut screen, 80, 16).join("\n");
         assert!(menu.contains("Commands · ↑/↓ select · Enter apply · Esc dismiss"));
         assert!(menu.contains("Choose model"));
-        assert!(menu.contains("thinking medium · mouse on"));
+        assert!(menu.contains("thinking default · mouse on"));
         screen.set_input_text("/mouse ");
         let menu = draw_lines(&mut screen, 80, 16).join("\n");
         assert!(menu.contains("Native text selection"));
@@ -5308,7 +5308,7 @@ mod tests {
             context_window: Some(128_000),
         });
         let rows = draw_lines(&mut screen, 40, 16);
-        assert_eq!(rows[15], "…   main (openai) gpt-6.1-sol • medium");
+        assert_eq!(rows[15], "…  main (openai) gpt-6.1-sol • default");
         assert!(rows[12].ends_with(" 0% / 128k ──"));
         fs::remove_dir_all(state).unwrap();
     }
@@ -5650,7 +5650,7 @@ mod tests {
         let lines = draw_lines(&mut screen, 100, 30);
         assert!(lines[0].starts_with(header::WORDMARK[0]));
         assert!(lines[0].contains(&format!("ahi {}", crate::VERSION)));
-        assert!(lines[1].contains("gpt-4.1 via openai · thinking medium"));
+        assert!(lines[1].contains("gpt-4.1 via openai · thinking default"));
         screen.set_input_text("/clear");
         press(&mut screen, &mut backend, crossterm::event::KeyCode::Enter);
         assert!(screen.messages.is_empty());
@@ -6180,7 +6180,7 @@ mod tests {
             .apply_action(KeyAction::Submit, &mut backend)
             .unwrap();
         assert_eq!(screen.input_text(), "/thinking high");
-        assert_eq!(screen.thinking(), ThinkingLevel::Medium);
+        assert_eq!(screen.thinking(), ThinkingLevel::Default);
         // The queued prompt still drains after the turn.
         screen.set_input_text("second");
         screen

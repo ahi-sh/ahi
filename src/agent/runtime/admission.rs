@@ -190,7 +190,7 @@ impl Runtime {
                 Settings {
                     gateway: selection.gateway.clone(),
                     model: selection.model.clone(),
-                    thinking: request.thinking.clone().unwrap_or_else(|| "off".into()),
+                    thinking: request.thinking.clone().unwrap_or_else(|| "default".into()),
                 }
             }
         };
@@ -316,7 +316,7 @@ impl Runtime {
             Some(level) => ThinkingLevel::parse(level).ok_or_else(|| {
                 RuntimeError::new("usage", format!("unknown thinking level `{level}`"))
             })?,
-            None => ThinkingLevel::parse(&settings.thinking).unwrap_or(ThinkingLevel::Off),
+            None => ThinkingLevel::parse(&settings.thinking).unwrap_or(ThinkingLevel::Default),
         };
         // The connection is resolved again inside the engine; resolving it
         // here first turns a bad model or credential into a refusal instead
@@ -326,6 +326,7 @@ impl Runtime {
             &settings.gateway,
             &settings.model,
         )
+        .and_then(|connection| connection.check_thinking(thinking.as_str()))
         .map_err(|err| {
             RuntimeError::new(
                 if err.kind() == ErrorKind::Auth {

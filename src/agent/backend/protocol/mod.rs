@@ -85,15 +85,18 @@ impl<'a> RequestContext<'a> {
     pub(super) fn reasoning_effort(&self) -> Option<&'static str> {
         (self.metadata.reasoning == Some(true)
             && self.metadata.compat.supports_reasoning_effort == Some(true)
-            && self.thinking != ThinkingLevel::Off)
-            .then(|| self.thinking.as_str())
+            && !matches!(
+                self.thinking,
+                ThinkingLevel::Default | ThinkingLevel::Off | ThinkingLevel::Max
+            ))
+        .then(|| self.thinking.as_str())
     }
 }
 
 /// Serialize a request and enforce the byte limits before any network use.
 pub(super) fn request_body(protocol: Protocol, context: &RequestContext<'_>) -> Result<Vec<u8>> {
     let value = match protocol {
-        Protocol::OpenAiCompletions => chat_completions::request(context),
+        Protocol::OpenAiCompletions => chat_completions::request(context)?,
         Protocol::OpenAiResponses => responses::request(context),
         Protocol::AnthropicMessages => anthropic::request(context)?,
     };

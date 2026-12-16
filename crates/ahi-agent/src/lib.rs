@@ -92,31 +92,37 @@ impl Default for Caller {
 /// Reasoning display level stored in `<state>/thinking`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThinkingLevel {
+    Default,
     Off,
     Minimal,
     Low,
     Medium,
     High,
+    Max,
 }
 
 impl ThinkingLevel {
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::Default => "default",
             Self::Off => "off",
             Self::Minimal => "minimal",
             Self::Low => "low",
             Self::Medium => "medium",
             Self::High => "high",
+            Self::Max => "max",
         }
     }
 
     pub fn parse(text: &str) -> Option<Self> {
         match text {
+            "default" => Some(Self::Default),
             "off" => Some(Self::Off),
             "minimal" => Some(Self::Minimal),
             "low" => Some(Self::Low),
             "medium" => Some(Self::Medium),
             "high" => Some(Self::High),
+            "max" => Some(Self::Max),
             _ => None,
         }
     }
@@ -127,7 +133,9 @@ impl ThinkingLevel {
             Self::Minimal => Self::Low,
             Self::Low => Self::Medium,
             Self::Medium => Self::High,
-            Self::High => Self::Off,
+            Self::High => Self::Max,
+            Self::Max => Self::Default,
+            Self::Default => Self::Off,
         }
     }
 }
@@ -190,13 +198,13 @@ mod tests {
 
     #[test]
     fn thinking_level_cycles_and_round_trips() {
-        let mut level = ThinkingLevel::Off;
-        for expected in ["off", "minimal", "low", "medium", "high"] {
+        let mut level = ThinkingLevel::Default;
+        for expected in ["default", "off", "minimal", "low", "medium", "high", "max"] {
             assert_eq!(level.as_str(), expected);
             assert_eq!(ThinkingLevel::parse(expected), Some(level));
             level = level.next();
         }
-        assert_eq!(level, ThinkingLevel::Off);
+        assert_eq!(level, ThinkingLevel::Default);
     }
 
     #[test]

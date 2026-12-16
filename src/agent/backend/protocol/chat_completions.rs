@@ -15,7 +15,7 @@ use crate::error::{Error, Result};
 use crate::harness::{CompletionCompatibility, ModelMetadata};
 use crate::tools::ToolSchema;
 
-pub(super) fn request(context: &RequestContext<'_>) -> Value {
+pub(super) fn request(context: &RequestContext<'_>) -> Result<Value> {
     let metadata = context.metadata;
     let mut body = json!({
         "model": context.model,
@@ -39,13 +39,13 @@ pub(super) fn request(context: &RequestContext<'_>) -> Value {
             .unwrap_or("max_tokens");
         body[field] = json!(budget);
     }
-    if let Some(effort) = context.reasoning_effort() {
+    if let Some(effort) = metadata.chat_effort(context.thinking.as_str())? {
         body["reasoning_effort"] = json!(effort);
     }
     if metadata.compat.supports_store == Some(true) {
         body["store"] = json!(false);
     }
-    body
+    Ok(body)
 }
 
 /// The `tools[]` entry for one builtin.

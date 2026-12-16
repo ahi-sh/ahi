@@ -252,8 +252,8 @@ struct ExecArgs {
     /// What stdout carries: the answer, or the whole result document.
     #[arg(long, default_value = "text", value_name = "FORMAT", value_parser = ["text", "json"])]
     format: String,
-    /// Reasoning effort for this turn.
-    #[arg(long, value_name = "LEVEL", value_parser = ["off", "minimal", "low", "medium", "high"])]
+    /// Reasoning effort. Default uses the server setting. Off requests none when supported.
+    #[arg(long, value_name = "LEVEL", value_parser = ["default", "off", "minimal", "low", "medium", "high", "max"])]
     thinking: Option<String>,
     /// Validate the arguments, files, model, and credential, then exit without a turn.
     #[arg(long)]

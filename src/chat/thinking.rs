@@ -21,11 +21,11 @@ mod tests {
         fs::write(state.join("thinking"), "loud\n").unwrap();
         let screen =
             super::super::ChatScreen::load(&Directories::single_root(&state), "openai/gpt-4.1");
-        assert_eq!(screen.thinking(), ThinkingLevel::Medium);
+        assert_eq!(screen.thinking(), ThinkingLevel::Default);
         assert!(screen
             .messages()
             .iter()
-            .any(|message| message.text == "unknown thinking level; using medium"));
+            .any(|message| message.text == "unknown thinking level; using default"));
         assert_eq!(
             fs::read_to_string(state.join("thinking")).unwrap().trim(),
             "loud"

@@ -56,7 +56,7 @@ pub(super) fn request(context: &RequestContext<'_>) -> Result<Value> {
             }
             Some(ThinkingMode::Budget) | None => {
                 let wanted = match context.thinking {
-                    ThinkingLevel::Off => 0,
+                    ThinkingLevel::Default | ThinkingLevel::Off | ThinkingLevel::Max => 0,
                     ThinkingLevel::Minimal => 1024,
                     ThinkingLevel::Low => 2048,
                     ThinkingLevel::Medium => 4096,

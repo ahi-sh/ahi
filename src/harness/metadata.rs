@@ -83,6 +83,33 @@ optional_fields!(CompletionCompatibility {
     requires_reasoning_content_on_assistant_messages: bool,
     thinking_mode: ThinkingMode,
 });
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReasoningEffort {
+    pub default: String,
+    pub levels: BTreeMap<String, String>,
+}
+
+impl ReasoningEffort {
+    fn validate(&self) -> Result<()> {
+        let canonical = |value: &str| self.levels.get(value).is_some_and(|target| target == value);
+        if !canonical(&self.default)
+            || self.levels.iter().any(|(name, target)| {
+                !matches!(
+                    name.as_str(),
+                    "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+                ) || !canonical(target)
+                    || (name == "none") != (target == "none")
+            })
+        {
+            return Err(Error::new(
+                "invalid reasoningEffort default or level mapping",
+            ));
+        }
+        Ok(())
+    }
+}
+
 optional_fields!(ModelCost {
     input: TokenPrice,
     output: TokenPrice,
@@ -106,6 +133,8 @@ pub struct ModelMetadata {
     pub input: Option<Vec<InputModality>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<ReasoningEffort>,
     #[serde(default)]
     pub input_limits: InputLimits,
     #[serde(default)]
@@ -122,10 +151,44 @@ impl ModelMetadata {
             max_tokens: specified.max_tokens.or(self.max_tokens),
             input: specified.input.clone().or_else(|| self.input.clone()),
             reasoning: specified.reasoning.or(self.reasoning),
+            reasoning_effort: specified
+                .reasoning_effort
+                .clone()
+                .or_else(|| self.reasoning_effort.clone()),
             input_limits: self.input_limits.overlay(&specified.input_limits),
             cost: self.cost.overlay(&specified.cost),
             compat: self.compat.overlay(&specified.compat),
         }
+    }
+
+    pub(crate) fn chat_effort<'a>(&'a self, requested: &'a str) -> Result<Option<&'a str>> {
+        if requested == "default" {
+            return Ok(None);
+        }
+        let enabled =
+            self.reasoning == Some(true) && self.compat.supports_reasoning_effort == Some(true);
+        if let Some(profile) = &self.reasoning_effort {
+            if enabled {
+                let wire = if requested == "off" {
+                    "none"
+                } else {
+                    requested
+                };
+                return profile
+                    .levels
+                    .get(wire)
+                    .map(|level| Some(level.as_str()))
+                    .ok_or_else(|| {
+                        Error::new(format!(
+                            "model does not advertise thinking level {requested}"
+                        ))
+                    });
+            }
+        }
+        if requested == "max" {
+            return Err(Error::new("thinking max requires a model advertising max"));
+        }
+        Ok((enabled && requested != "off").then_some(requested))
     }
 
     pub fn summary(&self) -> String {
@@ -151,6 +214,21 @@ impl ModelMetadata {
         }
         if self.reasoning == Some(true) {
             parts.push("reasoning capable".to_string());
+        }
+        if let Some(effort) = &self.reasoning_effort {
+            let levels = effort
+                .levels
+                .iter()
+                .map(|(name, level)| {
+                    if name == level {
+                        name.clone()
+                    } else {
+                        format!("{name}→{level}")
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            parts.push(format!("default effort {} ({levels})", effort.default));
         }
         parts.join(" | ")
     }
@@ -183,6 +261,9 @@ impl ModelMetadata {
 }
 
 pub(super) fn validate_metadata(metadata: &ModelMetadata) -> Result<()> {
+    if let Some(profile) = &metadata.reasoning_effort {
+        profile.validate()?;
+    }
     if metadata
         .name
         .as_ref()
@@ -211,6 +292,7 @@ pub(super) fn parse_metadata(value: &Value) -> Result<ModelMetadata> {
                 | "maxTokens"
                 | "input"
                 | "reasoning"
+                | "reasoningEffort"
                 | "inputLimits"
                 | "cost"
                 | "compat"

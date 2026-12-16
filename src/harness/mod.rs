@@ -26,8 +26,8 @@ mod openai;
 mod protocol;
 pub(crate) mod tls;
 pub use metadata::{
-    CompletionCompatibility, InputLimits, InputModality, ModelCost, ModelMetadata, ThinkingMode,
-    TokenParameter, TokenPrice,
+    CompletionCompatibility, InputLimits, InputModality, ModelCost, ModelMetadata, ReasoningEffort,
+    ThinkingMode, TokenParameter, TokenPrice,
 };
 pub(crate) use protocol::CatalogRoute;
 pub use protocol::Protocol;
@@ -72,6 +72,17 @@ pub(crate) enum CompletionTransport {
 }
 
 impl CompletionConnection {
+    pub(crate) fn check_thinking(&self, level: &str) -> Result<()> {
+        if self.protocol == Protocol::OpenAiCompletions {
+            self.metadata.chat_effort(level)?;
+        } else if level == "max" {
+            return Err(Error::new(
+                "thinking max requires a Chat Completions effort profile",
+            ));
+        }
+        Ok(())
+    }
+
     /// Browser-token Responses omits request fields the subscription endpoint
     /// rejects (Pi's `isChatGPTSignIn` boundary). Gateways get the full request.
     pub(crate) fn browser_token(&self) -> bool {

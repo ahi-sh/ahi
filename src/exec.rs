@@ -211,6 +211,9 @@ fn execute(state: &Directories, options: &Options) -> Outcome<Exit> {
     }
     if options.check {
         crate::harness::completion_connection(state, &selection.gateway, &selection.model)
+            .and_then(|connection| {
+                connection.check_thinking(options.thinking.as_deref().unwrap_or("default"))
+            })
             .map_err(|err| {
                 (
                     if err.kind() == crate::error::ErrorKind::Auth {
