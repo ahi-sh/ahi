@@ -2663,7 +2663,14 @@ fn repeated_tool_calls_continue_past_eight_rounds_and_complete() {
     assert_eq!(returns(&events), 12);
     assert!(events.contains(&ResponseEvent::TextDelta("done".into())));
     assert_eq!(events.last(), Some(&ResponseEvent::Completed));
-    assert_eq!(server.join().unwrap().len(), 13);
+    let requests = server.join().unwrap();
+    assert_eq!(requests.len(), 13);
+    for (index, request) in requests.iter().enumerate() {
+        assert_eq!(
+            request.matches("[Repeated retrieval:").count(),
+            usize::from(index >= 2)
+        );
+    }
 }
 
 #[test]

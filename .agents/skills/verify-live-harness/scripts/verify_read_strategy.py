@@ -30,7 +30,9 @@ def verify(
     denied: bool = False,
     commands: tuple[list[str], ...] = (),
     expected_paths: list[str] | None = None,
-) -> None:
+    repeated_rounds: tuple[int, ...] = (),
+    request_limit: int | None = None,
+) -> int:
     """Execute one read plan and recover the answer from the final request."""
     bodies: list[bytes] = []
     state, work = root / "state", root / "work"
@@ -72,6 +74,8 @@ def verify(
                     m["content"] for m in messages if m["role"] == "tool"
                 )
                 codes = re.findall(r"code=([A-Z0-9]+)", evidence)
+                if repeated_rounds:
+                    codes = list(dict.fromkeys(codes))
                 delta, reason = {"content": ", ".join(codes) or "No codes"}, "stop"
             choice = {"index": 0, "delta": delta, "finish_reason": reason}
             self.send_response(200)
@@ -87,6 +91,8 @@ def verify(
             "api": "openai-completions",
             "models": [{"id": "fixture"}],
         }
+        if request_limit:
+            provider["models"][0]["inputLimits"] = {"maxRequestBytes": request_limit}
         registry = {"providers": {"eval": provider}}
         (state / "models.json").write_text(json.dumps(registry))
         worker = Thread(target=server.serve_forever, args=(0.05,))
@@ -121,8 +127,13 @@ def verify(
     assert tools["calls"] == sum(map(len, rounds)), tools
     assert tools["denied"] == int(denied), tools
     assert document["text"] == ("No codes" if denied else ", ".join(CODES)), document
-    for body in bodies:
+    marker = "[Repeated retrieval:"
+    for index, body in enumerate(bodies):
         request = json.loads(body)
+        notices = [m for m in request["messages"] if marker in (m.get("content") or "")]
+        assert len(notices) == int(index in repeated_rounds), (index, notices)
+        if notices:
+            assert notices[0] == request["messages"][-1]
         schemas = {t["function"]["name"] for t in request["tools"]}
         assert schemas == allowed - {"read_files"}, schemas
         system = request["messages"][0]
@@ -134,6 +145,8 @@ def verify(
             m["role"] == "user" and PROMPT in m["content"] for m in request["messages"]
         )
         assert b"code=PRIVATE" not in body
+    recording = state / "sessions" / (document["session"] + ".jsonl")
+    assert marker not in recording.read_text()
     results = [
         message["content"] for message in json.loads(bodies[-1])["messages"]
         if message["role"] == "tool"
@@ -152,6 +165,7 @@ def verify(
         assert sorted(re.findall(r"\b\d+\.ini\b", discovery)) == expected_paths, discovery
     size = sum(map(len, bodies))
     print(f'{tools["calls"]} calls, {len(bodies)} requests, {size} body bytes')
+    return len(bodies[-1])
 
 
 def compare(binary: Path, root: Path, compare_commands: bool) -> None:
@@ -178,6 +192,12 @@ def compare(binary: Path, root: Path, compare_commands: bool) -> None:
     for strategy, rounds in plans.items():
         print(strategy, end="    ", flush=True)
         verify(binary, root, rounds)
+    print("repeated evidence across tools", end="    ", flush=True)
+    nearby = [("read_file", {**file, "offset": 3, "limit": 2}) for file in files]
+    repeated = [[("search_files", search)], nearby, reads, [("search_files", search)]]
+    size = verify(binary, root, repeated, repeated_rounds=(2, 4))
+    print("omit advisory to fit request", end="    ", flush=True)
+    verify(binary, root, repeated, repeated_rounds=(2,), request_limit=size - 1)
     print("unadvertised read_files denied", end="    ", flush=True)
     verify(binary, root, [[("read_files", {"files": files})]], denied=True)
     print("private read denied", end="    ", flush=True)

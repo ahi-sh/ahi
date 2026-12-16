@@ -110,6 +110,14 @@ If a search answers the question, skip the separate file read. If a match needs 
 
 [Read results](../src/tools/read_file.rs) retain the `[lines a-b of N]` header. Ordinary pages no longer suggest the next offset. The [tool loop](../src/agent/backend/tool_loop.rs) remembers the last line returned for each file in the preceding round. A consecutive page can suggest `search_files` when it starts at that line plus one, the file exceeds 250 lines, more lines remain and the suggestion fits the byte budget. This check skips slices and requires search to be available. It never blocks a read or runs a search itself. It cannot tell whether a result answers the question.
 
+### Repeated retrieval in one turn
+
+The [runtime](../src/agent/backend/iteration/retrieval.rs) compares successful retrieval results after execution. It compares source lines by path, line number and text. For example, a search that returns lines 8–12 can cover a later read of lines 9–11. A read that also returns a new line 13 gets no advisory. Directory listings, file discovery and unrecognized output require the same tool, arguments and result.
+
+If the entire round repeats earlier evidence, the next provider request carries a short advisory on the last tool result. The model can answer or continue investigating. Every call still goes through policy and executes if approved. Events and session records retain the original results. The runtime omits the advisory if it would exceed the result or request size limit.
+
+History starts empty each turn. Errors, denials and calls outside these four tools clear it. The runtime discards the set at 32,768 fingerprints to bound memory. Fingerprints can miss equivalent output or collide. A repeated result can still matter, for example when checking whether a file changed. The advisory neither establishes completeness nor imposes a round limit.
+
 ### Inspect a recorded turn
 
 Set `session_id` to a recorded session ID. With `jq` installed, show provider attempts and each group of requested tool names without printing arguments or file contents.

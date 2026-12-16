@@ -1,5 +1,7 @@
 //! One turn of model generation, policy checks and ordered tool exchanges.
 
+mod retrieval;
+
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
@@ -92,6 +94,8 @@ impl Turn<'_> {
         instructions.push_str(policy_details.as_deref().unwrap_or_default());
         let mut can_omit_policy = instructions.len() > policy_start;
         let mut tool_rounds = 0usize;
+        let mut history = retrieval::History::default();
+        let mut advisory = None;
         loop {
             cancelled(&cancel)?;
             if child && deadline.is_some_and(|d| Instant::now() >= d) {
@@ -102,6 +106,14 @@ impl Turn<'_> {
                 schemas: schemas.as_deref(),
                 instructions: &instructions,
             })?;
+            if let Some(length) = advisory.take() {
+                if let Some(content) = retrieval::last_result(&mut messages) {
+                    content.truncate(length);
+                }
+                if matches!(outcome, Generation::RequestTooLarge(_)) {
+                    continue;
+                }
+            }
             let (text, calls, native) = match outcome {
                 Generation::RequestTooLarge(_) if tool_rounds == 0 && can_omit_policy => {
                     instructions.replace_range(policy_start.., "\n\nPolicy rules omitted to fit the request limit. Every tool call still requires authorization.");
@@ -142,7 +154,8 @@ impl Turn<'_> {
                     "scratch child exceeded 64 tool rounds in one turn",
                 ));
             }
-            let results = tools.run_round(&calls, sender)?;
+            let mut results = tools.run_round(&calls, sender)?;
+            advisory = history.annotate(&calls, &mut results);
             let mut assistant = ChatMessage::new(TranscriptRole::Assistant, text);
             assistant.tool = Some(ToolPayload::Calls { calls, native });
             messages.push(assistant);

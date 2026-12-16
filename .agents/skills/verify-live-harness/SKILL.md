@@ -57,7 +57,11 @@ Append `--compare-commands` to run installed `rg`, `fd` and `sed` through scoped
 
 Scripted replies fix the tool choices. Use [recorded tool groups](../../../docs/MODEL_CONTEXT.md#inspect-a-recorded-turn) from an authorized session to diagnose actual model choices. Obtain explicit permission before running live inference.
 
+The repeated evidence plan searches, rereads the same lines, widens the read and repeats the search. Expect an advisory only after rounds two and four. The smaller request budget must omit the last advisory without losing a call or adding a network attempt. If either check fails, compare the final tool message with the recorded result. Only the outgoing message can contain the advisory. See [repeated retrieval](../../../docs/MODEL_CONTEXT.md#repeated-retrieval-in-one-turn).
+
 ## Compare live retrieval decisions
+
+For a runtime comparison, count advisories on the last tool message at the disposable relay. Retain counts only. Count exact repeats separately by comparing successful calls with earlier rounds in the same turn. A different tool can return the same lines. A repeated call can also occur alongside new evidence. Report later rounds after evidence separately from both counts. If no advisory reached a model, the comparison cannot establish its effect.
 
 1. Confirm the authorized model ID in the current gateway catalog. Keep the operator's saved selection unchanged. Run the offline comparison above before spending turns.
 2. Build the two revisions with matching features. Save the absolute binary paths. Use a fresh state directory and a read-only policy outside the fixture workspace for each turn. Allow `read_file`, `search_files` and the legacy `read_files` name on both revisions to test schema filtering.
