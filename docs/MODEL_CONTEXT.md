@@ -94,10 +94,12 @@ The [built-in guidance](../src/system_prompt.rs) uses the tool names in the curr
 | File names only | `find_files` `{"pattern":"*.rs"}` | `fd --glob '*.rs'` |
 | Two ranges in a known file | `read_file` `{"path":"src/lib.rs","slices":[{"offset":20,"limit":11},{"offset":80,"limit":6}]}` | `sed -n '20,30p;80,85p' src/lib.rs` |
 
+When the answer may be near a match, the model guidance recommends `context_lines: 2` on the first search. This returns up to two lines before and after each match. The tool still defaults to zero for callers that omit the option. Omit context for counts and broad inventories. Narrow by glob when adjacent lines would add unrelated text.
+
 For example, to locate station codes across production configuration files, one `search_files` call can retrieve the section headers and adjacent values.
 
 ```json
-{"path":"records","glob":"production.ini","pattern":"[station]","literal":true,"context_lines":1}
+{"path":"records","glob":"production.ini","pattern":"[station]","literal":true,"context_lines":2}
 ```
 
 If a search answers the question, skip the separate file read. If a match needs inspection, use its path and line number. For several independent ranges in different files, send one `read_file` call per file in the same response. Each call retains its own policy check and output budget. Native tools work in Plan without running programs or downloading binaries.
@@ -124,9 +126,9 @@ The [read strategy fixture](../.agents/skills/verify-live-harness/scripts/verify
 
 | Scripted plan | Tool calls | Provider requests | Total request body bytes in one run |
 | --- | ---: | ---: | ---: |
-| One file per response | 4 | 5 | 34,170 |
-| Four calls in one response | 4 | 2 | 13,515 |
-| One search with context | 1 | 2 | 9,027 |
+| One file per response | 4 | 5 | 34,470 |
+| Four calls in one response | 4 | 2 | 13,635 |
+| One search with context | 1 | 2 | 9,147 |
 
 The optional command comparison uses a broader policy for every plan in that group. Native search, `rg` with context and `sed` on known files each took two requests. Adding a separate `find_files` or `fd` lookup took three. Discovery was redundant because the question specified the files.
 

@@ -629,7 +629,7 @@ pub(super) fn schemas(
             }),
             BuiltinTool::SearchFiles => Some(ToolSchema {
                 name: SEARCH_FILES,
-                description: "Locate values and identifiers across files in one call. Use a Rust regex or literal text, glob to restrict files and context_lines for surrounding evidence. Returns 'path:line:text' with files sorted and lines ascending; with context_lines, surrounding lines follow as 'path:line-text' and '--' separates distant groups. Paths containing colons, quotes or control characters are JSON-quoted; use the decoded path with other tools. Binary files and .gitignore'd paths are skipped. Default 100 matches, maximum 500, output capped at 64 KiB.".into(),
+                description: "Find evidence across files with a single-line Rust regex or literal. Use context_lines to capture nearby values or definitions in the same call. Restrict files with glob. Returns 'path:line:text' sorted by path and line. Context uses 'path:line-text' and '--' separates distant groups. Paths containing colons, quotes or control characters are JSON-quoted. Binary files and .gitignore'd paths are skipped. Default 100 matches, maximum 500, output capped at 64 KiB.".into(),
                 parameters: json!({
                     "type": "object",
                     "properties": {
@@ -639,7 +639,7 @@ pub(super) fn schemas(
                         "literal": {"type": "boolean", "description": "Treat pattern as exact text"},
                         "ignore_case": {"type": "boolean", "description": "Case-insensitive match"},
                         "limit": integer("Maximum matching lines", 1),
-                        "context_lines": {"type": "integer", "minimum": 0, "maximum": 5, "description": "Lines to show before and after each match; default 0"}
+                        "context_lines": {"type": "integer", "minimum": 0, "maximum": 5, "description": "Lines before and after each match. Use 2 for nearby evidence. Omit for matches alone (default 0)."}
                     },
                     "required": ["pattern"],
                     "additionalProperties": false

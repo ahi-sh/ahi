@@ -13,7 +13,7 @@ fn append_tool_guidance(instructions: &mut String, tools: &[&str]) {
     }
     instructions.push_str("Use only the listed tools. Runtime policy checks every call.");
     let retrieval = [
-        ("search_files", " For investigations, use search_files FIRST to locate facts, settings or identifiers, even across known files. Search the relevant directory directly with a pattern, optional glob and context_lines. Combine related patterns with |. Avoid listing directories or paging through files to find a value."),
+        ("search_files", " For investigations, start with search_files in the relevant directory. When the answer may be near a match, include context_lines: 2 in the FIRST search to get the evidence in one round. Narrow by glob and combine related patterns with |. Answer directly from sufficient matches and context. Read specific ranges only for missing evidence. Omit context for counts and broad inventories."),
         ("find_files", " Use find_files for filename globs."),
         ("read_file", " Use read_file for specific lines or a requested full file. Use slices for multiple ranges in one file."),
         ("inspect_source", " Use inspect_source for outlines or named sections and symbols."),
