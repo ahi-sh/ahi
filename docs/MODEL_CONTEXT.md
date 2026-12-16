@@ -124,9 +124,11 @@ Associate a profile with the deployed model ID, launch options, engine revision 
 
 One tool round starts with a provider response containing one or more calls. After ahi returns their results, the provider can answer or request another round. Four independent reads in four responses require five requests including the answer. The same reads in one response require two. The scheduler can group calls it has already received. It cannot see a call the model will request later.
 
-The [built-in guidance](../src/system_prompt.rs) uses the tool names in the current request. For an investigation, start with `search_files` when available. Use a glob to narrow the search to the relevant files. Request independent lookups in one response. Start another round when the next lookup needs the previous result. Stop when the evidence answers the question.
+The [built-in guidance](../src/system_prompt.rs) uses the tool names in the current request. For a content lookup, start with `search_files` when available. Use a glob to narrow the search to the relevant files. For a small unfamiliar project, `list_dir` with depth 2 can show the top level and its immediate children in one call. The default depth remains 1. Request independent lookups in one response.
 
-After each round, the model should compare the evidence with every part of the request. For example, if the user asks for the values in four named files and a search returns all four with their paths, answer immediately. If one path is missing or two active definitions disagree, inspect that gap. A request to change code or verify behavior still requires the requested work. This is guidance. The runtime does not infer completeness or prevent follow-up calls.
+For a lookup, stop when the results support every requested fact. For a behavior question, follow the input to the output. For example, a search can find both a default timeout and a job override. To report the effective timeout, check the merge order and any unit conversion. If that logic is already visible, apply it directly. If a branch is missing or truncated, retrieve that part. Finding a value in a file does not establish that the program selects it.
+
+Honor the requested answer format and ordering. An answer-only request for a JSON array should produce just the array. A request to change code or verify behavior still requires the requested work. The runtime does not infer completeness, suppress calls or rewrite the model's answer.
 
 | Evidence needed | Native tool and example arguments | Comparable command |
 | --- | --- | --- |

@@ -571,23 +571,23 @@ pub(super) fn schemas(
             }),
             BuiltinTool::ReadFile => Some(ToolSchema {
                 name: READ_FILE,
-                description: format!("Read a specific range of numbered UTF-8 lines {inside}. Use offset and limit or up to 16 disjoint slices. For independent files issue calls together. Output is limited to 64 KiB.").into(),
+                description: format!("Read numbered UTF-8 lines {inside}. Batch independent files in one response. Output cap 64 KiB.").into(),
                 parameters: json!({
                     "type": "object",
                     "properties": {
                         "path": string(file_path),
-                        "offset": integer("First line to return, 1-based", 1),
-                        "limit": integer("Maximum number of lines on this page; default 250, maximum 1000", 1),
+                        "offset": integer("First line (1-based)", 1),
+                        "limit": integer("Lines per page, default 250, max 1000", 1),
                         "slices": {
                             "type": "array",
                             "minItems": 1,
                             "maxItems": read_file::MAX_SLICES,
-                            "description": "Up to 16 line ranges to read in a single call; mutually exclusive with top-level offset/limit",
+                            "description": "Disjoint ranges instead of top-level offset and limit",
                             "items": {
                                 "type": "object",
                                 "properties": {
-                                    "offset": integer("First line of slice, 1-based", 1),
-                                    "limit": integer("Maximum lines in this slice; default 250, maximum 1000", 1)
+                                    "offset": integer("First line (1-based)", 1),
+                                    "limit": integer("Lines, default 250, max 1000", 1)
                                 },
                                 "required": ["offset"],
                                 "additionalProperties": false
@@ -602,12 +602,12 @@ pub(super) fn schemas(
             BuiltinTool::ReadPdf => Some(read_pdf::schema(host_paths)),
             BuiltinTool::ListDir => Some(ToolSchema {
                 name: LIST_DIR,
-                description: format!("List a directory {inside}. Directories end with '/', symbolic links with '@'. Optionally pass `depth` (1..=4, honoring .gitignore when depth > 1) and `include_stats: true` for line/byte sizes. At most 500 entries.").into(),
+                description: format!("List up to 500 entries {inside}. Directories end in '/', symlinks in '@'.").into(),
                 parameters: json!({
                     "type": "object",
                     "properties": {
                         "path": string(dir_path),
-                        "depth": {"type": "integer", "minimum": 1, "maximum": list_dir::MAX_DEPTH, "description": "Directory traversal depth; default 1, max 4"},
+                        "depth": {"type": "integer", "minimum": 1, "maximum": list_dir::MAX_DEPTH, "description": "Default 1. Deeper listings honor .gitignore."},
                         "include_stats": {"type": "boolean", "description": "Include line and byte counts on regular files"}
                     },
                     "additionalProperties": false
@@ -615,13 +615,13 @@ pub(super) fn schemas(
             }),
             BuiltinTool::FindFiles => Some(ToolSchema {
                 name: FIND_FILES,
-                description: "Locate files by glob. A pattern without '/' matches names at any depth ('*.rs'); with '/' it matches paths below the directory ('src/**/*.rs'). Honors .gitignore; never follows symbolic links. Sorted; default 200 results, maximum 1000.".into(),
+                description: "Sorted file matches. '*.rs' matches names at any depth, 'src/**/*.rs' matches relative paths. Honors .gitignore, skips symlinks.".into(),
                 parameters: json!({
                     "type": "object",
                     "properties": {
                         "pattern": string("Glob: '*', '**', '?', '[abc]'"),
                         "path": string(dir_path),
-                        "limit": integer("Maximum results", 1)
+                        "limit": integer("Results, default 200, max 1000", 1)
                     },
                     "required": ["pattern"],
                     "additionalProperties": false
@@ -629,17 +629,17 @@ pub(super) fn schemas(
             }),
             BuiltinTool::SearchFiles => Some(ToolSchema {
                 name: SEARCH_FILES,
-                description: "Find evidence across files with a single-line Rust regex or literal. Use context_lines to capture nearby values or definitions in the same call. Restrict files with glob. Returns 'path:line:text' sorted by path and line. Context uses 'path:line-text' and '--' separates distant groups. Paths containing colons, quotes or control characters are JSON-quoted. Binary files and .gitignore'd paths are skipped. Default 100 matches, maximum 500, output capped at 64 KiB.".into(),
+                description: "Search text files respecting .gitignore. Sorted path:line:text matches, path:line-text context, -- between groups. Ambiguous paths are JSON-quoted. Output cap 64 KiB.".into(),
                 parameters: json!({
                     "type": "object",
                     "properties": {
-                        "pattern": string("Regular expression, or exact text when literal is true"),
+                        "pattern": string("Single-line Rust regex or literal text"),
                         "path": string(dir_path),
                         "glob": string("Only files matching this glob, e.g. '*.rs'"),
                         "literal": {"type": "boolean", "description": "Treat pattern as exact text"},
                         "ignore_case": {"type": "boolean", "description": "Case-insensitive match"},
-                        "limit": integer("Maximum matching lines", 1),
-                        "context_lines": {"type": "integer", "minimum": 0, "maximum": 5, "description": "Lines before and after each match. Use 2 for nearby evidence. Omit for matches alone (default 0)."}
+                        "limit": integer("Matching lines, default 100, max 500", 1),
+                        "context_lines": {"type": "integer", "minimum": 0, "maximum": 5, "description": "Lines before and after each match, default 0."}
                     },
                     "required": ["pattern"],
                     "additionalProperties": false
