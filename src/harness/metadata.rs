@@ -91,6 +91,15 @@ pub struct ReasoningEffort {
 }
 
 impl ReasoningEffort {
+    pub(crate) fn resolve(&self, requested: &str) -> Option<&str> {
+        let wire = if requested == "off" {
+            "none"
+        } else {
+            requested
+        };
+        self.levels.get(wire).map(String::as_str)
+    }
+
     fn validate(&self) -> Result<()> {
         let canonical = |value: &str| self.levels.get(value).is_some_and(|target| target == value);
         if !canonical(&self.default)
@@ -144,6 +153,10 @@ pub struct ModelMetadata {
 }
 
 impl ModelMetadata {
+    pub(super) fn effort_enabled(&self) -> bool {
+        self.reasoning == Some(true) && self.compat.supports_reasoning_effort == Some(true)
+    }
+
     pub fn overlay(&self, specified: &Self) -> Self {
         Self {
             name: specified.name.clone().or_else(|| self.name.clone()),
@@ -165,25 +178,13 @@ impl ModelMetadata {
         if requested == "default" {
             return Ok(None);
         }
-        let enabled =
-            self.reasoning == Some(true) && self.compat.supports_reasoning_effort == Some(true);
-        if let Some(profile) = &self.reasoning_effort {
-            if enabled {
-                let wire = if requested == "off" {
-                    "none"
-                } else {
-                    requested
-                };
-                return profile
-                    .levels
-                    .get(wire)
-                    .map(|level| Some(level.as_str()))
-                    .ok_or_else(|| {
-                        Error::new(format!(
-                            "model does not advertise thinking level {requested}"
-                        ))
-                    });
-            }
+        let enabled = self.effort_enabled();
+        if let Some(profile) = self.reasoning_effort.as_ref().filter(|_| enabled) {
+            return profile.resolve(requested).map(Some).ok_or_else(|| {
+                Error::new(format!(
+                    "model does not advertise thinking level {requested}"
+                ))
+            });
         }
         if requested == "max" {
             return Err(Error::new("thinking max requires a model advertising max"));

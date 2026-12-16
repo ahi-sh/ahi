@@ -726,6 +726,7 @@ impl ChatScreen {
             next_queue_id: 0,
             task_rows: std::collections::HashMap::new(),
         };
+        screen.refresh_thinking_choices();
         screen.refresh_location();
         if let Some(notice) = notice {
             screen.push_notice(notice);
@@ -795,7 +796,7 @@ impl ChatScreen {
             120,
             &self.selection.model,
             &self.selection.gateway,
-            self.thinking.as_str(),
+            &self.thinking_label(),
             &directory,
             tools,
         );
@@ -874,9 +875,18 @@ impl ChatScreen {
         self.layout.len()
     }
 
+    fn refresh_thinking_choices(&mut self) {
+        self.settings_menu.thinking = thinking::Choices::load(&self.state_dir, &self.selection);
+    }
+
+    fn thinking_label(&self) -> String {
+        self.settings_menu.thinking.label(self.thinking)
+    }
+
     fn choose_model(&mut self, chosen: &str, backend: &mut dyn CompletionBackend) {
         let next = parse_selection(chosen);
         if next == self.selection {
+            self.refresh_thinking_choices();
             return;
         }
         if let Err(problem) = backend.switch_model(&self.selection, &next, self.thinking.as_str()) {
@@ -914,6 +924,7 @@ impl ChatScreen {
             }
         }
         self.selection = selection;
+        self.refresh_thinking_choices();
     }
 
     #[cfg(test)]
@@ -1022,7 +1033,10 @@ impl ChatScreen {
                 return Ok(ScreenAction::Continue);
             }
             if !self.settings_menu.dismissed
-                && !CommandMenu::matching(&self.input.contents(), CommandContext::Chat).is_empty()
+                && !self
+                    .settings_menu
+                    .matching(&self.input.contents(), CommandContext::Chat)
+                    .is_empty()
             {
                 return Ok(ScreenAction::Continue);
             }
@@ -1164,7 +1178,10 @@ impl ChatScreen {
             return Ok(ScreenAction::Exit);
         }
         if !self.settings_menu.dismissed
-            && !CommandMenu::matching(&text, CommandContext::Chat).is_empty()
+            && !self
+                .settings_menu
+                .matching(&text, CommandContext::Chat)
+                .is_empty()
         {
             match action {
                 KeyAction::Edit(input::EditorKey::Up) => {
@@ -1279,7 +1296,7 @@ impl ChatScreen {
                 Ok(ScreenAction::Continue)
             }
             KeyAction::CycleThinkingLevel => {
-                self.thinking = self.thinking.next();
+                self.thinking = self.settings_menu.thinking.next(self.thinking);
                 thinking::write(&self.state_dir, self.thinking)?;
                 self.save_thinking(backend);
                 Ok(ScreenAction::Continue)
@@ -1804,7 +1821,7 @@ impl ChatScreen {
         );
 
         let model = Line::styled(
-            status::session_model_segment(&self.selection, self.thinking),
+            status::session_model_segment(&self.selection, &self.thinking_label()),
             Style::default()
                 .fg(Color::Indexed(103))
                 .add_modifier(Modifier::DIM),
@@ -1834,7 +1851,7 @@ impl ChatScreen {
             " {usage_cost}{}/{} · thinking {} · mouse {} ",
             self.selection.gateway,
             self.selection.model,
-            self.thinking.as_str(),
+            self.thinking_label(),
             if self.mouse_capture { "on" } else { "off" },
         );
         self.settings_menu.draw(
@@ -2144,11 +2161,18 @@ impl ChatScreen {
                 Ok(ScreenAction::Continue)
             }
             ParsedCommand::ShowThinking => {
-                let level = self.thinking.as_str();
+                let level = self.thinking_label();
                 self.push_notice(format!("thinking {level}"));
                 Ok(ScreenAction::Continue)
             }
             ParsedCommand::SetThinking(level) => {
+                if !self.settings_menu.thinking.accepts(level) {
+                    self.push_alert(format!(
+                        "model does not advertise thinking level {}",
+                        level.as_str()
+                    ));
+                    return Ok(ScreenAction::Continue);
+                }
                 self.thinking = level;
                 thinking::write(&self.state_dir, level)?;
                 self.save_thinking(backend);

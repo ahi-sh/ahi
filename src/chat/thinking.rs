@@ -1,7 +1,79 @@
 //! Thinking level adapter for the chat screen. Core state lives in
 //! `crate::agent::thinking`.
 
+use super::backend::Selection;
 pub(crate) use crate::agent::thinking::{read, write, ThinkingLevel};
+use crate::directories::Directories;
+use crate::harness::{chat_effort_profile, ReasoningEffort};
+
+#[derive(Default)]
+pub(crate) struct Choices(Option<ReasoningEffort>);
+
+impl Choices {
+    pub(super) fn load(state: &Directories, selection: &Selection) -> Self {
+        Self(chat_effort_profile(
+            state,
+            &selection.gateway,
+            &selection.model,
+        ))
+    }
+
+    fn effective<'a>(&'a self, level: &'a str) -> Option<&'a str> {
+        match (&self.0, level) {
+            (_, "default") => Some("default"),
+            (None, "max") => None,
+            (None, _) => Some(level),
+            (Some(profile), _) => profile.resolve(level).map(display_level),
+        }
+    }
+
+    pub(crate) fn visible(&self, level: &str) -> bool {
+        self.effective(level) == Some(level)
+    }
+
+    pub(crate) fn default_level(&self) -> Option<&str> {
+        self.0
+            .as_ref()
+            .map(|profile| display_level(&profile.default))
+    }
+
+    pub(super) fn accepts(&self, level: ThinkingLevel) -> bool {
+        self.effective(level.as_str()).is_some()
+    }
+
+    pub(super) fn next(&self, current: ThinkingLevel) -> ThinkingLevel {
+        let mut level = self
+            .effective(current.as_str())
+            .and_then(ThinkingLevel::parse)
+            .unwrap_or(current);
+        loop {
+            level = level.next();
+            if self.visible(level.as_str()) {
+                return level;
+            }
+        }
+    }
+
+    pub(super) fn label(&self, level: ThinkingLevel) -> String {
+        let requested = level.as_str();
+        if let (ThinkingLevel::Default, Some(default)) = (level, self.default_level()) {
+            return format!("default ({default})");
+        }
+        match self.effective(requested) {
+            None => format!("{requested} (unsupported)"),
+            Some(value) if value != requested => format!("{requested} ({value})"),
+            _ => requested.to_owned(),
+        }
+    }
+}
+
+fn display_level(wire: &str) -> &str {
+    if wire == "none" {
+        "off"
+    } else {
+        wire
+    }
+}
 
 #[cfg(test)]
 mod tests {

@@ -77,6 +77,8 @@ For coding-project exercises, derive the question from the workflow and use inve
 
 ## Compare thinking levels
 
+After changing the selector, run the [gateway discovery terminal check](../verify-gateway-discovery/SKILL.md). Inspect the `metadata-thinking-choices` capture. Confirm the default label, distinct menu choices, alias resolution after restart and refusal of unsupported selections without a saved change. For cross-client comparisons, first record clean startup requests without field overrides. Then match explicit efforts and verify the transmitted value on every request. Keep these results separate.
+
 1. Use one binary, one synthetic fixture and fresh state per turn. With a scripted Chat Completions relay, run `ahi exec --thinking` for each selected level. Compare the actual `reasoning_effort` on every outgoing request with the [metadata rules](../../../docs/MODEL_CONTEXT.md#thinking-levels-and-gateway-defaults). Default must omit the field. Profiled off must send `none` when advertised. Legacy off omits it. Confirm the canonical wire value for each alias.
 2. For a catalog check, obtain permission for metadata reads. Preserve both the advertised model flags and provider defaults. Treat an unlisted model as unknown. Record only the flags and the observed field values. Keep responses scripted.
 3. Stop before inference if selected levels resolve to the same effective effort, including the advertised default. Exercise overrides only in disposable metadata. Obtain explicit permission for any live override, model IDs and exact turn count. Multiply models, tasks, levels and repetitions. Keep the build fixed and rotate the level order.

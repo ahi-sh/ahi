@@ -115,13 +115,28 @@ pub(crate) fn connection_not_established(error: &ureq::Error) -> bool {
     }
 }
 
-pub(crate) fn completion_connection(
+pub(crate) fn chat_effort_profile(
     state: &Directories,
     provider: &str,
     model: &str,
-) -> Result<CompletionConnection> {
-    let bytes = read_models_bytes(state)?;
-    let file = parse_models(state, bytes.as_deref())?;
+) -> Option<ReasoningEffort> {
+    if provider == OPENAI_ID {
+        return None;
+    }
+    let file = read_models(state).ok()?;
+    let (entry, metadata) = curated_model(state, &file, provider, model).ok()?;
+    if entry.api != Protocol::OpenAiCompletions || !metadata.effort_enabled() {
+        return None;
+    }
+    metadata.reasoning_effort
+}
+
+fn curated_model<'a>(
+    state: &Directories,
+    file: &'a ModelsFile,
+    provider: &str,
+    model: &str,
+) -> Result<(std::borrow::Cow<'a, ProviderEntry>, ModelMetadata)> {
     let entry = file
         .entry(provider)
         .ok_or_else(|| Error::new("selected gateway is not registered in models.json"))?;
@@ -132,6 +147,16 @@ pub(crate) fn completion_connection(
     }
     let catalog = read_last_good(state, provider).ok().flatten();
     let metadata = merge_metadata(catalog.as_ref(), &entry, model);
+    Ok((entry, metadata))
+}
+
+pub(crate) fn completion_connection(
+    state: &Directories,
+    provider: &str,
+    model: &str,
+) -> Result<CompletionConnection> {
+    let file = read_models(state)?;
+    let (entry, metadata) = curated_model(state, &file, provider, model)?;
     if provider == OPENAI_ID {
         openai::catalog_source(&entry.base_url)?;
         if entry.api != Protocol::OpenAiCompletions

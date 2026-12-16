@@ -255,6 +255,7 @@ pub(crate) fn common_action(input: &str) -> Option<CommonAction> {
 
 #[derive(Default)]
 pub(crate) struct CommandMenu {
+    pub(crate) thinking: crate::chat::thinking::Choices,
     pub(crate) selected: usize,
     pub(crate) dismissed: bool,
     pub(crate) navigated: bool,
@@ -262,10 +263,13 @@ pub(crate) struct CommandMenu {
 
 impl CommandMenu {
     pub(crate) fn reset(&mut self) {
-        *self = Self::default();
+        self.selected = 0;
+        self.dismissed = false;
+        self.navigated = false;
     }
 
     pub(crate) fn matching(
+        &self,
         input: &str,
         context: CommandContext,
     ) -> Vec<&'static CommandDefinition> {
@@ -273,7 +277,13 @@ impl CommandMenu {
             return Vec::new();
         }
         let query = input.trim_start_matches('/').to_lowercase();
-        let applicable = |entry: &&CommandDefinition| entry.contexts.contains(&context);
+        let applicable = |entry: &&CommandDefinition| {
+            entry.contexts.contains(&context)
+                && entry
+                    .command
+                    .strip_prefix("/thinking ")
+                    .is_none_or(|level| self.thinking.visible(level))
+        };
         let spelling_matches = |entry: &&CommandDefinition| {
             entry.command.trim_start_matches('/').starts_with(&query)
                 || entry
@@ -300,7 +310,7 @@ impl CommandMenu {
     }
 
     pub(crate) fn navigate(&mut self, input: &str, context: CommandContext, delta: isize) -> bool {
-        let count = Self::matching(input, context).len();
+        let count = self.matching(input, context).len();
         if self.dismissed || count == 0 {
             return false;
         }
@@ -316,7 +326,7 @@ impl CommandMenu {
         if !self.navigated && common_action(input).is_some() {
             return None;
         }
-        let matches = Self::matching(input, context);
+        let matches = self.matching(input, context);
         matches
             .get(self.selected.min(matches.len().saturating_sub(1)))
             .map(|entry| entry.command)
@@ -330,7 +340,7 @@ impl CommandMenu {
         context: CommandContext,
         status: &str,
     ) {
-        let commands = Self::matching(input, context);
+        let commands = self.matching(input, context);
         if self.dismissed || commands.is_empty() || area.width < 4 || area.height < 3 {
             return;
         }
@@ -339,7 +349,13 @@ impl CommandMenu {
         let items = commands
             .iter()
             .map(|entry| {
-                ListItem::new(Line::from(format!("{:<19} {}", entry.command, entry.label)))
+                let mut line = format!("{:<19} {}", entry.command, entry.label);
+                if entry.command == "/thinking default" {
+                    if let Some(level) = self.thinking.default_level() {
+                        line.push_str(&format!(" ({level})"));
+                    }
+                }
+                ListItem::new(Line::from(line))
             })
             .collect::<Vec<_>>();
         let list = List::new(items)

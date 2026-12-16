@@ -7,16 +7,10 @@ use unicode_width::UnicodeWidthStr;
 
 use super::backend::Selection;
 use super::location::GitStatus;
-use super::thinking::ThinkingLevel;
 use super::usage::SessionMeters;
 
-pub(crate) fn session_model_segment(selection: &Selection, thinking: ThinkingLevel) -> String {
-    format!(
-        "({}) {} • {}",
-        selection.gateway,
-        selection.model,
-        thinking.as_str()
-    )
+pub(crate) fn session_model_segment(selection: &Selection, thinking: &str) -> String {
+    format!("({}) {} • {thinking}", selection.gateway, selection.model)
 }
 
 /// Embed known context usage near the right end of the input's upper rule.

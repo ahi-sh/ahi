@@ -108,6 +108,12 @@ For Chat Completions, a qualified model entry supplies both capability flags and
 | `medium` or `high` | Send `high`. |
 | `max` | Send `max`. |
 
+For this profile, **Shift+Tab** and **Ctrl+T** cycle through `default (high)`, `off`, `low`, `high` and `max`. Type `/thinking ` with a trailing space to see the same choices. Default stays separate because an omitted field follows the server after a recipe change. An explicit high selection continues to request high.
+
+The [chat selector](../src/chat/thinking.rs) accepts typed aliases. For example, `/thinking medium` displays `medium (high)`. The next cycle moves to max. An unsupported command leaves the saved preference intact. If a saved choice is unavailable after a model switch, select `/thinking default` or a supported level. Reopen `/model` and select the model again to refresh the displayed profile after a local configuration change.
+
+When comparing clients, distinguish startup preferences from provider defaults. [Pi's model configuration](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/models-configuration.md) uses `thinkingLevelMap`. Pi's off key needs the value `none` to disable thinking on this recipe. A clean Pi profile can start at medium and send high through the alias. Compare the fields sent on each request before interpreting differences in latency or tool use.
+
 The [metadata resolver](../src/harness/metadata.rs) validates every mapping. A canonical value maps to itself. None cannot map to or from an enabled level. The profile replaces an older profile as one unit. Unsupported selections on a qualified profile fail before inference. Inspect a selection with `ahi exec --check --model lab/example-model --thinking off`. This validates the local configuration without testing the server.
 
 For compatibility, an unprofiled model still omits the field for off. Only a profile with explicit `none` support guarantees a disable request. Older models with both flags enabled retain the previous minimal through high behavior. Max requires profile support. Other protocols retain their existing reasoning controls. A previously saved off selection starts sending none when the model gains a qualified profile. Choose default to retain the omission behavior.
