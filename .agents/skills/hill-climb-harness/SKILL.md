@@ -65,6 +65,12 @@ The other commands print plans. Each takes one ahi binary. In the matched plan, 
 
 Pi requires macOS sandboxing, a Node installation of Pi, rg and fd for this runner. Keep extensions, skills and personal settings out of both clients. If these resources are unavailable, report the local checks and the proposed comparison.
 
+## Compare task performance
+
+For a fixed comparison, use `uv run --offline --no-project "$BENCHMARKS/performance.py"` when that runner is available. Read its plan before execution. Nine tasks, four efforts, six repetitions with alternating client order and two clients cost 432 turns per model. Restrict the plan with repeatable `--case`, `--level` and `--model` options. Use `--rehearse` with the same binary and output arguments as the Pi control above. Recover reports without inference using `--report-only "$RUN/experiment" --out "$RUN/recovered"` on an existing experiment directory.
+
+Inspect Pi-only passes before speed. For each model, task and effort use the median of within-block ahi minus Pi times on pairs where both passed. Check extra tool rounds and bytes before attributing a difference to the client. Gateway time includes network and queuing. Compare a single ahi change against the same Pi build with an unchanged plan. Keep scripted and incomplete runs out of performance claims.
+
 ## Measure decisions
 
 - External discovery and live inference each need explicit authorization. Confirm the endpoint, model IDs, allowed data, turn count and request, token and time budgets. Each continuation can incur another charge. Count warmups and retries. Stop at rehearsal if required limits cannot be enforced. The uv offline option only governs dependency resolution.
