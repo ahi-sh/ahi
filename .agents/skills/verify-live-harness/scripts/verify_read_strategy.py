@@ -1,0 +1,220 @@
+"""Compare request costs under scripted replies. No model chooses tools here."""
+
+import argparse
+import json
+import re
+import shutil
+import subprocess
+import tempfile
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from threading import Thread
+
+PROMPT = "Report the station codes following [station] in records/1.ini to 4.ini."
+TOOLS = frozenset({"read_file", "read_files", "search_files"})
+GUIDED_TOOLS = TOOLS | {
+    "find_files", "inspect_repo", "inspect_source", "inspect_hardware",
+    "inspect_signal", "list_dir", "run_command", "read_pdf", "git_inspect",
+    "edit_files", "workspace_checkpoint", "preview_replacement", "apply_replacement",
+}
+CODES = ["CT42", "GA57", "NV81", "WA19"]
+Call = tuple[str, dict]
+
+
+def verify(
+    binary: Path,
+    root: Path,
+    rounds: list[list[Call]],
+    *,
+    allowed: frozenset[str] = TOOLS,
+    denied: bool = False,
+    commands: tuple[list[str], ...] = (),
+    expected_paths: list[str] | None = None,
+) -> None:
+    """Execute one read plan and recover the answer from the final request."""
+    bodies: list[bytes] = []
+    state, work = root / "state", root / "work"
+    (work / "ahi.tools.yaml").write_text(
+        "version: 1\ndefault: deny\nrules:\n"
+        + "".join(
+            f"- id: {tool}\n  action: tool_call\n"
+            f"  match: {{tool: {tool}, path: records}}\n  effect: approve\n"
+            for tool in sorted(allowed - {"run_command"})
+        )
+        + "".join(
+            f"- id: command-{index}\n  action: command\n"
+            f"  match: {{argv: {json.dumps(argv)}, path: records}}\n  effect: approve\n"
+            for index, argv in enumerate(commands)
+        )
+    )
+
+    class Provider(BaseHTTPRequestHandler):
+        def log_message(self, *args: object) -> None:
+            pass
+
+        def do_POST(self) -> None:
+            index = len(bodies)
+            bodies.append(self.rfile.read(int(self.headers["Content-Length"])))
+            if index < len(rounds):
+                calls = [
+                    {
+                        "id": f"call-{index}-{number}",
+                        "index": number,
+                        "type": "function",
+                        "function": {"name": tool, "arguments": json.dumps(arguments)},
+                    }
+                    for number, (tool, arguments) in enumerate(rounds[index])
+                ]
+                delta, reason = {"tool_calls": calls}, "tool_calls"
+            else:
+                messages = json.loads(bodies[-1])["messages"]
+                evidence = "\n".join(
+                    m["content"] for m in messages if m["role"] == "tool"
+                )
+                codes = re.findall(r"code=([A-Z0-9]+)", evidence)
+                delta, reason = {"content": ", ".join(codes) or "No codes"}, "stop"
+            choice = {"index": 0, "delta": delta, "finish_reason": reason}
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            data = json.dumps({"choices": [choice]})
+            self.wfile.write(f"data: {data}\n\ndata: [DONE]\n\n".encode())
+
+    with HTTPServer(("127.0.0.1", 0), Provider) as server:
+        provider = {
+            "baseUrl": f"http://127.0.0.1:{server.server_port}/v1",
+            "apiKey": "gateway",
+            "api": "openai-completions",
+            "models": [{"id": "fixture"}],
+        }
+        registry = {"providers": {"eval": provider}}
+        (state / "models.json").write_text(json.dumps(registry))
+        worker = Thread(target=server.serve_forever, args=(0.05,))
+        worker.start()
+        try:
+            process = subprocess.run(
+                [
+                    binary, "--state-dir", state, "exec", "--model", "eval/fixture",
+                    "--format", "json", "-p", PROMPT,
+                ],
+                cwd=work,
+                env={"HOME": str(root), "PATH": "/usr/bin:/bin"},
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+        finally:
+            server.shutdown()
+            worker.join()
+
+    assert process.returncode == 0, process.stderr
+    document = json.loads(process.stdout)
+    assert len(bodies) == len(rounds) + 1, document
+    executed = [
+        args["argv"] for batch in rounds for name, args in batch if name == "run_command"
+    ]
+    assert document["effects"] == ("some" if executed else "none"), document
+    assert [entry["argv"] for entry in document["ledger"]] == executed
+    tools = document["tools"]
+    assert tools["rounds"] == len(rounds) and tools["errors"] == 0, tools
+    assert tools["calls"] == sum(map(len, rounds)), tools
+    assert tools["denied"] == int(denied), tools
+    assert document["text"] == ("No codes" if denied else ", ".join(CODES)), document
+    for body in bodies:
+        request = json.loads(body)
+        schemas = {t["function"]["name"] for t in request["tools"]}
+        assert schemas == allowed, schemas
+        system = request["messages"][0]
+        assert system["role"] == "system"
+        mentioned = set(re.findall(r"\b\w+\b", system["content"]))
+        mismatch = (mentioned & GUIDED_TOOLS) ^ schemas
+        assert not mismatch, f"prompt and schemas disagree on {sorted(mismatch)}"
+        assert any(
+            m["role"] == "user" and PROMPT in m["content"] for m in request["messages"]
+        )
+        assert b"code=PRIVATE" not in body
+    if expected_paths is not None:
+        discovery, = [
+            m["content"] for m in json.loads(bodies[1])["messages"] if m["role"] == "tool"
+        ]
+        assert sorted(re.findall(r"\b\d+\.ini\b", discovery)) == expected_paths, discovery
+    size = sum(map(len, bodies))
+    print(f'{tools["calls"]} calls, {len(bodies)} requests, {size} body bytes')
+
+
+def compare(binary: Path, root: Path, compare_commands: bool) -> None:
+    """Keep the operator prompt, available tools and files fixed across plans."""
+    (root / "state").mkdir()
+    work = root / "work"
+    (work / "records").mkdir(parents=True)
+    (work / "private.ini").write_text("[station]\ncode=PRIVATE\n")
+    files = []
+    for number, code in enumerate(CODES, 1):
+        path = f"records/{number}.ini"
+        (work / path).write_text("#" * 1024 + f"\n\n[station]\ncode={code}\n")
+        files.append({"path": path})
+    reads = [("read_file", file) for file in files]
+    search = {
+        "path": "records", "pattern": "[station]", "literal": True, "context_lines": 1,
+    }
+    mixed = [files[0], {"path": "private.ini"}]
+    plans = {
+        "serial read_file": [[read] for read in reads],
+        "grouped read_file": [reads],
+        "read_files": [[("read_files", {"files": files})]],
+        "search_files with context": [[("search_files", search)]],
+    }
+    print(__doc__)
+    for strategy, rounds in plans.items():
+        print(strategy, end="    ", flush=True)
+        verify(binary, root, rounds)
+    print("mixed access denied", end="    ", flush=True)
+    verify(binary, root, [[("read_files", {"files": mixed})]], denied=True)
+    print("read_file only policy", end="    ", flush=True)
+    verify(binary, root, [reads], allowed=frozenset({"read_file"}))
+
+    if compare_commands:
+        programs = {}
+        for name in ("rg", "fd", "sed"):
+            program = shutil.which(name)
+            if not program or not Path(program).is_absolute():
+                raise SystemExit(f"An absolute path to {name} is required on PATH")
+            programs[name] = program
+        names = [Path(file["path"]).name for file in files]
+        commands = (
+            [programs["rg"], "--no-config", "--sort", "path", "-F", "-A1", "[station]", "."],
+            [programs["sed"], "-n", "-e", r"/^\[station\]$/{",
+             "-e", "n", "-e", "p", "-e", "}", *names],
+            [programs["fd"], "--glob", "*.ini", "."],
+        )
+        grep, extract, locate = [
+            ("run_command", {"path": "records", "argv": argv}) for argv in commands
+        ]
+        find = ("find_files", {"path": "records", "pattern": "*.ini"})
+        batch = ("read_files", {"files": files})
+        print("Same policy with explicit command grants")
+        for strategy, rounds in {
+            "search_files with context": [[("search_files", search)]],
+            "rg with context": [[grep]],
+            "sed with known files": [[extract]],
+            "find_files then read_files": [[find], [batch]],
+            "fd then sed": [[locate], [extract]],
+        }.items():
+            print(strategy, end="    ", flush=True)
+            verify(
+                binary, root, rounds,
+                allowed=TOOLS | {"find_files", "run_command"}, commands=commands,
+                expected_paths=names if rounds[0] in ([find], [locate]) else None,
+            )
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--binary", type=Path, required=True)
+    parser.add_argument("--compare-commands", action="store_true",
+                        help="Also run installed rg, fd and sed on disposable files")
+    options = parser.parse_args()
+    binary = options.binary.resolve(strict=True)
+    with tempfile.TemporaryDirectory() as directory:
+        compare(binary, Path(directory), options.compare_commands)

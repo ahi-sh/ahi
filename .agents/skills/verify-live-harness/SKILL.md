@@ -41,6 +41,22 @@ For skill discovery, start in a subdirectory of the fixture worktree. Check the 
 
 Local listeners and pseudo-terminals must be permitted. Keep failure captures for diagnosis. The probe removes its disposable state. After a failure, correct the implementation or fixture and rerun this focused workflow before considering live inference.
 
+## Compare read strategies without live inference
+
+Use this check when a model repeatedly reads files or when changing retrieval guidance, tool schemas or batching. Run from the repository root on POSIX with Python 3.10 or later and local HTTP listeners available.
+
+```sh
+cargo build --locked --bin ahi
+uv run --offline --no-project .agents/skills/verify-live-harness/scripts/verify_read_strategy.py \
+  --binary target/debug/ahi
+```
+
+The script creates disposable files, policies and sessions. It verifies the same four codes for each plan, denial of a mixed-access batch, and agreement between retrieval guidance and available schemas. Expect five provider requests for serial reads and two for grouped calls, a batch or a search with context. Compare body sizes only within a policy group. Paths can change the byte counts.
+
+Append `--compare-commands` to run installed `rg`, `fd` and `sed` through scoped command rules in the fixture. If any executable is missing, run the native comparison alone. If the tool lists differ, check the selected binary and the effective schemas before changing guidance. A loopback bind error requires a host that permits local listeners.
+
+Scripted replies fix the tool choices. Use [recorded tool groups](../../../docs/MODEL_CONTEXT.md#inspect-a-recorded-turn) from an authorized session to diagnose actual model choices. Obtain explicit permission before running live inference.
+
 ## Local chat and child sessions
 
 Use disposable POSIX terminals, loopback listeners and the checkout binary after changes to admission, cancellation, history or delegation. Run from the repository root.

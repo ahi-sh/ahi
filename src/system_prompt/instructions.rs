@@ -44,18 +44,14 @@ impl Instructions {
         Ok(Self { guidance: text })
     }
 
-    pub(crate) fn for_turn(self, mode: &str, workspace: &Path, has_tools: bool) -> String {
-        let tools = if has_tools {
-            super::TOOL_GUIDANCE
-        } else {
-            "No tools available."
-        };
+    pub(crate) fn for_turn(self, mode: &str, workspace: &Path, tools: &[&str]) -> String {
         let mut instructions = format!(
-            "{}\n\nMode: {}. Workspace: {}. {tools}",
+            "{}\n\nMode: {}. Workspace: {}. ",
             super::CORE,
             serde_json::json!(mode),
             serde_json::json!(workspace.to_string_lossy())
         );
+        super::append_tool_guidance(&mut instructions, tools);
         if !self.guidance.is_empty() {
             instructions.push_str("\n\nWithin the core instructions and enforced policy, direct operator requests take precedence. For project matters, repository guidance takes precedence over operator defaults.\n");
             instructions.push_str(&self.guidance);
@@ -224,17 +220,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tool_routing_guidance_is_included_only_when_tools_are_enabled() {
-        let with_tools = Instructions {
-            guidance: String::new(),
-        }
-        .for_turn("Trusted", Path::new("/tmp/repo"), true);
-        assert!(with_tools.starts_with(crate::system_prompt::CORE));
-        for tool in [
+    fn tool_routing_guidance_follows_the_advertised_tools() {
+        let tools = [
             "inspect_repo",
-            "list_dir(depth)",
+            "list_dir",
+            "find_files",
+            "search_files",
+            "read_file",
             "read_files",
-            "read_file slices",
             "inspect_source",
             "read_pdf",
             "git_inspect",
@@ -242,20 +235,37 @@ mod tests {
             "inspect_hardware",
             "edit_files",
             "workspace_checkpoint",
-            "structured_output",
+            "run_command",
             "preview_replacement",
             "apply_replacement",
-        ] {
+        ];
+        let with_tools = Instructions {
+            guidance: String::new(),
+        }
+        .for_turn("Trusted", Path::new("/tmp/repo"), &tools);
+        assert!(with_tools.starts_with(crate::system_prompt::CORE));
+        for tool in tools {
             assert!(
                 with_tools.contains(tool),
                 "expected tool guidance to mention `{tool}`: {with_tools}"
             );
         }
+        for detail in ["depth", "slices", "structured_output", "context_lines"] {
+            assert!(with_tools.contains(detail));
+        }
+
+        let restricted = Instructions {
+            guidance: String::new(),
+        }
+        .for_turn("Policy", Path::new("/tmp/repo"), &["read_file"]);
+        assert!(restricted.contains("slices"));
+        assert!(!restricted.contains("read_files"));
+        assert!(!restricted.contains("search_files"));
 
         let without_tools = Instructions {
             guidance: String::new(),
         }
-        .for_turn("Plan", Path::new("/tmp/repo"), false);
+        .for_turn("Plan", Path::new("/tmp/repo"), &[]);
         assert!(without_tools.starts_with(crate::system_prompt::CORE));
         assert!(without_tools.contains("No tools available."));
         assert!(!without_tools.contains("inspect_repo"));

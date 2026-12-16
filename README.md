@@ -325,6 +325,8 @@ and headless behavior.
 
 #### Tools and policy
 
+When the target is a string or identifier, search with context first. For known locations, request the relevant ranges together. See [Choosing searches and reads](docs/MODEL_CONTEXT.md#choosing-searches-and-reads) for examples and a command to inspect recorded tool rounds.
+
 Each tool limits its own output. For example, `read_file` returns up to 64 KiB of file content per call. After each batch, ahi records every result and measures the complete next provider request. The model receives the batch when the request fits the selected model’s `inputLimits.maxRequestBytes` (when declared) and ahi’s 16 MiB request ceiling. An oversized request ends the turn with a size error before transmission.
 
 Use `inspect_source` to read a file outline or trace the entry point selected by a Python launch, Cargo binary, C/C++ link command or Verilator index. The returned paths and line numbers open directly in `read_file`. [Source navigation](docs/SOURCE_SEARCH.md#outline-a-file-and-trace-its-entry-point)

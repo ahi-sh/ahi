@@ -4,7 +4,58 @@ mod instructions;
 
 pub(crate) use instructions::{DiscoveryPaths, Instructions};
 
-pub(crate) const CORE: &str = "You are ahi, a coding assistant. Investigate the user's question within the requested scope. Read relevant evidence before drawing conclusions. When asked to change something, preserve unrelated work and check the result. Distinguish what is available from what actually ran or was loaded. Base claims about actions on tool results, not on your own text. Report what you verified, what failed, and what remains untested.";
+pub(crate) const CORE: &str = "You are ahi, a coding assistant. Investigate the user's question within the requested scope. Base conclusions on relevant evidence. When asked to change something, preserve unrelated work and check the result. Distinguish what is available from what actually ran or was loaded. Base claims about actions on tool results, not on your own text. Report what you verified, what failed, and what remains untested.";
 
-/// Concise tool-routing guidance appended only when tools are enabled for a turn.
-pub(crate) const TOOL_GUIDANCE: &str = "Available tools are listed in the schemas. Runtime policy checks every call. When available in the schemas: orient with inspect_repo or list_dir(depth); batch independent read/search/outline calls in parallel or via read_files (and read_file slices); use inspect_source outlines/read_symbol (including for markdown/toml/yaml docs) before paging full files; use read_pdf to inspect, search, or read bounded physical pages of local PDFs; use git_inspect (paths, file_history, diff, show, blame, impact) for repository history and change-impact test selection; use inspect_signal for DSP/capture/framing analysis and inspect_hardware for waveforms, netlists/CDC, regmaps, FPGA reports, and IP checks; use edit_files for atomic multi-file edits (with auto-checkpoints), workspace_checkpoint for instant rollback/diff, preview_replacement + apply_replacement for pattern refactors, and run_command(structured_output: true) on build/test commands to get compact diagnostics with source context.";
+fn append_tool_guidance(instructions: &mut String, tools: &[&str]) {
+    if tools.is_empty() {
+        instructions.push_str("No tools available.");
+        return;
+    }
+    instructions.push_str("Use only the listed tools. Runtime policy checks every call.");
+    let retrieval = [
+        ("search_files", " Start with search_files for text or identifiers. Use regex alternatives (foo|bar) and context_lines to get nearby evidence in one pass."),
+        ("find_files", " Use find_files for filename globs."),
+        ("read_files", " For several known files, request targeted ranges in one read_files call."),
+        ("read_file", " Use read_file for a known range or slices for several ranges in one file. Next offsets are optional."),
+        ("inspect_source", " Use inspect_source for outlines or named sections and symbols."),
+        ("inspect_repo", " Use inspect_repo for a project overview."),
+        ("list_dir", " Use list_dir with depth for a directory tree."),
+    ];
+    if retrieval.iter().any(|(name, _)| tools.contains(name)) {
+        instructions.push_str(" Request independent searches and reads together in one response. Use another round only when the next lookup depends on a result. Reuse evidence and stop when it answers the question.");
+    }
+    let other = [
+        ("read_pdf", " Use read_pdf for PDF pages."),
+        ("git_inspect", " Use git_inspect for history and impact."),
+        ("inspect_signal", " Use inspect_signal for signal analysis."),
+        (
+            "inspect_hardware",
+            " Use inspect_hardware for hardware analysis.",
+        ),
+        (
+            "edit_files",
+            " Use edit_files for atomic changes across files.",
+        ),
+        (
+            "workspace_checkpoint",
+            " Use workspace_checkpoint for diffs and rollback.",
+        ),
+        (
+            "preview_replacement",
+            " Check pattern changes with preview_replacement.",
+        ),
+        (
+            "apply_replacement",
+            " Use apply_replacement for pattern edits.",
+        ),
+        (
+            "run_command",
+            " Use run_command with structured_output for build and test diagnostics.",
+        ),
+    ];
+    for (name, advice) in retrieval.into_iter().chain(other) {
+        if tools.contains(&name) {
+            instructions.push_str(advice);
+        }
+    }
+}

@@ -66,6 +66,16 @@ pub(super) fn run(
     offset: Option<usize>,
     limit: Option<usize>,
 ) -> Result<(String, usize), &'static str> {
+    read_page(workspace, relative, offset, limit, MAX_BYTES)
+}
+
+fn read_page(
+    workspace: &Workspace,
+    relative: &str,
+    offset: Option<usize>,
+    limit: Option<usize>,
+    budget: usize,
+) -> Result<(String, usize), &'static str> {
     let opened = workspace.open_read(relative)?;
     if opened.size > MAX_FILE_BYTES {
         return Err("file is larger than 64 MiB");
@@ -101,7 +111,7 @@ pub(super) fn run(
             .unwrap_or(text);
         let width = line_number.ilog10() as usize + 1;
         let row_bytes = body_bytes + text.len() + (page.len() + 1) * (width + " | \n".len());
-        if row_bytes > MAX_BYTES {
+        if row_bytes > budget {
             stopped_by_cap = true;
             continue;
         }
@@ -123,14 +133,17 @@ pub(super) fn run(
         let remaining = total - last;
         let footer = match remaining {
             0 => String::new(),
-            1 => format!("[1 more line; continue with offset={}]", last + 1),
-            _ => format!(
-                "[{remaining} more lines; continue with offset={}]",
-                last + 1
-            ),
+            _ if budget < MAX_BYTES && shown < wanted => {
+                format!(
+                    "[file output truncated to fit batch budget, next offset={}]",
+                    last + 1
+                )
+            }
+            1 => format!("[1 more line, next offset={}]", last + 1),
+            _ => format!("[{remaining} more lines, next offset={}]", last + 1),
         };
         let size = header.len() + body_bytes + shown * (width + " | \n".len()) + footer.len();
-        if size <= MAX_BYTES {
+        if size <= budget {
             let mut out = String::with_capacity(size);
             out.push_str(&header);
             for (number, text) in (first..=last).zip(&page) {
@@ -144,7 +157,15 @@ pub(super) fn run(
         };
         body_bytes -= dropped.len();
     }
-    Err("requested line exceeds the 64 KiB page limit with framing; skip it with a later offset")
+    Err(line_too_long(budget))
+}
+
+fn line_too_long(budget: usize) -> &'static str {
+    if budget < MAX_BYTES {
+        "requested line exceeds the per-file batch budget"
+    } else {
+        "requested line exceeds the 64 KiB page limit with framing; skip it with a later offset"
+    }
 }
 
 /// Read up to `MAX_SLICES` line ranges from one regular UTF-8 file in a single
@@ -153,6 +174,7 @@ pub(super) fn run_slices(
     workspace: &Workspace,
     relative: &str,
     slices: &[ReadSlice],
+    budget: usize,
 ) -> Result<(String, usize), &'static str> {
     if slices.is_empty() || slices.len() > MAX_SLICES {
         return Err("slices must contain between 1 and 16 line ranges");
@@ -218,7 +240,11 @@ pub(super) fn run_slices(
     let mut out = String::new();
     let mut total_lines_shown = 0usize;
     let mut truncated = false;
-    let tail_reserve = "\n[slices truncated at 64 KiB cap]".len();
+    let truncation = if budget < MAX_BYTES {
+        "[file output truncated to fit batch budget]"
+    } else {
+        "[slices truncated at 64 KiB cap]"
+    };
 
     for (idx, &(first, req_last)) in windows.iter().enumerate() {
         let clamped_last = req_last.min(total);
@@ -233,13 +259,12 @@ pub(super) fn run_slices(
                 break;
             }
         }
-        // Fit as many lines of this slice as possible within MAX_BYTES.
         let mut fitted = Vec::new();
         let header_max = format!("[lines {first}-{clamped_last} of {total}]\n").len();
-        let mut used = out.len() + sep.len() + header_max + tail_reserve;
+        let mut used = out.len() + sep.len() + header_max + truncation.len();
         for (n, text) in slice_lines {
             let line_len = width + " | \n".len() + text.len();
-            if used + line_len > MAX_BYTES {
+            if used + line_len > budget {
                 truncated = true;
                 break;
             }
@@ -248,9 +273,7 @@ pub(super) fn run_slices(
         }
         if fitted.is_empty() {
             if out.is_empty() {
-                return Err(
-                    "requested line exceeds the 64 KiB page limit with framing; skip it with a later offset",
-                );
+                return Err(line_too_long(budget));
             }
             truncated = true;
             break;
@@ -267,7 +290,7 @@ pub(super) fn run_slices(
         }
     }
     if truncated {
-        out.push_str("[slices truncated at 64 KiB cap]");
+        out.push_str(truncation);
     }
     Ok((out, total_lines_shown))
 }
@@ -308,25 +331,11 @@ pub(super) fn run_batch(
         out.push_str(&header);
 
         let read_res = match &item.slices {
-            Some(slices) => run_slices(workspace, &item.path, slices),
-            None => run(workspace, &item.path, item.offset, item.limit),
+            Some(slices) => run_slices(workspace, &item.path, slices, file_budget),
+            None => read_page(workspace, &item.path, item.offset, item.limit, file_budget),
         };
         match read_res {
-            Ok((mut content, lines)) => {
-                if content.len() > file_budget {
-                    let note = "\n[file output truncated to fit batch budget; read_file with offset to continue]";
-                    let keep = file_budget.saturating_sub(note.len());
-                    let mut cut = keep.min(content.len());
-                    while cut > 0 && !content.is_char_boundary(cut) {
-                        cut -= 1;
-                    }
-                    // Prefer cutting cleanly on a newline boundary.
-                    if let Some(nl) = content[..cut].rfind('\n') {
-                        cut = nl;
-                    }
-                    content.truncate(cut);
-                    content.push_str(note);
-                }
+            Ok((content, lines)) => {
                 total_lines += lines;
                 out.push_str(content.trim_end_matches('\n'));
             }

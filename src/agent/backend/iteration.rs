@@ -86,8 +86,8 @@ impl Turn<'_> {
             runtime.load_explicit(skills, &mut messages, sender)?;
         }
         let (schemas, policy_details) = tools.as_ref().map(ToolRuntime::model_capabilities).unzip();
-        let has_tools = schemas.as_ref().is_some_and(|schemas| !schemas.is_empty());
-        let mut instructions = instruction_files.for_turn(mode.label(), &directory, has_tools);
+        let names: Vec<_> = schemas.iter().flatten().map(|schema| schema.name).collect();
+        let mut instructions = instruction_files.for_turn(mode.label(), &directory, &names);
         let policy_start = instructions.len();
         instructions.push_str(policy_details.as_deref().unwrap_or_default());
         let mut can_omit_policy = instructions.len() > policy_start;
