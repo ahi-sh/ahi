@@ -106,7 +106,7 @@ def main():
                 check('no-match presentation counts zero', any(e['result']['content'] == '[no matches]' and e['presentation']['detail']['matches'] == 0 for _, e in records))
                 check('limited presentation excludes the continuation note', any('1 more match not shown' in e['result']['content'] and e['presentation']['detail']['matches'] == 1 for _, e in records))
             elif group == 'page':
-                check('window excludes other lines', observed('read_file', exact=f'[lines 2-2 of 3]\n2 | Row {marker}\n[1 more line, next offset=3]'))
+                check('window excludes other lines', observed('read_file', exact=f'[lines 2-2 of 3]\n2 | Row {marker}\n'))
                 check('presentation counts file lines, not framing', observed('read_file', arguments={'offset': 2, 'limit': 1}, detail=1))
                 check('past EOF explicitly rejected', observed('read_file', contains='past the end', code=1))
             elif group == 'empty':

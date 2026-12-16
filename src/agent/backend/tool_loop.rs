@@ -5,6 +5,7 @@
 //! decisions received on the `ApprovalReply` channel the screen holds. Model
 //! text, tool arguments, and tool output cannot add a rule or a grant.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
@@ -54,6 +55,7 @@ pub(super) struct ToolRuntime {
     state_dir: PathBuf,
     turn: TurnContext,
     advertised: Vec<String>,
+    previous_read_ends: HashMap<String, usize>,
     /// Every skill both roots hold, for `load_skill`; names the policy does
     /// not approve are refused by the rule, not by their absence here.
     catalog: crate::skills::Catalog,
@@ -125,7 +127,7 @@ impl ToolRuntime {
             .cloned()
             .collect();
         let mut advertised = policy.advertised_tools();
-        advertised.retain(|tool| turn.mode.allows(tool));
+        advertised.retain(|tool| tool != tools::READ_FILES && turn.mode.allows(tool));
         if turn.local_delegator.is_none() {
             advertised.retain(|tool| tool != tools::DELEGATE);
         }
@@ -147,6 +149,7 @@ impl ToolRuntime {
             turn,
             policy,
             advertised,
+            previous_read_ends: HashMap::new(),
             catalog,
             skills,
             explicit_skills: Vec::new(),
@@ -279,6 +282,7 @@ impl ToolRuntime {
                 }
             })
             .collect();
+        self.previous_read_ends.clear();
         self.confirm_recording(sender)?;
         let cancelled = self.ask(calls, &mut plans, sender)?;
         let mut messages = Vec::with_capacity(calls.len());
@@ -335,6 +339,7 @@ impl ToolRuntime {
         sender: &Sender<ResponseEvent>,
         messages: &mut Vec<ChatMessage>,
     ) -> Result<()> {
+        let start = messages.len();
         let width = self.workspace.parallelism;
         for group in reads.chunks(width) {
             self.workspace.parallelism = width / group.len();
@@ -363,11 +368,42 @@ impl ToolRuntime {
             delivered?;
             self.confirm_recording(sender)?;
         }
+        if self
+            .advertised
+            .iter()
+            .any(|tool| tool == tools::SEARCH_FILES)
+        {
+            for ((_, prepared, _), message) in reads.iter().zip(&messages[start..]) {
+                if let (
+                    Arguments::Read { slices: None, .. },
+                    Some(ToolDetail::Read { offset, lines, .. }),
+                ) = (&prepared.arguments, &message.detail)
+                {
+                    self.previous_read_ends
+                        .insert(prepared.path.clone(), offset.unwrap_or(1) - 1 + lines);
+                }
+            }
+        }
         reads.clear();
         Ok(())
     }
 
-    fn plan(&self, prepared: PreparedCall) -> Plan {
+    fn plan(&self, mut prepared: PreparedCall) -> Plan {
+        if prepared.tool == tools::READ_FILES {
+            return Plan::Done(Box::new(denied(&prepared, "tool unavailable")));
+        }
+        if let Arguments::Read {
+            offset: Some(first),
+            slices: None,
+            suggest_search,
+            ..
+        } = &mut prepared.arguments
+        {
+            *suggest_search = self
+                .previous_read_ends
+                .get(&prepared.path)
+                .is_some_and(|last| *first == last + 1);
+        }
         if !self.turn.mode.allows(prepared.tool) {
             return Plan::Done(Box::new(denied(
                 &prepared,

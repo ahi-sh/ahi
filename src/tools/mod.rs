@@ -170,6 +170,7 @@ pub(super) enum Arguments {
         offset: Option<usize>,
         limit: Option<usize>,
         slices: Option<Vec<read_file::ReadSlice>>,
+        suggest_search: bool,
     },
     ReadBatch {
         files: Vec<read_file::BatchReadItem>,
@@ -570,7 +571,7 @@ pub(super) fn schemas(
             }),
             BuiltinTool::ReadFile => Some(ToolSchema {
                 name: READ_FILE,
-                description: format!("Read numbered UTF-8 lines from a known file {inside}. Request a specific range or up to 16 disjoint slices. Use either slices or offset and limit. Each page fits 64 KiB. An oversized line requires a later offset.").into(),
+                description: format!("Read a specific range of numbered UTF-8 lines {inside}. Use offset and limit or up to 16 disjoint slices. For independent files issue calls together. Output is limited to 64 KiB.").into(),
                 parameters: json!({
                     "type": "object",
                     "properties": {
@@ -597,48 +598,7 @@ pub(super) fn schemas(
                     "additionalProperties": false
                 }),
             }),
-            BuiltinTool::ReadFiles => Some(ToolSchema {
-                name: READ_FILES,
-                description: format!("Read selected lines from up to 16 known UTF-8 files {inside} in one call. Each entry takes a path and optional offset and limit or slices. The files share 64 KiB of numbered output.").into(),
-                parameters: json!({
-                    "type": "object",
-                    "properties": {
-                        "files": {
-                            "type": "array",
-                            "minItems": 1,
-                            "maxItems": read_file::MAX_BATCH_FILES,
-                            "description": "Up to 16 file requests to read in one bounded turn",
-                            "items": {
-                                "type": "object",
-                                "properties": {
-                                    "path": string(file_path),
-                                    "offset": integer("First line to return, 1-based", 1),
-                                    "limit": integer("Maximum lines for this file; default 250, maximum 1000", 1),
-                                    "slices": {
-                                        "type": "array",
-                                        "minItems": 1,
-                                        "maxItems": read_file::MAX_SLICES,
-                                        "items": {
-                                            "type": "object",
-                                            "properties": {
-                                                "offset": integer("First line of slice, 1-based", 1),
-                                                "limit": integer("Maximum lines in this slice", 1)
-                                            },
-                                            "required": ["offset"],
-                                            "additionalProperties": false
-                                        }
-                                    }
-                                },
-                                "required": ["path"],
-                                "additionalProperties": false
-                            }
-                        },
-                        "max_bytes_per_file": integer("Optional per-file byte cap within the shared 64 KiB budget (1024..=65536)", 1024)
-                    },
-                    "required": ["files"],
-                    "additionalProperties": false
-                }),
-            }),
+            BuiltinTool::ReadFiles => None,
             BuiltinTool::ReadPdf => Some(read_pdf::schema(host_paths)),
             BuiltinTool::ListDir => Some(ToolSchema {
                 name: LIST_DIR,
@@ -669,7 +629,7 @@ pub(super) fn schemas(
             }),
             BuiltinTool::SearchFiles => Some(ToolSchema {
                 name: SEARCH_FILES,
-                description: "Search file contents under a directory with a Rust regex or literal text. Returns 'path:line:text' with files sorted and lines ascending; with context_lines, surrounding lines follow as 'path:line-text' and '--' separates distant groups. Paths containing colons, quotes or control characters are JSON-quoted; use the decoded path with other tools. Binary files and .gitignore'd paths are skipped. Default 100 matches, maximum 500, output capped at 64 KiB.".into(),
+                description: "Locate values and identifiers across files in one call. Use a Rust regex or literal text, glob to restrict files and context_lines for surrounding evidence. Returns 'path:line:text' with files sorted and lines ascending; with context_lines, surrounding lines follow as 'path:line-text' and '--' separates distant groups. Paths containing colons, quotes or control characters are JSON-quoted; use the decoded path with other tools. Binary files and .gitignore'd paths are skipped. Default 100 matches, maximum 500, output capped at 64 KiB.".into(),
                 parameters: json!({
                     "type": "object",
                     "properties": {
@@ -1195,6 +1155,7 @@ pub(super) fn prepare_with_targets(
                 offset: small(raw.offset)?,
                 limit: small(raw.limit)?,
                 slices,
+                suggest_search: false,
             }
         }
         BuiltinTool::ReadFiles => {
@@ -1725,12 +1686,20 @@ pub(super) fn execute(
             offset,
             limit,
             slices,
+            suggest_search,
         } => {
             let (content, lines) = match slices {
                 Some(slices) => {
                     read_file::run_slices(workspace, &call.path, slices, read_file::MAX_BYTES)?
                 }
-                None => read_file::run(workspace, &call.path, *offset, *limit)?,
+                None => read_file::read_page(
+                    workspace,
+                    &call.path,
+                    *offset,
+                    *limit,
+                    read_file::MAX_BYTES,
+                    *suggest_search,
+                )?,
             };
             Ok(Executed {
                 detail: Some(ToolDetail::Read {
@@ -1865,6 +1834,7 @@ mod tests {
                     offset: None,
                     limit: None,
                     slices: None,
+                    suggest_search: false,
                 }
             }
         );
@@ -1874,6 +1844,7 @@ mod tests {
                 offset: Some(10),
                 limit: Some(5),
                 slices: None,
+                suggest_search: false,
             }
         );
         assert_eq!(ok(LIST_DIR, json!({})).target(), ".");
@@ -2142,6 +2113,7 @@ mod tests {
                     offset: None,
                     limit: None,
                     slices: None,
+                    suggest_search: false,
                 },
             },
             workspace,
@@ -2425,6 +2397,7 @@ mod tests {
                         offset,
                         limit,
                         slices: None,
+                        suggest_search: false,
                     },
                 },
                 &workspace,
@@ -2438,7 +2411,7 @@ mod tests {
         );
         assert_eq!(
             view("twelve.txt", Some(9), Some(2)).unwrap(),
-            "[lines 9-10 of 12]\n 9 | line 9\n10 | line 10\n[2 more lines, next offset=11]"
+            "[lines 9-10 of 12]\n 9 | line 9\n10 | line 10\n"
         );
         assert_eq!(
             view("crlf.txt", None, None).unwrap(),
@@ -2477,33 +2450,28 @@ mod tests {
             "{}",
             &first[..60]
         );
-        assert!(first.ends_with("[2750 more lines, next offset=251]"));
+        assert_eq!(first.lines().count(), 251);
         let big = view("many.txt", None, Some(5000)).unwrap();
         assert!(
             big.starts_with("[lines 1-1000 of 3000]\n"),
             "{}",
             &big[..40]
         );
-        assert!(big.ends_with("[2000 more lines, next offset=1001]"));
+        assert_eq!(big.lines().count(), 1001);
         // The byte cap, prefixes included, still bounds a page of long lines.
         let long: String = (1..=1000).map(|n| format!("{n:0>100}\n")).collect();
         fs::write(root.join("long.txt"), &long).unwrap();
         let capped = view("long.txt", None, Some(1000)).unwrap();
-        let shown = capped.lines().count() - 2;
+        let shown = capped.lines().count() - 1;
         assert!(shown < 1000, "{shown}");
         assert!(capped.starts_with(&format!("[lines 1-{shown} of 1000]\n")));
-        assert!(capped.ends_with(&format!(
-            "[{} more lines, next offset={}]",
-            1000 - shown,
-            shown + 1
-        )));
         assert!(capped.len() <= read_file::MAX_BYTES);
-        let framing = "[lines 1-1 of 2]\n1 | \n[1 more line, next offset=2]";
+        let framing = "[lines 1-1 of 2]\n1 | \n";
         let maximum = "x".repeat(read_file::MAX_BYTES - framing.len());
         fs::write(root.join("boundary.txt"), format!("{maximum}\nnext\n")).unwrap();
         let exact = view("boundary.txt", None, Some(1)).unwrap();
         assert_eq!(exact.len(), read_file::MAX_BYTES);
-        assert!(exact.ends_with("[1 more line, next offset=2]"));
+        assert!(exact.ends_with('\n'));
         fs::write(root.join("boundary.txt"), format!("{maximum}x\nnext\n")).unwrap();
         assert!(view("boundary.txt", None, Some(1)).is_err());
         assert_eq!(
@@ -3988,6 +3956,10 @@ mod tests {
         );
         for builtin in BuiltinTool::ALL {
             let name = builtin.as_str();
+            if builtin == BuiltinTool::ReadFiles {
+                assert!(!advertised.iter().any(|schema| schema.name == name));
+                continue;
+            }
             let compiled_in = match builtin {
                 BuiltinTool::InspectSignal => cfg!(feature = "tools-signal"),
                 BuiltinTool::InspectHardware => cfg!(feature = "tools-hdl"),

@@ -2,7 +2,7 @@
 """Deterministic offline workflow eval for ahi's domain harness tools.
 
 Exercises the real `ahi` binary against a local loopback SSE mock gateway
-(zero network egress, zero live inference, disposable --state-dir) across four
+(zero network egress, zero live inference, disposable --state-dir) across six
 multi-step domain engineering workflows:
 
   1. signal_debug       — inspect_signal compare_golden + diff_frames
@@ -12,7 +12,7 @@ multi-step domain engineering workflows:
   4. readonly_mode_boundary — verifies a read-only policy advertises read tools
                               while never advertising mutating tools
   5. repo_doc_discovery     — inspect_repo -> inspect_source(markdown, read_symbol)
-                              -> read_files -> read_pdf -> git_inspect(file_history)
+                              -> grouped read_file calls -> read_pdf -> git_inspect(file_history)
   6. fast_inner_loop        — edit_files (atomic 2-file edit + auto-checkpoint)
                               -> git_inspect(impact) -> run_command(structured_output)
                               -> workspace_checkpoint(diff + restore)
@@ -242,16 +242,16 @@ def run_case(binary: Path, case_name: str) -> dict:
 
         if case_name == "readonly_mode_boundary":
             advertised = {t["function"]["name"] for t in body.get("tools", [])}
-            for forbidden in ("apply_replacement", "edit_files", "workspace_checkpoint"):
+            for forbidden in ("apply_replacement", "edit_files", "workspace_checkpoint", "read_files"):
                 if forbidden in advertised:
                     raise ValueError(
-                        f"read-only mode illegally advertised mutating `{forbidden}`"
+                        f"read-only mode unexpectedly advertised `{forbidden}`"
                     )
             for required in (
                 "inspect_signal",
                 "inspect_hardware",
                 "inspect_repo",
-                "read_files",
+                "read_file",
                 "read_pdf",
             ):
                 if required not in advertised:
@@ -304,41 +304,22 @@ def run_case(binary: Path, case_name: str) -> dict:
                 matches = md.get("matches", [])
                 if len(matches) != 1 or "Deny always dominates." not in matches[0]["content"]:
                     raise ValueError(f"unexpected markdown read_symbol result: {md}")
-                return sse_reply(
-                    tool_call_delta(
-                        "disc_batch",
-                        "read_files",
-                        {
-                            "files": [
-                                {"path": "Cargo.toml"},
-                                {"path": "src/lib.rs", "offset": 1, "limit": 5},
-                            ]
-                        },
-                    ),
-                    "tool_calls",
-                )
+                manifest = tool_call_delta("disc_manifest", "read_file", {"path": "Cargo.toml"})
+                source = tool_call_delta("disc_source", "read_file", {"path": "src/lib.rs", "limit": 5})
+                source["tool_calls"][0]["index"] = 1
+                manifest["tool_calls"].extend(source["tool_calls"])
+                return sse_reply(manifest, "tool_calls")
             if n == 4:
-                batch = results["disc_batch"]
-                if "=== Cargo.toml" not in batch or "=== src/lib.rs" not in batch:
-                    raise ValueError(f"unexpected read_files batch output: {batch}")
-                # Verify multi-path policy enforcement: one denied path blocks the whole batch.
+                if "eval-demo" not in results["disc_manifest"] or "fn answer()" not in results["disc_source"]:
+                    raise ValueError("missing grouped read results")
                 return sse_reply(
-                    tool_call_delta(
-                        "disc_denied",
-                        "read_files",
-                        {
-                            "files": [
-                                {"path": "Cargo.toml"},
-                                {"path": "secrets/key.txt"},
-                            ]
-                        },
-                    ),
+                    tool_call_delta("disc_denied", "read_file", {"path": "secrets/key.txt"}),
                     "tool_calls",
                 )
             if n == 5:
                 denied_msg = results["disc_denied"]
                 if not denied_msg.startswith("denied:") or "SUPER_SECRET_TOKEN" in denied_msg:
-                    raise ValueError(f"expected multi-path deny, got: {denied_msg!r}")
+                    raise ValueError(f"expected denied read, got: {denied_msg!r}")
                 return sse_reply(
                     tool_call_delta(
                         "disc_pdf",
@@ -377,7 +358,7 @@ def run_case(binary: Path, case_name: str) -> dict:
                             "manifest": "Cargo.toml",
                             "spec_section": "Policy Engine",
                             "dirty_doc": "README.md",
-                            "multi_path_deny_ok": True,
+                            "denied_read_ok": True,
                             "pdf_search_page": 1,
                         }
                     )
@@ -610,9 +591,9 @@ def run_case(binary: Path, case_name: str) -> dict:
                     {"id": "r_hw", "action": "tool_call", "match": {"tool": "inspect_hardware"}, "effect": "approve"},
                     {"id": "r_src", "action": "tool_call", "match": {"tool": "inspect_source"}, "effect": "approve"},
                     {"id": "r_repo", "action": "tool_call", "match": {"tool": "inspect_repo"}, "effect": "approve"},
-                    {"id": "r_rf", "action": "tool_call", "match": {"tool": "read_files"}, "effect": "approve"},
+                    {"id": "r_rf", "action": "tool_call", "match": {"tool": "read_file"}, "effect": "approve"},
                     {"id": "r_pdf", "action": "tool_call", "match": {"tool": "read_pdf"}, "effect": "approve"},
-                    {"id": "r_deny_secrets", "action": "tool_call", "match": {"tool": "read_files", "path": "secrets"}, "effect": "deny"},
+                    {"id": "r_deny_secrets", "action": "tool_call", "match": {"tool": "read_file", "path": "secrets"}, "effect": "deny"},
                     {"id": "r_git", "action": "tool_call", "match": {"tool": "git_inspect"}, "effect": "approve"},
                     {"id": "r_write", "action": "file_write", "match": {"path": "top/rtl"}, "effect": "approve"},
                     {"id": "r_write_core", "action": "file_write", "match": {"path": "crates/core"}, "effect": "approve"},

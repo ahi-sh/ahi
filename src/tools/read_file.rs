@@ -2,9 +2,7 @@
 //! a time. The numbers are what `edit_lines` hunks address, so the model
 //! never counts lines itself. Pages are bounded twice: by lines (a default
 //! of 250, at most 1000) and by bytes (64 KiB, prefixes included). Every
-//! page is framed with `[lines a-b of N]`, and when the file goes on, the
-//! tail names the next `offset` so the model can continue without
-//! rereading.
+//! page starts with `[lines a-b of N]`.
 
 use serde::Deserialize;
 use std::fmt::Write;
@@ -66,15 +64,16 @@ pub(super) fn run(
     offset: Option<usize>,
     limit: Option<usize>,
 ) -> Result<(String, usize), &'static str> {
-    read_page(workspace, relative, offset, limit, MAX_BYTES)
+    read_page(workspace, relative, offset, limit, MAX_BYTES, false)
 }
 
-fn read_page(
+pub(super) fn read_page(
     workspace: &Workspace,
     relative: &str,
     offset: Option<usize>,
     limit: Option<usize>,
     budget: usize,
+    suggest_search: bool,
 ) -> Result<(String, usize), &'static str> {
     let opened = workspace.open_read(relative)?;
     if opened.size > MAX_FILE_BYTES {
@@ -130,20 +129,25 @@ fn read_page(
         let last = first + shown - 1;
         let width = last.ilog10() as usize + 1;
         let header = format!("[lines {first}-{last} of {total}]\n");
-        let remaining = total - last;
-        let footer = match remaining {
-            0 => String::new(),
-            _ if budget < MAX_BYTES && shown < wanted => {
-                format!(
-                    "[file output truncated to fit batch budget, next offset={}]",
-                    last + 1
-                )
-            }
-            1 => format!("[1 more line, next offset={}]", last + 1),
-            _ => format!("[{remaining} more lines, next offset={}]", last + 1),
-        };
-        let size = header.len() + body_bytes + shown * (width + " | \n".len()) + footer.len();
+        let mut footer = String::new();
+        let mut size = header.len() + body_bytes + shown * (width + " | \n".len());
+        if last < total && budget < MAX_BYTES && shown < wanted {
+            footer = format!(
+                "[file output truncated to fit batch budget, next offset={}]",
+                last + 1
+            );
+            size += footer.len();
+        }
         if size <= budget {
+            const HINT: &str = "[Consecutive pages. For a specific fact, use search_files with context_lines instead of reading further pages.]";
+            if suggest_search
+                && total > DEFAULT_LIMIT
+                && last < total
+                && size + HINT.len() <= budget
+            {
+                footer.push_str(HINT);
+                size += HINT.len();
+            }
             let mut out = String::with_capacity(size);
             out.push_str(&header);
             for (number, text) in (first..=last).zip(&page) {
@@ -332,7 +336,14 @@ pub(super) fn run_batch(
 
         let read_res = match &item.slices {
             Some(slices) => run_slices(workspace, &item.path, slices, file_budget),
-            None => read_page(workspace, &item.path, item.offset, item.limit, file_budget),
+            None => read_page(
+                workspace,
+                &item.path,
+                item.offset,
+                item.limit,
+                file_budget,
+                false,
+            ),
         };
         match read_res {
             Ok((content, lines)) => {

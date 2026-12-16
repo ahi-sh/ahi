@@ -86,18 +86,25 @@ The running binary supplies the compiled instructions. Restart the command after
 
 One tool round starts with a provider response containing one or more calls. After ahi returns their results, the provider can answer or request another round. Four independent reads in four responses require five requests including the answer. The same reads in one response require two. The scheduler can group calls it has already received. It cannot see a call the model will request later.
 
-The [built-in guidance](../src/system_prompt.rs) uses the tool names in the current request. Earlier guidance named tools that a restricted policy could omit. It also encouraged orientation before retrieval. The current guidance asks for independent lookups in one response and a new round only for dependent lookups. Stop when the evidence answers the question.
+The [built-in guidance](../src/system_prompt.rs) uses the tool names in the current request. For an investigation, start with `search_files` when available. Use a glob to narrow the search to the relevant files. Request independent lookups in one response. Start another round when the next lookup needs the previous result. Stop when the evidence answers the question.
 
 | Evidence needed | Native tool and example arguments | Comparable command |
 | --- | --- | --- |
 | Matching text and nearby lines | `search_files` `{"pattern":"parse_config\|load_config","glob":"*.rs","context_lines":2}` | `rg -C2 -g '*.rs' 'parse_config\|load_config'` |
 | File names only | `find_files` `{"pattern":"*.rs"}` | `fd --glob '*.rs'` |
 | Two ranges in a known file | `read_file` `{"path":"src/lib.rs","slices":[{"offset":20,"limit":11},{"offset":80,"limit":6}]}` | `sed -n '20,30p;80,85p' src/lib.rs` |
-| Ranges in several known files | `read_files` `{"files":[{"path":"src/lib.rs","limit":12},{"path":"src/main.rs","limit":8}]}` | One batch with a shared 64 KiB budget |
 
-If a search already returns the answer, skip the separate file read. If it returns a location that needs inspection, use that path and line in the next round. A page's next offset describes available data. It does not require a follow-up. [Read results](../src/tools/read_file.rs) report the lines that fit each file's budget.
+For example, to locate station codes across production configuration files, one `search_files` call can retrieve the section headers and adjacent values.
 
-Each tool has its own policy check. A grant for `read_file` does not grant `read_files`. With only `read_file` available, the model can include multiple independent calls in one response. The command examples illustrate familiar operations. Their matching rules, path access and output can differ. Native tools work in Plan without running programs or downloading binaries.
+```json
+{"path":"records","glob":"production.ini","pattern":"[station]","literal":true,"context_lines":1}
+```
+
+If a search answers the question, skip the separate file read. If a match needs inspection, use its path and line number. For several independent ranges in different files, send one `read_file` call per file in the same response. Each call retains its own policy check and output budget. Native tools work in Plan without running programs or downloading binaries.
+
+**Policy migration.** ahi omits `read_files` from the model schemas and rejects new calls even if a legacy policy grants it. Old recordings remain readable. To enable individual reads, explicitly grant `read_file` on the intended paths. Review any `read_files` deny rules before granting individual reads. No permissions transfer automatically.
+
+[Read results](../src/tools/read_file.rs) retain the `[lines a-b of N]` header. Ordinary pages no longer suggest the next offset. The [tool loop](../src/agent/backend/tool_loop.rs) remembers the last line returned for each file in the preceding round. A consecutive page can suggest `search_files` when it starts at that line plus one, the file exceeds 250 lines, more lines remain and the suggestion fits the byte budget. This check skips slices and requires search to be available. It never blocks a read or runs a search itself. It cannot tell whether a result answers the question.
 
 ### Inspect a recorded turn
 
@@ -113,18 +120,30 @@ Four names in one array indicate one group. Four separate arrays indicate four g
 
 ### Compare plans offline
 
-The [read strategy fixture](../.agents/skills/verify-live-harness/scripts/verify_read_strategy.py) runs the real CLI with scripted provider replies. It extracts four station codes from the returned tool output. The first comparison enables only `read_file`, `read_files` and `search_files` under the same policy.
+The [read strategy fixture](../.agents/skills/verify-live-harness/scripts/verify_read_strategy.py) runs the real CLI with scripted provider replies. It extracts four station codes from the returned tool output. The first comparison exposes `read_file` and `search_files` under the same policy. The fixture also checks rejection of a direct `read_files` call and the conditions for pagination advice.
 
 | Scripted plan | Tool calls | Provider requests | Total request body bytes in one run |
 | --- | ---: | ---: | ---: |
-| One file per response | 4 | 5 | 40,450 |
-| Four calls in one response | 4 | 2 | 16,027 |
-| One multi-file read | 1 | 2 | 15,727 |
-| One search with context | 1 | 2 | 11,539 |
+| One file per response | 4 | 5 | 34,170 |
+| Four calls in one response | 4 | 2 | 13,515 |
+| One search with context | 1 | 2 | 9,027 |
 
 The optional command comparison uses a broader policy for every plan in that group. Native search, `rg` with context and `sed` on known files each took two requests. Adding a separate `find_files` or `fd` lookup took three. Discovery was redundant because the question specified the files.
 
 Body sizes include the repeated system prefix, schemas and accumulated results. They vary with paths and build details. The fixture measures the cost of each plan. It cannot measure live model choices, token billing or execution speed.
+
+### Live comparison on GLM-5.3-Flash-EXL3-fast
+
+Four `ahi exec` turns compared commit `7982118` with the search guidance and removal of `read_files`. Each pair used the same prompt, hidden codes, files and policy in separate sessions. Neither prompt specified a tool. The known-file task named four short files. The discovery task placed the codes beyond line 250 in four 600-line production files alongside examples.
+
+| Task | Build | Calls by round | Provider requests | Request body bytes | Elapsed |
+| --- | --- | --- | ---: | ---: | ---: |
+| Known files | Before | Search with unsupported `multiline` argument and one batch read | 2 | 16,007 | 2.44 s |
+| Known files | After | Search with three lines of context | 2 | 10,084 | 1.52 s |
+| Discovery | Before | Find and search, then one batch read | 3 | 25,865 | 3.71 s |
+| Discovery | After | Search and list, then four 12-line reads together | 3 | 22,228 | 3.30 s |
+
+All four answers contained the correct codes in order. Neither build paged through files in this run. The revised build used search in the first round of both tasks. An earlier run of the same baseline paged through all four production files. Elapsed times include the local relay and gateway. One observation per task and build cannot establish a change in loop frequency or typical latency.
 
 ## Verification and troubleshooting
 

@@ -13,10 +13,9 @@ fn append_tool_guidance(instructions: &mut String, tools: &[&str]) {
     }
     instructions.push_str("Use only the listed tools. Runtime policy checks every call.");
     let retrieval = [
-        ("search_files", " Start with search_files for text or identifiers. Use regex alternatives (foo|bar) and context_lines to get nearby evidence in one pass."),
+        ("search_files", " For investigations, use search_files FIRST to locate facts, settings or identifiers, even across known files. Search the relevant directory directly with a pattern, optional glob and context_lines. Combine related patterns with |. Avoid listing directories or paging through files to find a value."),
         ("find_files", " Use find_files for filename globs."),
-        ("read_files", " For several known files, request targeted ranges in one read_files call."),
-        ("read_file", " Use read_file for a known range or slices for several ranges in one file. Next offsets are optional."),
+        ("read_file", " Use read_file for specific lines or a requested full file. Use slices for multiple ranges in one file."),
         ("inspect_source", " Use inspect_source for outlines or named sections and symbols."),
         ("inspect_repo", " Use inspect_repo for a project overview."),
         ("list_dir", " Use list_dir with depth for a directory tree."),

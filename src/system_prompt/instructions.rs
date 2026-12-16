@@ -227,7 +227,6 @@ mod tests {
             "find_files",
             "search_files",
             "read_file",
-            "read_files",
             "inspect_source",
             "read_pdf",
             "git_inspect",

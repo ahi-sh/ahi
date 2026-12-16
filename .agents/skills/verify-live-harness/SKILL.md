@@ -51,11 +51,19 @@ uv run --offline --no-project .agents/skills/verify-live-harness/scripts/verify_
   --binary target/debug/ahi
 ```
 
-The script creates disposable files, policies and sessions. It verifies the same four codes for each plan, denial of a mixed-access batch, and agreement between retrieval guidance and available schemas. Expect five provider requests for serial reads and two for grouped calls, a batch or a search with context. Compare body sizes only within a policy group. Paths can change the byte counts.
+The script creates disposable files, policies and sessions. It checks the same four codes for each plan, the exclusion and denial of `read_files` under a legacy grant, and denial of a private path. Expect five provider requests for serial reads and two for grouped calls or a search with context. On a 600-line file, only the second of three consecutive pages should suggest search, and only when search is available. Compare body sizes only within a policy group. Paths can change the byte counts.
 
 Append `--compare-commands` to run installed `rg`, `fd` and `sed` through scoped command rules in the fixture. If any executable is missing, run the native comparison alone. If the tool lists differ, check the selected binary and the effective schemas before changing guidance. A loopback bind error requires a host that permits local listeners.
 
 Scripted replies fix the tool choices. Use [recorded tool groups](../../../docs/MODEL_CONTEXT.md#inspect-a-recorded-turn) from an authorized session to diagnose actual model choices. Obtain explicit permission before running live inference.
+
+## Compare live retrieval decisions
+
+1. Confirm the authorized model ID in the current gateway catalog. Keep the operator's saved selection unchanged. Run the offline comparison above before spending turns.
+2. Build the two revisions with matching features. Save the absolute binary paths. Use a fresh state directory and a read-only policy outside the fixture workspace for each turn. Allow `read_file`, `search_files` and the legacy `read_files` name on both revisions to test schema filtering.
+3. For the known-file pair, use the prompt in `scripts/verify_read_strategy.py`. Give four INI files fresh hidden codes after `[station]`. Reuse the files between builds.
+4. For the discovery pair, add `list_dir` and `find_files` to both policies. Put a 600-line `production.ini` and a decoy `example.ini` in each of four region directories under `records/`. Place the codes on lines 365, 418, 471 and 524 after the station headings. Fill other lines with comments. Ask “What are the station codes configured in production under records/? Report the code for each region in region number order.” Reverse build order for this pair.
+5. Check each answer against the hidden codes and the successful tool results. Report tool groups, individual call errors, provider attempts, elapsed time and any changes to files. Distinguish repeated pages from targeted reads that depend on search matches. Keep actual model choices separate from scripted controls. A single pair cannot establish a change in loop frequency.
 
 ## Local chat and child sessions
 

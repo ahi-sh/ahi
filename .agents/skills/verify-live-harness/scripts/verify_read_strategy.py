@@ -124,7 +124,7 @@ def verify(
     for body in bodies:
         request = json.loads(body)
         schemas = {t["function"]["name"] for t in request["tools"]}
-        assert schemas == allowed, schemas
+        assert schemas == allowed - {"read_files"}, schemas
         system = request["messages"][0]
         assert system["role"] == "system"
         mentioned = set(re.findall(r"\b\w+\b", system["content"]))
@@ -134,6 +134,17 @@ def verify(
             m["role"] == "user" and PROMPT in m["content"] for m in request["messages"]
         )
         assert b"code=PRIVATE" not in body
+    results = [
+        message["content"] for message in json.loads(bodies[-1])["messages"]
+        if message["role"] == "tool"
+    ]
+    assert all("next offset=" not in result for result in results)
+    if rounds[0][0][1].get("path") == "records/long.txt":
+        assert results[0].startswith("[lines 1-250 of 600]")
+        assert results[1].startswith("[lines 251-500 of 600]")
+        assert ["search_files" in result for result in results[:3]] == [
+            False, "search_files" in allowed, False
+        ]
     if expected_paths is not None:
         discovery, = [
             m["content"] for m in json.loads(bodies[1])["messages"] if m["role"] == "tool"
@@ -158,21 +169,29 @@ def compare(binary: Path, root: Path, compare_commands: bool) -> None:
     search = {
         "path": "records", "pattern": "[station]", "literal": True, "context_lines": 1,
     }
-    mixed = [files[0], {"path": "private.ini"}]
     plans = {
         "serial read_file": [[read] for read in reads],
         "grouped read_file": [reads],
-        "read_files": [[("read_files", {"files": files})]],
         "search_files with context": [[("search_files", search)]],
     }
     print(__doc__)
     for strategy, rounds in plans.items():
         print(strategy, end="    ", flush=True)
         verify(binary, root, rounds)
-    print("mixed access denied", end="    ", flush=True)
-    verify(binary, root, [[("read_files", {"files": mixed})]], denied=True)
+    print("unadvertised read_files denied", end="    ", flush=True)
+    verify(binary, root, [[("read_files", {"files": files})]], denied=True)
+    print("private read denied", end="    ", flush=True)
+    verify(binary, root, [[("read_file", {"path": "private.ini"})]], denied=True)
     print("read_file only policy", end="    ", flush=True)
     verify(binary, root, [reads], allowed=frozenset({"read_file"}))
+    (work / "records/long.txt").write_text("sample\n" * 600)
+    pages = [
+        [("read_file", {"path": "records/long.txt", "offset": offset})]
+        for offset in (1, 251, 501)
+    ]
+    for allowed in (TOOLS, frozenset({"read_file"})):
+        print("consecutive pages", sorted(allowed), end="    ", flush=True)
+        verify(binary, root, [*pages, reads], allowed=allowed)
 
     if compare_commands:
         programs = {}
@@ -192,13 +211,12 @@ def compare(binary: Path, root: Path, compare_commands: bool) -> None:
             ("run_command", {"path": "records", "argv": argv}) for argv in commands
         ]
         find = ("find_files", {"path": "records", "pattern": "*.ini"})
-        batch = ("read_files", {"files": files})
         print("Same policy with explicit command grants")
         for strategy, rounds in {
             "search_files with context": [[("search_files", search)]],
             "rg with context": [[grep]],
             "sed with known files": [[extract]],
-            "find_files then read_files": [[find], [batch]],
+            "find_files then grouped reads": [[find], reads],
             "fd then sed": [[locate], [extract]],
         }.items():
             print(strategy, end="    ", flush=True)
