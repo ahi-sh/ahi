@@ -1980,7 +1980,7 @@ rules:
         try:
             session.expect("vendor/model/variant")
             session.send("j\r")
-            session.expect("(openai) vendor/model/variant • medium")
+            session.expect("(openai) vendor/model/variant • default")
             mouse_enable = rb"\x1b\[\?(?:1000|1002|1003|1006|1015)h"
             assert re.search(mouse_enable, session.output), "chat must enable mouse controls by default"
             assert "128k" not in session.screen()  # Context is initially unknown.
@@ -2000,7 +2000,7 @@ rules:
             session.expect("OpenAI credential unavailable: run ahi login")
             assert "128k" not in session.screen()  # Never invent model context/usage.
             rows = session.screen().splitlines()
-            assert rows[-1].endswith("(openai) vendor/model/variant • medium")
+            assert rows[-1].endswith("(openai) vendor/model/variant • default")
             assert rows[-2].startswith("─ / commands ")
             assert f"Plan · {mode_shortcut} to review trust · /mode" in rows[-2]
             assert "↑" not in rows[-1]  # No permanent token-accounting row.
@@ -2057,7 +2057,7 @@ rules:
             session.expect("Catalog · openai")
             session.expect("catalog-only")
             session.send("q")
-            session.expect("(openai) vendor/model/variant • medium")
+            session.expect("(openai) vendor/model/variant • default")
 
             # /models reloads local curation instead of capturing the startup
             # registry. Reference-only IDs must not become picker defaults.
@@ -2072,14 +2072,14 @@ rules:
             session.expect("fresh/from-disk")
             assert "catalog-only" not in session.screen()
             session.send("j\r")
-            session.expect("(openai) fresh/from-disk • medium")
+            session.expect("(openai) fresh/from-disk • default")
             session.expect("merge smoke")  # Transcript survived switching.
             assert len(re.findall(mouse_enable, session.output)) == mouse_enables
             assert (state / "selection").read_text() == "openai/fresh/from-disk\n"
             session.send("/model\r")
             session.expect("Models · Enter use model")
             session.send("q")
-            session.expect("(openai) fresh/from-disk • medium")
+            session.expect("(openai) fresh/from-disk • default")
             assert (state / "selection").read_text() == "openai/fresh/from-disk\n"
             session.send("/models\r")
             session.expect("Models · Enter use model")
@@ -2167,7 +2167,7 @@ rules:
             session.expect("Editor exited")
             session.expect("chosen/from-editor")
             session.send("j\r")
-            session.expect("(openai) chosen/from-editor • medium")
+            session.expect("(openai) chosen/from-editor • default")
             session.send("\x04")
             output = session.finish()
             assert "Selected openai/chosen/from-editor; saved to" in output
@@ -2185,12 +2185,12 @@ rules:
             session.send("e")
             session.expect("line 2")
             session.send("j\r")
-            session.expect("(openai) chosen/from-editor • medium")
+            session.expect("(openai) chosen/from-editor • default")
             session.send("/model\r")
             session.expect("line 2")
             session.expect("chosen/from-editor")
             session.send("q")
-            session.expect("(openai) chosen/from-editor • medium")
+            session.expect("(openai) chosen/from-editor • default")
             session.send("\x04")
             session.finish()
             assert (state / "selection").read_text() == "openai/chosen/from-editor\n"
@@ -2324,7 +2324,7 @@ rules:
             credential_path.chmod(0o600)
             original_credential = credential_path.read_bytes()
             session.send("j\r")
-            session.expect("(openai) second • medium")
+            session.expect("(openai) second • default")
             session.send("retained login transcript\r")
             session.expect("run ahi login to migrate to the current OpenAI flow")
             session.send("/log")
@@ -2347,7 +2347,7 @@ rules:
             session.expect("OpenAI login cancelled")
             session.expect("Catalog · openai")
             session.send("q")
-            session.expect("(openai) second • medium")
+            session.expect("(openai) second • default")
             session.send("/login\r")
             final_parameters = authorization_parameters(session)
             connection = http.client.HTTPConnection("127.0.0.1", 1455, timeout=5)
@@ -2554,7 +2554,7 @@ rules:
             session.expect("[x] served/model")
             session.expect("1 checked")
             session.send("\r")
-            session.expect("(discovered) served/model • medium")
+            session.expect("(discovered) served/model • default")
             session.send("/unknown-command\r")
             session.expect("unknown command /unknown-command")
             assert not any(path.endswith("/chat/completions") for path, _, _ in gateway_requests)
@@ -2609,7 +2609,7 @@ rules:
             session.expect("Models · Enter use model")
             session.send("\r")
             session.expect("gateway workflow confirmed")
-            session.expect("(discovered) served/model • medium")
+            session.expect("(discovered) served/model • default")
             inspect_commands(session, "chat-commands-80x24")
             session.send("\x03verify retained context\r")
             assert response_received.wait(timeout=5)
@@ -2746,6 +2746,12 @@ rules:
                          inputLimits={"maxRequestBytes": 33554432},
                          cost={"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
                          compat=compatibility.copy())
+        model_entries[0]["reasoning"] = True
+        model_entries[0]["compat"]["supportsReasoningEffort"] = True
+        model_entries[0]["reasoningEffort"] = {
+            "default": "high",
+            "levels": {"none": "none", "low": "low", "medium": "high", "high": "high", "max": "max"},
+        }
         provider_catalog = {"api": "openai-completions", "apiKey": "gateway",
                             "baseUrl": inference_url, "models": model_entries}
         supplied_catalog = {"providers": {"home": provider_catalog}}
@@ -2822,6 +2828,7 @@ rules:
             compat={"supportsUsageInStreaming": True},
         )
         local_path.write_text(json.dumps(local_document))
+        (metadata_state / "thinking").write_text("medium\n")
         no_finish_stream = usage_stream.replace(',"finish_reason":"stop"', '')
         gateway_response.update(catalog=supplied_catalog, stream=no_finish_stream)
         gateway_requests.clear()
@@ -2841,7 +2848,7 @@ rules:
             request = gateway_requests[-1][2]
             assert request["max_completion_tokens"] == 128
             assert "max_tokens" not in request
-            assert request["reasoning_effort"] == "medium"
+            assert request["reasoning_effort"] == "high"
             assert request["store"] is False
             assert request["stream_options"] == {"include_usage": True}
             session.send("/")
@@ -2975,7 +2982,7 @@ rules:
             session.send("verify reasoning off\r")
             session.expect("metadata confirmed")
             session.absent("Thinking...")
-            assert "reasoning_effort" not in gateway_requests[-1][2]
+            assert gateway_requests[-1][2]["reasoning_effort"] == "none"
             assert "stream_options" not in gateway_requests[-1][2]
             session.capture("metadata-restart-off")
             metadata_instructions = gateway_requests[-1][2]["messages"][0]
@@ -2983,7 +2990,7 @@ rules:
             expected_request = {
                 "model": "GLM-5.3-Flash-EXL3", "stream": True,
                 "messages": [metadata_instructions, {"role": "user", "content": "容量"}],
-                "max_completion_tokens": 128, "store": False,
+                "max_completion_tokens": 128, "store": False, "reasoning_effort": "none",
             }
             exact_bytes = len(json.dumps(expected_request, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
             session.send("/clear\r")

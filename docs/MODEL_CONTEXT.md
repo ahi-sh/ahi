@@ -84,9 +84,35 @@ The running binary supplies the compiled instructions. Restart the command after
 
 ## Thinking levels and gateway defaults
 
-`ahi exec --thinking` accepts `off`, `minimal`, `low`, `medium` and `high`. The [request builder](../src/agent/backend/protocol/mod.rs) checks the effective model metadata. For [Chat Completions](../src/agent/backend/protocol/chat_completions.rs), a non-off selection sends `reasoning_effort` only if both `reasoning` and `compat.supportsReasoningEffort` are true. Missing flags and false flags both suppress the field. Off also omits the field. The server can apply its own default.
+New sessions use `default` unless a selection has been saved or supplied. A resumed session keeps its recorded selection. Use `/thinking default` to return to the server setting, or pass `--thinking default` on a single execution. The server can enable reasoning by default.
 
-When investigating repeated tool calls, check the outgoing field on every request with a disposable relay. A saved level alone cannot establish that two runs used different effort settings. Even if the endpoint accepts a field, server-side evidence is needed to confirm how it applied the value. Compare repeated runs of one binary on identical inputs and record tool order, repeated calls, answer quality and provider attempts.
+For Chat Completions, a qualified model entry supplies both capability flags and a `reasoningEffort` profile. Here is an example of a recipe with thinking enabled by default.
+
+```json
+{
+  "id": "example-model",
+  "reasoning": true,
+  "compat": {"supportsReasoningEffort": true},
+  "reasoningEffort": {
+    "default": "high",
+    "levels": {"none": "none", "minimal": "low", "low": "low", "medium": "high", "high": "high", "max": "max"}
+  }
+}
+```
+
+| Selection | Chat Completions field for this profile |
+| --- | --- |
+| `default` | Omit `reasoning_effort`. This recipe uses high. |
+| `off` | Send `none`. |
+| `minimal` or `low` | Send `low`. |
+| `medium` or `high` | Send `high`. |
+| `max` | Send `max`. |
+
+The [metadata resolver](../src/harness/metadata.rs) validates every mapping. A canonical value maps to itself. None cannot map to or from an enabled level. The profile replaces an older profile as one unit. Unsupported selections on a qualified profile fail before inference. Inspect a selection with `ahi exec --check --model lab/example-model --thinking off`. This validates the local configuration without testing the server.
+
+For compatibility, an unprofiled model still omits the field for off. Only a profile with explicit `none` support guarantees a disable request. Older models with both flags enabled retain the previous minimal through high behavior. Max requires profile support. Other protocols retain their existing reasoning controls. A previously saved off selection starts sending none when the model gains a qualified profile. Choose default to retain the omission behavior.
+
+Associate a profile with the deployed model ID, launch options, engine revision and chat template. Verify the default with an omitted field. Test each explicit value against the same synthetic message, with tools enabled. Recheck the profile after changing the recipe. For loop investigations, measure the field on every request, rotate level order and compare variation across repetitions. Aliases that resolve to the same setting cannot demonstrate an effort effect.
 
 ## Choosing searches and reads
 

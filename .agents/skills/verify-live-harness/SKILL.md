@@ -77,9 +77,9 @@ For coding-project exercises, derive the question from the workflow and use inve
 
 ## Compare thinking levels
 
-1. Use one binary, one synthetic fixture and fresh state per turn. With a scripted Chat Completions relay, run `ahi exec --thinking` for each selected level. Compare the actual `reasoning_effort` on every outgoing request with the [metadata rules](../../../docs/MODEL_CONTEXT.md#thinking-levels-and-gateway-defaults). Off leaves the server default in effect.
+1. Use one binary, one synthetic fixture and fresh state per turn. With a scripted Chat Completions relay, run `ahi exec --thinking` for each selected level. Compare the actual `reasoning_effort` on every outgoing request with the [metadata rules](../../../docs/MODEL_CONTEXT.md#thinking-levels-and-gateway-defaults). Default must omit the field. Profiled off must send `none` when advertised. Legacy off omits it. Confirm the canonical wire value for each alias.
 2. For a catalog check, obtain permission for metadata reads. Preserve both the advertised model flags and provider defaults. Treat an unlisted model as unknown. Record only the flags and the observed field values. Keep responses scripted.
-3. Stop before inference if different selections produce identical effort fields. Exercise overrides only in disposable metadata. Obtain explicit permission for any live override, model IDs and exact turn count. Multiply models, tasks, levels and repetitions. Keep the build fixed and rotate the level order.
+3. Stop before inference if selected levels resolve to the same effective effort, including the advertised default. Exercise overrides only in disposable metadata. Obtain explicit permission for any live override, model IDs and exact turn count. Multiply models, tasks, levels and repetitions. Keep the build fixed and rotate the level order.
 4. Compare variation in grouped tool names within each level before comparing levels. Check exact repeats, rounds after coverage and strict answer scores separately. On rejection, keep sanitized partial results and stop. Do not infer server behavior from an HTTP success alone.
 
 ## Local chat and child sessions
