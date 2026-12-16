@@ -2850,10 +2850,11 @@ rules:
             session.send("\x1b")
             session.absent("Commands ·")
             session.send("\x03verify assistant replay\r")
-            session.absent("Thinking...")
-            deadline = time.monotonic() + 5
-            while len(gateway_requests) < 2 and time.monotonic() < deadline:
+            deadline = time.monotonic() + 10
+            while session.screen().count("done in ") < 2 and time.monotonic() < deadline:
                 session.read()
+            assert session.screen().count("done in ") == 2, session.screen()
+            assert len(gateway_requests) == 2
             assert gateway_requests[-1][2]["messages"][2]["reasoning_content"] == ""
 
             def reload_metadata() -> None:
@@ -3064,7 +3065,7 @@ rules:
             session.send("verify tool approval\r")
             session.expect("Tool approval · 1 call")
             session.expect("› 1. read_file src/lib.rs")
-            session.expect("y once · n deny")
+            session.expect("y once · s session under src/ · n deny")
             session.capture("tool-approval-prompt")
             assert [tool["function"]["name"] for tool in gateway_requests[-1][2]["tools"]] == ["read_file"]
             assert len(gateway_requests) == 1
