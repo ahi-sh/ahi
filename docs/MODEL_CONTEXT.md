@@ -88,6 +88,8 @@ One tool round starts with a provider response containing one or more calls. Aft
 
 The [built-in guidance](../src/system_prompt.rs) uses the tool names in the current request. For an investigation, start with `search_files` when available. Use a glob to narrow the search to the relevant files. Request independent lookups in one response. Start another round when the next lookup needs the previous result. Stop when the evidence answers the question.
 
+After each round, the model should compare the evidence with every part of the request. For example, if the user asks for the values in four named files and a search returns all four with their paths, answer immediately. If one path is missing or two active definitions disagree, inspect that gap. A request to change code or verify behavior still requires the requested work. This is guidance. The runtime does not infer completeness or prevent follow-up calls.
+
 | Evidence needed | Native tool and example arguments | Comparable command |
 | --- | --- | --- |
 | Matching text and nearby lines | `search_files` `{"pattern":"parse_config\|load_config","glob":"*.rs","context_lines":2}` | `rg -C2 -g '*.rs' 'parse_config\|load_config'` |
@@ -119,6 +121,8 @@ ahi session show "$session_id" --json |
 ```
 
 Four names in one array indicate one group. Four separate arrays indicate four groups. Check whether a later lookup needed an earlier result before treating a sequence as waste. Retries can also add provider attempts.
+
+To evaluate stopping behavior, identify the first tool round that supplied all requested values. Count further tool rounds separately from the final answer. In one eight-turn comparison on the station-code tasks, the stronger guidance left all answers correct. GLM finished discovery in one tool round, while DeepSeek retrieved all four codes in its first discovery round and still made five more rounds. This single comparison did not establish a reliable improvement.
 
 ### Compare plans offline
 

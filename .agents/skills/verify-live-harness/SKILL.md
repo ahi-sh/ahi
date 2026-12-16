@@ -69,6 +69,8 @@ For a context comparison, keep the tool's zero-line default fixed. Record the re
 
 For multiple models, use the same synthetic files across models. Each additional model requires its own authorized four turns. Check the served model list and record whether catalog metadata was available. Keep gateway addresses, credentials, session IDs, raw transcripts and file contents out of shared results.
 
+For coding-project exercises, derive the question from the workflow and use invented code, fixtures and identifiers. Keep the answer key outside the model workspace. Verify it by running the synthetic programs independently. Then exercise the read-only harness with a scripted provider. A passing scripted run demonstrates that the tool results contain the required fields. It does not evaluate the model's interpretation. Budget two live turns per project question per model for a paired comparison. Record rounds after the first complete evidence separately from rounds needed to obtain missing fields.
+
 ## Local chat and child sessions
 
 Use disposable POSIX terminals, loopback listeners and the checkout binary after changes to admission, cancellation, history or delegation. Run from the repository root.
