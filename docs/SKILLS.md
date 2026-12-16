@@ -4,6 +4,20 @@ Skills are bounded instructions and supporting text, not permission grants.
 Chat and `ahi exec` (including `--headless`) use the same local runtime for
 discovery and loading.
 
+## Compare harness changes
+
+Use [hill-climb-harness](../.agents/skills/hill-climb-harness/SKILL.md) to
+evaluate a prompt, tool or request change. Select the skill in the session
+that plans and grades the experiment. Keep it out of the measured sessions
+so its instructions do not affect the result.
+
+For example, ask whether search context reduces follow-up reads without
+losing evidence. The [offline retrieval check](MODEL_CONTEXT.md#compare-plans-offline)
+measures the cost of scripted tool sequences. It cannot tell which sequence a
+model would choose. To measure that behavior, compare repeated, authorized
+turns with the same task and effective settings. Keep clean client startup
+results separate from matched comparisons.
+
 ## Discovery and metadata
 
 ahi discovers `<worktree>/.agents/skills/<name>/SKILL.md` and
