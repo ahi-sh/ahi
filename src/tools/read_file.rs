@@ -55,6 +55,38 @@ pub(super) struct RawBatchReadItem {
     pub(super) slices: Option<Vec<RawReadSlice>>,
 }
 
+/// Skip complete unrequested lines in blocks. End each block at a newline so
+/// UTF-8 validation never sees half a character. Leave long lines and the
+/// unterminated final line to the ordinary line reader.
+fn skip_lines(
+    reader: &mut impl BufRead,
+    line_number: &mut usize,
+    before: usize,
+) -> Result<(), &'static str> {
+    while *line_number + 1 < before {
+        let buf = reader.fill_buf().map_err(|_| "cannot read file")?;
+        let Some(last) = memchr::memrchr(b'\n', buf) else {
+            break;
+        };
+        let available = memchr::memchr_iter(b'\n', &buf[..=last]).count();
+        let remaining = before - 1 - *line_number;
+        let end = if available <= remaining {
+            last
+        } else {
+            memchr::memchr_iter(b'\n', buf)
+                .nth(remaining - 1)
+                .expect("counted newline")
+        };
+        let block = &buf[..=end];
+        if memchr::memchr(0, block).is_some() || std::str::from_utf8(block).is_err() {
+            return Err("file is not UTF-8 text");
+        }
+        *line_number += available.min(remaining);
+        reader.consume(end + 1);
+    }
+    Ok(())
+}
+
 /// `offset` is a 1-based first line; `limit` a number of lines, clamped to
 /// `MAX_LIMIT` and defaulting to `DEFAULT_LIMIT`. Returns the page and the
 /// number of file lines it holds.
@@ -89,6 +121,12 @@ pub(super) fn read_page(
     let mut body_bytes = 0usize;
     let mut stopped_by_cap = false;
     loop {
+        let next = if stopped_by_cap || line_number >= first.saturating_add(wanted - 1) {
+            usize::MAX
+        } else {
+            first
+        };
+        skip_lines(&mut reader, &mut line_number, next)?;
         raw.clear();
         let read = reader
             .read_until(b'\n', &mut raw)
@@ -207,6 +245,13 @@ pub(super) fn run_slices(
     // Allow generous headroom over MAX_BYTES while buffering needed lines.
     const MAX_KEPT_BYTES: usize = MAX_BYTES * 4;
     loop {
+        let next = windows
+            .iter()
+            .filter(|&&(_, last)| last > line_number)
+            .map(|&(first, _)| first)
+            .min()
+            .unwrap_or(usize::MAX);
+        skip_lines(&mut reader, &mut line_number, next)?;
         raw.clear();
         let read = reader
             .read_until(b'\n', &mut raw)
@@ -357,4 +402,69 @@ pub(super) fn run_batch(
     }
 
     Ok((out, total_lines))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pages_and_unsorted_slices_count_lines_across_buffer_edges() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = Workspace::open(
+            dir.path(),
+            &crate::directories::Directories::single_root(dir.path().join("state")),
+        )
+        .unwrap();
+        let path = dir.path().join("rows");
+        let text = format!(
+            "{}😀\r\nsecond\r\n{}last",
+            "a".repeat(65535),
+            "x\n".repeat(70000)
+        );
+        std::fs::write(&path, text).unwrap();
+        assert_eq!(
+            run(&workspace, "rows", Some(2), Some(1)).unwrap(),
+            ("[lines 2-2 of 70003]\n2 | second\n".into(), 1)
+        );
+        let slices = [70003, 2, 2].map(|offset| ReadSlice {
+            offset,
+            limit: Some(1),
+        });
+        assert_eq!(run_slices(&workspace, "rows", &slices, MAX_BYTES).unwrap(),
+            ("[lines 70003-70003 of 70003]\n70003 | last\n\n[lines 2-2 of 70003]\n2 | second\n\n[lines 2-2 of 70003]\n2 | second\n".into(), 3));
+        assert_eq!(
+            run(&workspace, "rows", Some(70004), None),
+            Err("offset is past the end of the file")
+        );
+    }
+
+    #[test]
+    fn skipped_data_still_rejects_nul_and_invalid_utf8() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = Workspace::open(
+            dir.path(),
+            &crate::directories::Directories::single_root(dir.path().join("state")),
+        )
+        .unwrap();
+        let slices = [ReadSlice {
+            offset: 2,
+            limit: Some(1),
+        }];
+        for invalid in [0, 0xff] {
+            for index in [0, 4, 6] {
+                let mut data = *b"a\nb\nc\nd";
+                data[index] = invalid;
+                std::fs::write(dir.path().join("rows"), data).unwrap();
+                assert_eq!(
+                    run(&workspace, "rows", Some(2), Some(1)),
+                    Err("file is not UTF-8 text")
+                );
+                assert_eq!(
+                    run_slices(&workspace, "rows", &slices, MAX_BYTES),
+                    Err("file is not UTF-8 text")
+                );
+            }
+        }
+    }
 }

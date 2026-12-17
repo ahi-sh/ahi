@@ -1,6 +1,6 @@
 //! Where ahi keeps its own files, following the XDG Base Directory
 //! Specification. Configuration (`models.json`), private data (credentials),
-//! session state (`selection`, `thinking`, `audit.log`), and caches
+//! session state (`selection`, `thinking.json`, `audit.log`), and caches
 //! (catalogs, content-addressed objects) each get their own base with an
 //! `ahi` child. An explicit `--state-dir` or `AHI_STATE_DIR` is a deliberate
 //! single-root layout for portable or sandboxed setups and is never chosen
@@ -17,7 +17,7 @@ pub struct Directories {
     pub config: PathBuf,
     /// `credentials/` and `openai-device-id`.
     pub data: PathBuf,
-    /// `selection`, `thinking`, and `audit.log`.
+    /// `selection`, `thinking.json`, and `audit.log`.
     pub state: PathBuf,
     /// `catalogs/` and `objects/`.
     pub cache: PathBuf,
@@ -184,6 +184,7 @@ pub fn exposed_paths(dirs: &Directories) -> Vec<PathBuf> {
         dirs.state.join("audit.log"),
         dirs.state.join("selection"),
         dirs.state.join("thinking"),
+        dirs.state.join("thinking.json"),
     ];
     let mut seen = std::collections::HashSet::with_capacity(candidates.len());
     candidates

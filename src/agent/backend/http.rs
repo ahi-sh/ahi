@@ -46,6 +46,8 @@ pub(crate) struct HttpBackend {
     workspace: Option<PathBuf>,
     /// An explicit policy file (`ahi tui --tools`) used instead of the
     /// workspace's `ahi.tools.yaml`.
+    reads: Vec<String>,
+    task: Option<String>,
     actions: Option<PathBuf>,
     /// Named in every audit line a tool round appends.
     caller: Caller,
@@ -72,6 +74,8 @@ impl HttpBackend {
             state,
             recorded,
             workspace: None,
+            reads: Vec::new(),
+            task: None,
             actions: None,
             caller: Caller::default(),
             deadline: None,
@@ -91,6 +95,12 @@ impl HttpBackend {
     #[cfg(test)]
     pub(crate) fn with_read_poll(mut self, read_poll: Duration) -> Self {
         self.read_poll = read_poll;
+        self
+    }
+
+    pub(super) fn with_task(mut self, task: Option<String>, reads: Vec<String>) -> Self {
+        self.reads = reads;
+        self.task = task;
         self
     }
 
@@ -200,6 +210,8 @@ impl CompletionBackend for HttpBackend {
                 .new_agent()
         });
         self.cancel = Arc::clone(&cancel);
+        let reads = self.reads.clone();
+        let task = self.task.clone();
         let caller = self.caller.clone();
         let deadline = self.deadline;
         let frozen = self.frozen.clone();
@@ -214,6 +226,8 @@ impl CompletionBackend for HttpBackend {
                     recorded,
                     frozen,
                     mode: request.mode.clone(),
+                    reads,
+                    task,
                     caller,
                     scratch,
                     local_delegator,
@@ -301,13 +315,13 @@ fn complete(
         protocol::emit(sender, ResponseEvent::ContextWindow(window.get()))?;
     }
     turn.run(
-        &request.selection.gateway,
+        &request.selection,
         connection.destination(),
         request.skills,
         request.messages,
         sender,
         |input| {
-            let context = RequestContext::new(
+            let mut context = RequestContext::new(
                 &request.selection.model,
                 request.thinking,
                 metadata,
@@ -316,6 +330,7 @@ fn complete(
                 connection.browser_token(),
             )
             .with_instructions(input.instructions);
+            context.sampling = input.sampling;
             let body = match protocol::request_body(connection.protocol, &context) {
                 Err(error) if error.kind() == ErrorKind::Limit => {
                     return Ok(Generation::RequestTooLarge(error));

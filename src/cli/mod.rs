@@ -216,6 +216,12 @@ struct ExecArgs {
     /// Gateway and model as gateway/model-id, curated in models.json.
     #[arg(long, value_name = "GATEWAY/MODEL")]
     model: String,
+    /// Select an operator-defined task binding from profiles.json.
+    #[arg(long, value_name = "LABEL")]
+    task: Option<String>,
+    /// Request a read_file first page before inference (repeatable, up to 16).
+    #[arg(long = "read", value_name = "PATH")]
+    reads: Vec<String>,
     /// The prompt text.
     #[arg(short = 'p', long = "prompt", value_name = "TEXT")]
     prompt: Option<String>,
@@ -252,7 +258,7 @@ struct ExecArgs {
     /// What stdout carries: the answer, or the whole result document.
     #[arg(long, default_value = "text", value_name = "FORMAT", value_parser = ["text", "json"])]
     format: String,
-    /// Reasoning effort. Default uses the server setting. Off requests none when supported.
+    /// Override the session or saved model preference. Default uses the server setting. Off requests none when supported.
     #[arg(long, value_name = "LEVEL", value_parser = ["default", "off", "minimal", "low", "medium", "high", "max"])]
     thinking: Option<String>,
     /// Validate the arguments, files, model, and credential, then exit without a turn.
@@ -760,6 +766,8 @@ fn exec(cli: &Cli, args: &ExecArgs) -> ExitCode {
     };
     let options = crate::exec::Options {
         model: args.model.clone(),
+        task: args.task.clone(),
+        reads: args.reads.clone(),
         prompt: args.prompt.clone(),
         prompt_file: args.prompt_file.clone(),
         skills: args.skills.clone(),

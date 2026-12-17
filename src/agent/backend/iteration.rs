@@ -28,6 +28,7 @@ pub(super) struct Turn<'a> {
 pub(super) struct ModelInput<'a> {
     pub messages: &'a [ChatMessage],
     pub schemas: Option<&'a [ToolSchema]>,
+    pub sampling: Option<&'a super::profile::Sampling>,
     pub instructions: &'a str,
 }
 
@@ -48,7 +49,7 @@ pub(super) fn cancelled(cancel: &AtomicBool) -> Result<()> {
 impl Turn<'_> {
     pub fn run(
         self,
-        gateway: &str,
+        selection: &super::Selection,
         destination: &str,
         skills: Vec<String>,
         mut messages: Vec<ChatMessage>,
@@ -71,10 +72,18 @@ impl Turn<'_> {
         let deadline = self.context.deadline;
         let mode = self.context.mode.clone();
         let cancel = Arc::clone(&self.context.cancel);
+        let profile = super::profile::Profile::load(
+            &self.state.config,
+            selection,
+            self.context.caller.origin,
+            mode.label(),
+            self.context.task.as_deref(),
+        )?;
+        let preload_reads = !self.context.reads.is_empty();
         let mut tools = ToolRuntime::load(
             &paths,
             self.state,
-            gateway,
+            &selection.gateway,
             destination,
             self.grants,
             self.actions,
@@ -87,9 +96,17 @@ impl Turn<'_> {
             ))?;
             runtime.load_explicit(skills, &mut messages, sender)?;
         }
+        if preload_reads {
+            cancelled(&cancel)?;
+            tools
+                .as_mut()
+                .ok_or_else(|| Error::policy("explicit reads require an active tool policy"))?
+                .load_reads(&mut messages, sender)?;
+        }
         let (schemas, policy_details) = tools.as_ref().map(ToolRuntime::model_capabilities).unzip();
         let names: Vec<_> = schemas.iter().flatten().map(|schema| schema.name).collect();
-        let mut instructions = instruction_files.for_turn(mode.label(), &directory, &names);
+        let mut instructions =
+            instruction_files.for_turn(mode.label(), &directory, &names, &profile.guidance());
         let policy_start = instructions.len();
         instructions.push_str(policy_details.as_deref().unwrap_or_default());
         let mut can_omit_policy = instructions.len() > policy_start;
@@ -105,6 +122,7 @@ impl Turn<'_> {
                 messages: &messages,
                 schemas: schemas.as_deref(),
                 instructions: &instructions,
+                sampling: profile.sampling.as_ref(),
             })?;
             if let Some(length) = advisory.take() {
                 if let Some(content) = retrieval::last_result(&mut messages) {

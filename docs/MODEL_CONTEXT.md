@@ -10,6 +10,7 @@ The request contains the compiled core instructions, a summary of the effective 
 | --- | --- | --- |
 | Core instructions | Compiled in `src/system_prompt.rs` | Define the assistant's general behavior. |
 | Effective capabilities | Generated from the resolved mode policy | Explain available tools and the limits enforced by the runtime. |
+| Prompt and sampling profile | `profiles.json` in the ahi configuration directory | Add optional guidance and sampling settings for a specific selection. |
 | Operator instructions | `~/.agents/AGENTS.md` | Supply personal defaults across workspaces. The home directory belongs to the process executing the turn. |
 | Repository instructions | `AGENTS.md` at the Git worktree root | Supply project guidance. Outside Git, ahi uses `AGENTS.md` in the requested working directory. |
 | Operator skills | `~/.agents/skills/<name>/SKILL.md` | Supply shared skills that are loaded on demand. |
@@ -30,6 +31,41 @@ Both instruction files are optional. Each present file must be a regular UTF-8 f
 The operator file can be a symbolic link, including a dotfiles-managed link. ahi resolves its target before opening it. Repository `AGENTS.md` symbolic links are refused. Opened files are checked again for type and size. macOS and Linux use the existing descriptor-relative, nonblocking, no-follow reader. Windows opens repository files without following the final reparse point.
 
 Built-in file-write tools refuse changes to files named `AGENTS.md`, including case variants and Full Access paths. Commands have their own policy rules and are not a filesystem sandbox.
+
+## Prompt and sampling profiles
+
+Place an optional `profiles.json` next to `models.json`. Use a regular UTF-8 JSON file of at most 64 KiB. Profile text goes to the model. Keep credentials and private data out of it.
+
+```json
+{
+  "version": 1,
+  "profiles": {
+    "investigate": {
+      "harness": "Batch independent file reads.",
+      "model": "Check the decisive calculation before answering.",
+      "task": "Trace each requested field from the selected result.",
+      "sampling": { "temperature": 0.7, "top_p": 0.95, "top_k": 20 }
+    },
+    "review": { "task": "Report concrete regressions with file and line references." }
+  },
+  "bindings": [
+    { "gateway": "lab", "model": "vendor/model", "origin": "exec", "task": "investigation", "profile": "investigate" },
+    { "gateway": "lab", "model": "vendor/model", "origin": "tui", "mode": "Plan", "profile": "review" }
+  ]
+}
+```
+
+Match the gateway, full model ID and caller exactly. Caller values are `exec`, `tui`, `serve` and `delegate`. An optional `mode` matches the displayed mode label, such as `Policy`, `Plan`, `Trusted`, `Full Access` or a named mode. A mode-specific binding replaces the binding without a mode. Without an explicit task, a missing file or unmatched selection adds no instructions or sampling fields. Invalid configuration, duplicate bindings and missing profile references stop the turn before inference.
+
+Use `ahi exec --model lab/vendor/model --task investigation --check` to validate this example offline. For a live turn, replace `--check` with the prompt options. The optional `task` in an exec binding is a case-sensitive label of 1 to 64 ASCII letters, digits, dots, underscores or hyphens. The profile's `task` field contains the guidance text. A label must match the binding for this model, gateway and mode. If no binding matches an explicit label, the turn fails before inference. Without `--task`, only bindings without a label can match.
+
+A labeled turn records `requested_task` in the result. Repeat the same label when retrying a run ID. Each new turn requires its own selection. Child sessions do not inherit the label.
+
+Each turn loads one profile for all tool rounds. The optional harness, model and task text appears in that order after built-in guidance and before operator and repository instructions. Select the task through a binding. Prompt content cannot select a profile or grant permissions. To disable a profile, remove its binding before the next turn.
+
+Use sampling only with Chat Completions providers that accept the selected fields. The permitted ranges are 0 through 2 for temperature, greater than 0 through 1 for top-p, and integers 1 through 256 for top-k. Omit any field to leave it to the provider. Omit the sampling object for other protocols. Profiles leave `--thinking`, token budgets and policy checks unchanged.
+
+Run `ahi exec --check --model lab/vendor/model` to check the local configuration for the exec caller without sending a request. This cannot confirm which sampling fields the server supports.
 
 ## Mode and policy remain the authority
 
@@ -84,7 +120,20 @@ The running binary supplies the compiled instructions. Restart the command after
 
 ## Thinking levels and gateway defaults
 
-New sessions use `default` unless a selection has been saved or supplied. A resumed session keeps its recorded selection. Use `/thinking default` to return to the server setting, or pass `--thinking default` on a single execution. The server can enable reasoning by default.
+Select a model in chat and type `/thinking low` to save low for that gateway and model. Switch to another model and choose its level independently. Type `/thinking` to see the current setting. Use `/thinking default` to follow the server setting. A server can enable reasoning by default.
+
+Fresh chat and `ahi exec` sessions use the [local preference](../src/agent/thinking.rs) for the selected model. Switching models in chat loads the destination model's preference. A resumed session keeps its recorded level. An explicit `--thinking` overrides either setting for one execution. For example, `ahi exec --model lab/example-model --thinking default -p "Summarize the project"` follows the server for that turn and preserves the saved preference.
+
+The selector writes `thinking.json` in the state directory. Keys include the gateway and the entire model ID. The following example selects low on one gateway and off on another.
+
+```json
+{
+  "lab/example-model": "low",
+  "other/example-model": "off"
+}
+```
+
+Missing keys use `default`. Until the first per-model save, chat still reads the older `thinking` file. Exec ignores that legacy file. An unreadable preference file or unsupported saved level produces a notice and uses `default` for the new session. Repair malformed JSON before saving. If a save reports an existing `thinking.json.tmp`, check for an active writer and inspect the temporary file before moving it aside.
 
 For Chat Completions, a qualified model entry supplies both capability flags and a `reasoningEffort` profile. Here is an example of a recipe with thinking enabled by default.
 
@@ -110,7 +159,7 @@ For Chat Completions, a qualified model entry supplies both capability flags and
 
 For this profile, **Shift+Tab** and **Ctrl+T** cycle through `default (high)`, `off`, `low`, `high` and `max`. Type `/thinking ` with a trailing space to see the same choices. Default stays separate because an omitted field follows the server after a recipe change. An explicit high selection continues to request high.
 
-The [chat selector](../src/chat/thinking.rs) accepts typed aliases. For example, `/thinking medium` displays `medium (high)`. The next cycle moves to max. An unsupported command leaves the saved preference intact. If a saved choice is unavailable after a model switch, select `/thinking default` or a supported level. Reopen `/model` and select the model again to refresh the displayed profile after a local configuration change.
+The [chat selector](../src/chat/thinking.rs) accepts typed aliases. For example, `/thinking medium` displays `medium (high)`. The next cycle moves to max. An unsupported command leaves the saved preference intact. Reopen `/model` and select the model again to refresh the displayed profile after a local configuration change. If the current session's level is unavailable, choose `/thinking default` or a supported level.
 
 When comparing clients, distinguish startup preferences from provider defaults. [Pi's model configuration](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/models-configuration.md) uses `thinkingLevelMap`. Pi's off key needs the value `none` to disable thinking on this recipe. A clean Pi profile can start at medium and send high through the alias. Compare the fields sent on each request before interpreting differences in latency or tool use.
 
@@ -200,6 +249,8 @@ Four `ahi exec` turns compared commit `7982118` with the search guidance and rem
 All four answers contained the correct codes in order. Neither build paged through files in this run. The revised build used search in the first round of both tasks. An earlier run of the same baseline paged through all four production files. Elapsed times include the local relay and gateway. One observation per task and build cannot establish a change in loop frequency or typical latency.
 
 ## Verification and troubleshooting
+
+Run `just eval-offline /absolute/path/to/saved/ahi` with a baseline binary that sends the core prompt. This compares both binaries with profiles disabled. The loopback fixture requires identical system messages on corresponding rounds. Use a separate baseline executable outside the development build directory.
 
 Build the checkout binary and run the maintained local fixture:
 

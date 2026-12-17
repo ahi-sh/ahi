@@ -783,6 +783,7 @@ mod tests {
         let schemas =
             crate::tools::schemas(&["read_file".to_string()], &[], &Default::default(), false);
         let context = RequestContext {
+            sampling: None,
             instructions: crate::system_prompt::CORE,
             model: "claude-x",
             thinking: ThinkingLevel::High,

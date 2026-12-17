@@ -23,6 +23,11 @@ pub(super) fn request(context: &RequestContext<'_>) -> Result<Value> {
         "stream": true,
         "stream_options": {"include_usage": true}
     });
+    if let Some(sampling) = context.sampling {
+        if let Value::Object(fields) = json!(sampling) {
+            body.as_object_mut().expect("request object").extend(fields);
+        }
+    }
     if let Some(tools) = context.tools {
         body["tools"] = Value::Array(tools.iter().map(definition).collect());
     }

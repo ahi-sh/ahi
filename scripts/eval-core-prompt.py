@@ -88,7 +88,7 @@ def json_answer(text):
         return None
 
 
-def run(binary, arm, case, model, endpoint, out, fact, diagnostic):
+def run(binary, arm, case, model, endpoint, out, fact, diagnostic, same_prompt=False):
     capture = out / arm / case
     capture.mkdir(parents=True)
     requests = []
@@ -108,8 +108,13 @@ def run(binary, arm, case, model, endpoint, out, fact, diagnostic):
                 if case == 'merges' and body.get('reasoning_effort') != 'high':
                     raise ValueError('merge fixture requires high reasoning effort')
                 system = [m for m in body['messages'] if m['role'] == 'system']
-                if len(system) != int(arm == 'candidate') or (system and not system[0]['content']):
+                if len(system) != int(same_prompt or arm == 'candidate') or (system and not system[0]['content']):
                     raise ValueError(f'{arm}: wrong binary or unexpected prompt count')
+                if same_prompt and arm == 'candidate':
+                    reference = out / 'baseline' / case / f'{len(requests) + 1}.request.json'
+                    expected = json.loads(reference.read_text())['messages']
+                    if system != [m for m in expected if m['role'] == 'system']:
+                        raise ValueError(f'{case}: default system prompt changed')
                 requests.append(body)
                 n = len(requests)
                 (capture / f'{n}.request.json').write_text(json.dumps(body))
@@ -212,9 +217,13 @@ def main():
         parser.add_argument('--' + flag, type=Path, required=True)
     parser.add_argument('--live-url', help='opt in to paid inference; Chat Completions gateway base, e.g. https://host/v1')
     parser.add_argument('--case', choices=QUESTIONS, help='run just this workflow pair')
+    parser.add_argument('--same-prompt', action='store_true',
+                        help='Require identical system instructions from both builds on scripted loopback')
     parser.add_argument('--model', help='explicit served model ID (required for live)')
     args = parser.parse_args()
     endpoint = urlsplit(args.live_url) if args.live_url else None
+    if args.same_prompt and endpoint:
+        parser.error('--same-prompt requires scripted loopback')
     if endpoint and (not args.model or endpoint.scheme not in ('http', 'https') or not endpoint.hostname or
                      endpoint.username or endpoint.password or endpoint.query or endpoint.fragment):
         parser.error('--live-url requires an HTTP(S) base URL without credentials/query/fragment and --model')
@@ -228,7 +237,7 @@ def main():
         controls = []
         for arm in ('baseline', 'candidate'):
             passed, control = run(getattr(args, arm).resolve(), arm, case, args.model or 'fixture', endpoint,
-                                  args.out, fact, diagnostic)
+                                  args.out, fact, diagnostic, args.same_prompt)
             good &= passed
             controls.append(control)
         if controls[0] != controls[1]:

@@ -71,6 +71,21 @@ For a fixed comparison, use `uv run --offline --no-project "$BENCHMARKS/performa
 
 Inspect Pi-only passes before speed. For each model, task and effort use the median of within-block ahi minus Pi times on pairs where both passed. Check extra tool rounds and bytes before attributing a difference to the client. Gateway time includes network and queuing. Compare a single ahi change against the same Pi build with an unchanged plan. Keep scripted and incomplete runs out of performance claims.
 
+## Verify engineering work and output format separately
+
+For implementation tasks, use the benchmark checkout's `ENGINEERING.md`. On macOS with the required toolchains, qualify original and repaired programs, then exercise each client's real edit tools with scripted responses.
+
+```sh
+uv run --offline --no-project "$BENCHMARKS/engineering_verification.py"
+uv run --offline --no-project "$BENCHMARKS/engineering.py" --rehearse \
+  --model "$MODEL" --level high --ahi "$RUN/candidate" --pi "$(command -v pi)" \
+  --out "$RUN/engineering"
+```
+
+Keep acceptance inputs, expected outputs and reference repairs outside the client workspace. Require the independent checks to pass. Stop on failed controls, a scope violation or an unavailable sandbox. A complete comparison across three tasks, four levels, two clients and two blocks requires 48 turns per model. Count elapsed time from client launch through verification. Report attempts, passes, total seconds divided by passes and paired times on joint passes. Zero passes has no time estimate.
+
+For exact-answer tasks, preserve strict grading. Record empty finals, fenced JSON and arrays embedded in prose separately. Check whether a wrapped array matches the entire key. Keep invalid responses failed. Read the benchmark checkout's `DIAGNOSTICS.md` for observable serving metrics. Separate first HTTP byte from first generated token. Keep unsupported counters unknown.
+
 ## Measure decisions
 
 - External discovery and live inference each need explicit authorization. Confirm the endpoint, model IDs, allowed data, turn count and request, token and time budgets. Each continuation can incur another charge. Count warmups and retries. Stop at rehearsal if required limits cannot be enforced. The uv offline option only governs dependency resolution.

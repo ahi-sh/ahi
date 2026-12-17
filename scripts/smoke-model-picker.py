@@ -2800,7 +2800,9 @@ rules:
                 session.expect(f"• {level}")
             session.send("/thinking minimal\r")
             session.expect("model does not advertise thinking level minimal")
-            assert (metadata_state / "thinking").read_text().strip() == "default"
+            preference_path = metadata_state / "thinking.json"
+            model_key = "home/" + model_entries[0]["id"]
+            assert json.loads(preference_path.read_text()) == {model_key: "default"}
             session.send("verify supplied metadata\r")
             session.expect("metadata confirmed")
             session.expect("0.1% / 1M")
@@ -2817,8 +2819,52 @@ rules:
                 assert stored == {field: value for field, value in model.items() if field != "id"}
             assert json.loads((metadata_state / "models.json").read_text())["providers"]["home"]["baseUrl"] == inference_url
             session.capture("metadata-context-meter")
+            session.send("/thinking medium\r")
+            session.expect("• medium (high)")
+            session.send("/model\r")
+            session.expect("Models · Enter use model")
+            session.send("c")
+            session.expect("Catalog · home")
+            session.send("j \r")
+            session.expect("(home) " + model_entries[1]["id"])
+            session.expect("• default")
+            session.send("/thinking low\r")
+            session.expect("• low")
+            session.send("/catalog\r")
+            session.expect("Catalog · home")
+            session.send("j ")
+            session.expect("1 checked")
+            session.send("k\r")
+            session.expect("• medium (high)")
+            assert json.loads(preference_path.read_text()) == {
+                model_key: "medium", "home/" + model_entries[1]["id"]: "low",
+            }
             session.send("/quit\r")
             session.finish()
+
+            def verify_exec_effort(expected: str | None, *arguments: str) -> str:
+                before = len(gateway_requests)
+                completed = subprocess.run(
+                    [binary, "--state-dir", metadata_state, "exec", "--model", model_key,
+                     "--format", "json", "-p", "verify preference", *arguments],
+                    cwd=metadata_state, env={"HOME": str(metadata_state / "home"), "PATH": "/nonexistent"},
+                    capture_output=True, text=True, timeout=10,
+                )
+                assert completed.returncode == 0, completed.stderr
+                assert len(gateway_requests) == before + 1
+                assert gateway_requests[-1][2].get("reasoning_effort") == expected
+                return json.loads(completed.stdout)["session"]
+
+            saved_preferences = preference_path.read_bytes()
+            recorded = verify_exec_effort("high")
+            verify_exec_effort(None, "--thinking", "default")
+            assert preference_path.read_bytes() == saved_preferences
+            preference_path.write_text(json.dumps({model_key: "minimal"}))
+            verify_exec_effort(None)
+            verify_exec_effort("none", "--session", recorded, "--thinking", "off")
+            verify_exec_effort("high", "--session", recorded)
+            assert json.loads(preference_path.read_text()) == {model_key: "minimal"}
+            preference_path.write_bytes(saved_preferences)
         finally:
             session.close()
             server.shutdown()
@@ -2845,7 +2891,6 @@ rules:
             compat={"supportsUsageInStreaming": True},
         )
         local_path.write_text(json.dumps(local_document))
-        (metadata_state / "thinking").write_text("medium\n")
         no_finish_stream = usage_stream.replace(',"finish_reason":"stop"', '')
         gateway_response.update(catalog=supplied_catalog, stream=no_finish_stream)
         gateway_requests.clear()
@@ -2890,7 +2935,8 @@ rules:
                 session.expect("(home) GLM-5.3-Flash-EXL3")
 
             local_provider["models"][0]["compat"]["supportsUsageInStreaming"] = False
-            (metadata_state / "thinking").write_text("off\n")
+            session.send("/thinking off\r")
+            session.expect("• off")
             reload_metadata()
             gateway_response["stream"] = no_finish_stream.replace('data: [DONE]\n\n', '')
             session.send("verify missing terminator\r")

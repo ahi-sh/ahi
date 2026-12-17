@@ -8,6 +8,8 @@ const MAX_CLIENT_LEN: usize = 64;
 pub(crate) struct TurnRequest {
     pub(crate) mode: crate::tool_policy::ExecutionMode,
     pub(crate) prompt: String,
+    pub(crate) reads: Vec<String>,
+    pub(crate) task: Option<String>,
     pub(crate) skills: Vec<String>,
     /// Caller-chosen; generated when absent. Idempotent per session.
     pub(crate) run_id: Option<String>,
@@ -26,6 +28,10 @@ pub(crate) struct TurnRequest {
     /// The front end, for the result and the audit log.
     pub(crate) origin: crate::agent::Origin,
     pub(crate) client: String,
+}
+
+fn same_reads(recorded: &Value, reads: &[String]) -> bool {
+    (recorded.is_null() && reads.is_empty()) || recorded == &json!(reads)
 }
 
 impl TurnRequest {
@@ -78,6 +84,8 @@ impl TurnRequest {
         json!({
             "workdir": workdir.display().to_string(),
             "mode": self.mode,
+            "reads": self.reads,
+            "task": self.task,
             "skills": self.skills,
             "gateway": settings.gateway,
             "model": settings.model,
@@ -107,6 +115,12 @@ impl TurnRequest {
         }
         if recorded["mode"] != json!(self.mode) {
             return Err(conflict("a different execution mode"));
+        }
+        if !same_reads(&recorded["reads"], &self.reads) {
+            return Err(conflict("different explicit reads"));
+        }
+        if recorded["task"] != json!(self.task) {
+            return Err(conflict("a different task label"));
         }
         if recorded["skills"] != json!(self.skills) {
             return Err(conflict("different skill selections"));
@@ -251,6 +265,18 @@ impl Runtime {
                         format!("run_id {run_id} was already used with a different execution mode"),
                     ));
                 }
+                if !same_reads(&found["requested_reads"], &request.reads) {
+                    return Err(RuntimeError::new(
+                        "conflict",
+                        format!("run_id {run_id} was already used with different explicit reads"),
+                    ));
+                }
+                if found["requested_task"] != json!(request.task) {
+                    return Err(RuntimeError::new(
+                        "conflict",
+                        format!("run_id {run_id} was already used with a different task label"),
+                    ));
+                }
                 let recorded_skills = found["requested_skills"]
                     .as_array()
                     .map(Vec::as_slice)
@@ -389,6 +415,8 @@ impl Runtime {
                 origin: request.origin,
                 run_id: Some(run_id.clone()),
             },
+            reads: request.reads.clone(),
+            task: request.task.clone(),
             actions: request.tools.clone(),
             deadline,
             delegator,

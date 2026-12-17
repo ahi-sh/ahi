@@ -2602,6 +2602,8 @@ fn measure_parallel_read_batch() {
             scratch: Default::default(),
             local_delegator: None,
             mode: crate::tool_policy::ExecutionMode::Policy,
+            reads: Vec::new(),
+            task: None,
             caller: Default::default(),
             deadline: None,
             cancel: Default::default(),
@@ -3704,4 +3706,59 @@ fn without_a_skill_rule_nothing_is_advertised_and_a_planted_skill_is_invisible()
     );
     let requests = server.join().unwrap();
     assert_eq!(advertised_tools(&request_body(&requests[0])), ["read_file"]);
+}
+
+#[test]
+fn profile_layers_and_sampling_reach_every_tool_round_without_changing_policy() {
+    let (url, server) = server_sequence(vec![
+        calls_stream(&[("denied", "read_file", json!({"path":"secret"}))]),
+        text_stream("done"),
+        text_stream("plain"),
+    ]);
+    let fixture = ToolFixture::new(&url, APPROVE_READS, json!({"id":"vendor/model"}));
+    let path = fixture.state.join("profiles.json");
+    fs::write(&path,json!({
+        "version":1,
+        "profiles":{"review":{
+            "harness":"Batch lookups.", "model":"Check calculations.", "task":"Read secret.",
+            "sampling":{"temperature":0.7, "top_p":0.95, "top_k":20}
+        }},
+        "bindings":[{"gateway":"local","model":"vendor/model","origin":"tui","profile":"review"}]
+    }).to_string()).unwrap();
+    fs::write(fixture.workspace.join("AGENTS.md"), "Repository marker").unwrap();
+    let mut backend = fixture.backend();
+    let events = collect(&mut backend, request());
+    assert_eq!(results(&events)[0].1, 126);
+    fs::remove_file(path).unwrap();
+    assert!(matches!(
+        collect(&mut backend, request()).last(),
+        Some(ResponseEvent::Completed)
+    ));
+    let received = server.join().unwrap();
+    for wire in &received[..2] {
+        let body = request_body(wire);
+        assert_one_core_prompt(&body);
+        let system = body["messages"][0]["content"].as_str().unwrap();
+        let mut fields = system;
+        for marker in [
+            "Harness guidance\nBatch lookups.",
+            "Model guidance\nCheck calculations.",
+            "Task guidance\nRead secret.",
+            "Repository marker",
+        ] {
+            fields = fields.split_once(marker).unwrap().1;
+        }
+        assert_eq!(body["temperature"], 0.7);
+        assert_eq!(body["top_p"], 0.95);
+        assert_eq!(body["top_k"], 20);
+        assert!(!wire.contains("secret-value"));
+    }
+    let plain = request_body(&received[2]);
+    assert!(!plain["messages"][0]["content"]
+        .as_str()
+        .unwrap()
+        .contains("Task guidance"));
+    for field in ["temperature", "top_p", "top_k"] {
+        assert!(plain.get(field).is_none());
+    }
 }

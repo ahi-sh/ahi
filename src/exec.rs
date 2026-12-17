@@ -84,6 +84,8 @@ pub enum Format {
 pub struct Options {
     /// `gateway/model`.
     pub model: String,
+    pub task: Option<String>,
+    pub reads: Vec<String>,
     pub prompt: Option<String>,
     pub prompt_file: Option<PathBuf>,
     pub skills: Vec<String>,
@@ -127,6 +129,27 @@ fn execute(state: &Directories, options: &Options) -> Outcome<Exit> {
         return Err(usage(format!(
             "timeout is whole seconds, 1 to {MAX_TIMEOUT_SECS}"
         )));
+    }
+    if options
+        .task
+        .as_deref()
+        .is_some_and(|label| !crate::agent::backend::valid_task(label))
+    {
+        return Err(usage(
+            "--task requires 1 to 64 ASCII letters, digits, dots, underscores or hyphens",
+        ));
+    }
+    if options.reads.len() > 16
+        || options.reads.iter().any(|path| {
+            path.is_empty()
+                || path.len() > 4096
+                || Path::new(path).is_absolute()
+                || Path::new(path)
+                    .components()
+                    .any(|part| matches!(part, std::path::Component::ParentDir))
+        })
+    {
+        return Err(usage("--read accepts up to 16 workspace-relative paths of 1 to 4096 bytes without parent traversal"));
     }
     let selection = crate::agent::backend::parse_selection(&options.model);
     if selection.gateway.is_empty() || selection.model.is_empty() {
@@ -209,10 +232,25 @@ fn execute(state: &Directories, options: &Options) -> Outcome<Exit> {
     if let Some(tools) = &options.tools {
         crate::agent::check_actions_file(tools).map_err(|err| (Exit::Policy, err.to_string()))?;
     }
+    let thinking = if options.thinking.is_none() && options.session.is_none() {
+        let (level, notice) = crate::agent::thinking::exec_preference(state, &selection);
+        if let Some(notice) = notice {
+            eprintln!("warning: {notice}");
+        }
+        Some(level.as_str().to_owned())
+    } else {
+        options.thinking.clone()
+    };
     if options.check {
         crate::harness::completion_connection(state, &selection.gateway, &selection.model)
             .and_then(|connection| {
-                connection.check_thinking(options.thinking.as_deref().unwrap_or("default"))
+                crate::agent::backend::check_exec_profile(
+                    &state.config,
+                    &selection,
+                    connection.protocol,
+                    options.task.as_deref(),
+                )?;
+                connection.check_thinking(thinking.as_deref().unwrap_or("default"))
             })
             .map_err(|err| {
                 (
@@ -242,6 +280,8 @@ fn execute(state: &Directories, options: &Options) -> Outcome<Exit> {
     let timeout = Duration::from_secs(seconds);
     let request = TurnRequest {
         mode: Default::default(),
+        task: options.task.clone(),
+        reads: options.reads.clone(),
         skills: options.skills.clone(),
         prompt,
         run_id: options.run_id.clone(),
@@ -249,7 +289,7 @@ fn execute(state: &Directories, options: &Options) -> Outcome<Exit> {
         workdir: Some(workdir.clone()),
         tools: options.tools.clone(),
         timeout: Some(timeout),
-        thinking: options.thinking.clone(),
+        thinking,
         unattended: !attended,
         origin: crate::agent::Origin::Exec,
         client: "ahi exec".to_string(),

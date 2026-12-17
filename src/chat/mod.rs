@@ -594,7 +594,7 @@ impl ChatScreen {
 
     fn load_resumed(state_dir: &Directories, stored: &session::ReadSession) -> Self {
         let settings = stored.settings();
-        let screen = Self::load(
+        let screen = Self::new(
             state_dir,
             &format!("{}/{}", settings.gateway, settings.model),
         );
@@ -680,7 +680,12 @@ impl ChatScreen {
     }
 
     fn load(state_dir: &Directories, selection: &str) -> Self {
-        let (thinking, notice) = thinking::read(state_dir);
+        let mut screen = Self::new(state_dir, selection);
+        screen.load_thinking_preference();
+        screen
+    }
+
+    fn new(state_dir: &Directories, selection: &str) -> Self {
         let mut screen = Self {
             modes: mode::Modes::default(),
             runtime: None,
@@ -693,7 +698,7 @@ impl ChatScreen {
             status: crate::osc7501::Reporter::for_stdout(),
             state_dir: state_dir.clone(),
             selection: parse_selection(selection),
-            thinking,
+            thinking: ThinkingLevel::Default,
             messages: Vec::new(),
             input: InputEditor::new(),
             input_history: Default::default(),
@@ -728,10 +733,18 @@ impl ChatScreen {
         };
         screen.refresh_thinking_choices();
         screen.refresh_location();
-        if let Some(notice) = notice {
-            screen.push_notice(notice);
-        }
         screen
+    }
+
+    fn load_thinking_preference(&mut self) {
+        let (thinking, notice) = self
+            .settings_menu
+            .thinking
+            .preference(&self.state_dir, &self.selection);
+        self.thinking = thinking;
+        if let Some(notice) = notice {
+            self.push_notice(notice);
+        }
     }
 
     /// The startup header, built once for a fresh transcript. Width is not
@@ -893,7 +906,11 @@ impl ChatScreen {
             self.push_alert(format!("Model switch not confirmed: {problem}"));
             return;
         }
+        let previous = self.thinking;
         self.set_selection(chosen);
+        if self.thinking != previous {
+            self.save_thinking(backend);
+        }
     }
 
     fn set_selection(&mut self, selection: &str) {
@@ -925,6 +942,7 @@ impl ChatScreen {
         }
         self.selection = selection;
         self.refresh_thinking_choices();
+        self.load_thinking_preference();
     }
 
     #[cfg(test)]
@@ -1296,9 +1314,7 @@ impl ChatScreen {
                 Ok(ScreenAction::Continue)
             }
             KeyAction::CycleThinkingLevel => {
-                self.thinking = self.settings_menu.thinking.next(self.thinking);
-                thinking::write(&self.state_dir, self.thinking)?;
-                self.save_thinking(backend);
+                self.choose_thinking(self.settings_menu.thinking.next(self.thinking), backend);
                 Ok(ScreenAction::Continue)
             }
             KeyAction::JumpToTop => {
@@ -1879,6 +1895,15 @@ impl ChatScreen {
         self.dismiss_input_menus();
     }
 
+    fn choose_thinking(&mut self, level: ThinkingLevel, backend: &dyn CompletionBackend) {
+        if let Err(error) = thinking::write(&self.state_dir, &self.selection, level) {
+            self.push_alert(error.to_string());
+            return;
+        }
+        self.thinking = level;
+        self.save_thinking(backend);
+    }
+
     fn save_thinking(&mut self, backend: &dyn CompletionBackend) {
         if !self.turn.is_active() {
             if let (Some(runtime), Some(id)) = (&self.runtime, backend.session_id()) {
@@ -2173,9 +2198,7 @@ impl ChatScreen {
                     ));
                     return Ok(ScreenAction::Continue);
                 }
-                self.thinking = level;
-                thinking::write(&self.state_dir, level)?;
-                self.save_thinking(backend);
+                self.choose_thinking(level, backend);
                 Ok(ScreenAction::Continue)
             }
             ParsedCommand::UnknownThinkingLevel { level } => {
@@ -4155,10 +4178,7 @@ mod tests {
             .apply_action(KeyAction::CycleThinkingLevel, &mut backend)
             .unwrap();
         assert_eq!(screen.thinking(), ThinkingLevel::Off);
-        assert_eq!(
-            fs::read_to_string(state.join("thinking")).unwrap().trim(),
-            "off"
-        );
+        assert_eq!(screen_in(&state).thinking(), ThinkingLevel::Off);
         let _ = fs::remove_dir_all(state);
     }
 
@@ -4209,10 +4229,7 @@ mod tests {
             .unwrap();
         assert_eq!(action, ScreenAction::Continue);
         assert_eq!(screen.thinking(), ThinkingLevel::High);
-        assert_eq!(
-            fs::read_to_string(state.join("thinking")).unwrap().trim(),
-            "high"
-        );
+        assert_eq!(screen_in(&state).thinking(), ThinkingLevel::High);
 
         screen.set_input_text("/thinking");
         screen
