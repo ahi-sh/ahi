@@ -321,6 +321,7 @@ impl delegate::LocalDelegator for ChildLauncher {
                 _ => self.parent_mode.clone(),
             },
             prompt: prompt.to_owned(),
+            task: None,
             skills: Vec::new(),
             run_id: Some(child_run.clone()),
             prompt_sha256: None,

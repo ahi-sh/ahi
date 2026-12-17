@@ -130,6 +130,7 @@ impl ChatSession {
         }
         let turn = TurnRequest {
             mode: request.mode,
+            task: None,
             skills: request.skills,
             prompt,
             run_id: None,

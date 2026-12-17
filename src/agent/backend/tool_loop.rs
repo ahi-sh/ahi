@@ -38,6 +38,7 @@ pub(super) struct TurnContext {
     pub(super) scratch: crate::tools::Scratch,
     pub(super) local_delegator: Option<Arc<dyn crate::tools::delegate::LocalDelegator>>,
     pub(super) mode: crate::tool_policy::ExecutionMode,
+    pub(super) task: Option<String>,
     pub(super) caller: Caller,
     /// The turn's deadline: no call starts past it and a command's own
     /// timeout is clamped to what remains. `None` is unbounded.

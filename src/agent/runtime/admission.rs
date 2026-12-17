@@ -8,6 +8,7 @@ const MAX_CLIENT_LEN: usize = 64;
 pub(crate) struct TurnRequest {
     pub(crate) mode: crate::tool_policy::ExecutionMode,
     pub(crate) prompt: String,
+    pub(crate) task: Option<String>,
     pub(crate) skills: Vec<String>,
     /// Caller-chosen; generated when absent. Idempotent per session.
     pub(crate) run_id: Option<String>,
@@ -78,6 +79,7 @@ impl TurnRequest {
         json!({
             "workdir": workdir.display().to_string(),
             "mode": self.mode,
+            "task": self.task,
             "skills": self.skills,
             "gateway": settings.gateway,
             "model": settings.model,
@@ -107,6 +109,9 @@ impl TurnRequest {
         }
         if recorded["mode"] != json!(self.mode) {
             return Err(conflict("a different execution mode"));
+        }
+        if recorded["task"] != json!(self.task) {
+            return Err(conflict("a different task label"));
         }
         if recorded["skills"] != json!(self.skills) {
             return Err(conflict("different skill selections"));
@@ -251,6 +256,12 @@ impl Runtime {
                         format!("run_id {run_id} was already used with a different execution mode"),
                     ));
                 }
+                if found["requested_task"] != json!(request.task) {
+                    return Err(RuntimeError::new(
+                        "conflict",
+                        format!("run_id {run_id} was already used with a different task label"),
+                    ));
+                }
                 let recorded_skills = found["requested_skills"]
                     .as_array()
                     .map(Vec::as_slice)
@@ -389,6 +400,7 @@ impl Runtime {
                 origin: request.origin,
                 run_id: Some(run_id.clone()),
             },
+            task: request.task.clone(),
             actions: request.tools.clone(),
             deadline,
             delegator,

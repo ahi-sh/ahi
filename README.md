@@ -290,6 +290,8 @@ Press **`/`** in **Chat, Models, or Catalog** to open the same **Commands** popu
 
 #### Model instructions
 
+Use an optional [prompt and sampling profile](docs/MODEL_CONTEXT.md#prompt-and-sampling-profiles) to tailor a gateway and model for chat, headless execution or a specific execution mode. Store `profiles.json` next to `models.json`. A missing file or unmatched selection keeps the standard behavior.
+
 Each turn loads optional operator `~/.agents/AGENTS.md` and repository-root `AGENTS.md` instructions. The model also receives a summary of its selected mode, available tools, command prefixes, and path restrictions, generated from the effective policy. Repository guidance overrides operator defaults for project matters; permission checks remain enforced by the mode and policy. Instructions stay fixed through a turn and refresh on the next one. See [Model instructions and capabilities](docs/MODEL_CONTEXT.md) for precedence, file limits, service behavior, and verification.
 
 #### Skill completion
@@ -579,7 +581,7 @@ ahi keeps its own files in the XDG base directories, each with an `ahi` child:
 
 | Files | Directory | Default |
 | --- | --- | --- |
-| `models.json`, `padding.toml`, `theme.toml` | `$XDG_CONFIG_HOME/ahi` | `~/.config/ahi` |
+| `models.json`, `profiles.json`, `padding.toml`, `theme.toml` | `$XDG_CONFIG_HOME/ahi` | `~/.config/ahi` |
 | `credentials/openai.json`, `openai-device-id` | `$XDG_DATA_HOME/ahi` | `~/.local/share/ahi` |
 | `selection`, `thinking.json`, legacy `thinking`, `audit.log`, `sessions/` | `$XDG_STATE_HOME/ahi` | `~/.local/state/ahi` |
 | `catalogs/`, `objects/sha256/` | `$XDG_CACHE_HOME/ahi` | `~/.cache/ahi` |

@@ -84,6 +84,7 @@ pub enum Format {
 pub struct Options {
     /// `gateway/model`.
     pub model: String,
+    pub task: Option<String>,
     pub prompt: Option<String>,
     pub prompt_file: Option<PathBuf>,
     pub skills: Vec<String>,
@@ -127,6 +128,15 @@ fn execute(state: &Directories, options: &Options) -> Outcome<Exit> {
         return Err(usage(format!(
             "timeout is whole seconds, 1 to {MAX_TIMEOUT_SECS}"
         )));
+    }
+    if options
+        .task
+        .as_deref()
+        .is_some_and(|label| !crate::agent::backend::valid_task(label))
+    {
+        return Err(usage(
+            "--task requires 1 to 64 ASCII letters, digits, dots, underscores or hyphens",
+        ));
     }
     let selection = crate::agent::backend::parse_selection(&options.model);
     if selection.gateway.is_empty() || selection.model.is_empty() {
@@ -221,6 +231,12 @@ fn execute(state: &Directories, options: &Options) -> Outcome<Exit> {
     if options.check {
         crate::harness::completion_connection(state, &selection.gateway, &selection.model)
             .and_then(|connection| {
+                crate::agent::backend::check_exec_profile(
+                    &state.config,
+                    &selection,
+                    connection.protocol,
+                    options.task.as_deref(),
+                )?;
                 connection.check_thinking(thinking.as_deref().unwrap_or("default"))
             })
             .map_err(|err| {
@@ -251,6 +267,7 @@ fn execute(state: &Directories, options: &Options) -> Outcome<Exit> {
     let timeout = Duration::from_secs(seconds);
     let request = TurnRequest {
         mode: Default::default(),
+        task: options.task.clone(),
         skills: options.skills.clone(),
         prompt,
         run_id: options.run_id.clone(),

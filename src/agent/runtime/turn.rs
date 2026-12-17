@@ -145,6 +145,9 @@ impl Turn {
         for (key, value) in ledger.to_json().as_object().into_iter().flatten() {
             doc[key] = value.clone();
         }
+        if let Some(task) = &self.request.task {
+            doc["requested_task"] = json!(task);
+        }
         if !self.request.skills.is_empty() {
             doc["requested_skills"] = json!(self.request.skills);
         }
@@ -434,6 +437,9 @@ pub(super) fn close_failed(live: &Arc<Mutex<Live>>, session: &str, run_id: &str,
     });
     if let Some(submission) = live.recorder.session().and_then(|s| s.submission(run_id)) {
         doc["prompt_sha256"] = json!(submission.prompt_sha256);
+        if let Some(task) = submission.settings["task"].as_str() {
+            doc["requested_task"] = json!(task);
+        }
         if let Some(skills) = submission.settings["skills"]
             .as_array()
             .filter(|skills| !skills.is_empty())

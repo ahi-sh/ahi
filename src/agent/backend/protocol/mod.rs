@@ -48,6 +48,7 @@ pub(super) struct RequestContext<'a> {
     pub(super) tools: Option<&'a [ToolSchema]>,
     /// A browser-login OpenAI credential: omit fields that endpoint rejects.
     pub(super) browser_token: bool,
+    pub(super) sampling: Option<&'a super::profile::Sampling>,
     pub(super) instructions: &'a str,
 }
 
@@ -67,6 +68,7 @@ impl<'a> RequestContext<'a> {
             messages,
             tools,
             browser_token,
+            sampling: None,
             instructions: crate::system_prompt::CORE,
         }
     }
@@ -95,6 +97,7 @@ impl<'a> RequestContext<'a> {
 
 /// Serialize a request and enforce the byte limits before any network use.
 pub(super) fn request_body(protocol: Protocol, context: &RequestContext<'_>) -> Result<Vec<u8>> {
+    super::profile::check_sampling(context.sampling, protocol)?;
     let value = match protocol {
         Protocol::OpenAiCompletions => chat_completions::request(context)?,
         Protocol::OpenAiResponses => responses::request(context),

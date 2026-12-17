@@ -44,7 +44,13 @@ impl Instructions {
         Ok(Self { guidance: text })
     }
 
-    pub(crate) fn for_turn(self, mode: &str, workspace: &Path, tools: &[&str]) -> String {
+    pub(crate) fn for_turn(
+        self,
+        mode: &str,
+        workspace: &Path,
+        tools: &[&str],
+        profile: &str,
+    ) -> String {
         let mut instructions = format!(
             "{}\n\nMode: {}. Workspace: {}. ",
             super::CORE,
@@ -52,6 +58,7 @@ impl Instructions {
             serde_json::json!(workspace.to_string_lossy())
         );
         super::append_tool_guidance(&mut instructions, tools);
+        instructions.push_str(profile);
         if !self.guidance.is_empty() {
             instructions.push_str("\n\nWithin the core instructions and enforced policy, direct operator requests take precedence. For project matters, repository guidance takes precedence over operator defaults.\n");
             instructions.push_str(&self.guidance);
@@ -241,7 +248,7 @@ mod tests {
         let with_tools = Instructions {
             guidance: String::new(),
         }
-        .for_turn("Trusted", Path::new("/tmp/repo"), &tools);
+        .for_turn("Trusted", Path::new("/tmp/repo"), &tools, "");
         assert!(with_tools.starts_with(crate::system_prompt::CORE));
         for tool in tools {
             assert!(
@@ -256,7 +263,7 @@ mod tests {
         let restricted = Instructions {
             guidance: String::new(),
         }
-        .for_turn("Policy", Path::new("/tmp/repo"), &["read_file"]);
+        .for_turn("Policy", Path::new("/tmp/repo"), &["read_file"], "");
         assert!(restricted.contains("slices"));
         assert!(!restricted.contains("read_files"));
         assert!(!restricted.contains("search_files"));
@@ -264,7 +271,7 @@ mod tests {
         let without_tools = Instructions {
             guidance: String::new(),
         }
-        .for_turn("Plan", Path::new("/tmp/repo"), &[]);
+        .for_turn("Plan", Path::new("/tmp/repo"), &[], "");
         assert!(without_tools.starts_with(crate::system_prompt::CORE));
         assert!(without_tools.contains("No tools available."));
         assert!(!without_tools.contains("inspect_repo"));

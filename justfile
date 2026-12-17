@@ -55,10 +55,10 @@ check-links:
 test-python:
     pytest -q
 
-# run deterministic offline core-prompt eval (no live inference)
-eval-offline:
+# compare a saved baseline executable with the development build on loopback
+eval-offline baseline:
     cargo build --locked --bin ahi
-    python3 scripts/eval-core-prompt.py --candidate target/debug/ahi
+    out="$(mktemp -d)" && echo "Offline results in $out/eval" && python3 scripts/eval-core-prompt.py --same-prompt --baseline {{quote(baseline)}} --candidate target/debug/ahi --out "$out/eval"
 
 # run deterministic offline domain-tool workflow eval (signal, HDL, IP, Plan boundary)
 eval-domain:

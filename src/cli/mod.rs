@@ -216,6 +216,9 @@ struct ExecArgs {
     /// Gateway and model as gateway/model-id, curated in models.json.
     #[arg(long, value_name = "GATEWAY/MODEL")]
     model: String,
+    /// Select an operator-defined task binding from profiles.json.
+    #[arg(long, value_name = "LABEL")]
+    task: Option<String>,
     /// The prompt text.
     #[arg(short = 'p', long = "prompt", value_name = "TEXT")]
     prompt: Option<String>,
@@ -760,6 +763,7 @@ fn exec(cli: &Cli, args: &ExecArgs) -> ExitCode {
     };
     let options = crate::exec::Options {
         model: args.model.clone(),
+        task: args.task.clone(),
         prompt: args.prompt.clone(),
         prompt_file: args.prompt_file.clone(),
         skills: args.skills.clone(),
