@@ -219,6 +219,9 @@ struct ExecArgs {
     /// Select an operator-defined task binding from profiles.json.
     #[arg(long, value_name = "LABEL")]
     task: Option<String>,
+    /// Request a read_file first page before inference (repeatable, up to 16).
+    #[arg(long = "read", value_name = "PATH")]
+    reads: Vec<String>,
     /// The prompt text.
     #[arg(short = 'p', long = "prompt", value_name = "TEXT")]
     prompt: Option<String>,
@@ -764,6 +767,7 @@ fn exec(cli: &Cli, args: &ExecArgs) -> ExitCode {
     let options = crate::exec::Options {
         model: args.model.clone(),
         task: args.task.clone(),
+        reads: args.reads.clone(),
         prompt: args.prompt.clone(),
         prompt_file: args.prompt_file.clone(),
         skills: args.skills.clone(),

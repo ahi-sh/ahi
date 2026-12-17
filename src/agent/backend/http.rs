@@ -46,6 +46,7 @@ pub(crate) struct HttpBackend {
     workspace: Option<PathBuf>,
     /// An explicit policy file (`ahi tui --tools`) used instead of the
     /// workspace's `ahi.tools.yaml`.
+    reads: Vec<String>,
     task: Option<String>,
     actions: Option<PathBuf>,
     /// Named in every audit line a tool round appends.
@@ -73,6 +74,7 @@ impl HttpBackend {
             state,
             recorded,
             workspace: None,
+            reads: Vec::new(),
             task: None,
             actions: None,
             caller: Caller::default(),
@@ -96,7 +98,8 @@ impl HttpBackend {
         self
     }
 
-    pub(super) fn with_task(mut self, task: Option<String>) -> Self {
+    pub(super) fn with_task(mut self, task: Option<String>, reads: Vec<String>) -> Self {
+        self.reads = reads;
         self.task = task;
         self
     }
@@ -207,6 +210,7 @@ impl CompletionBackend for HttpBackend {
                 .new_agent()
         });
         self.cancel = Arc::clone(&cancel);
+        let reads = self.reads.clone();
         let task = self.task.clone();
         let caller = self.caller.clone();
         let deadline = self.deadline;
@@ -222,6 +226,7 @@ impl CompletionBackend for HttpBackend {
                     recorded,
                     frozen,
                     mode: request.mode.clone(),
+                    reads,
                     task,
                     caller,
                     scratch,

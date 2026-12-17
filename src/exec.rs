@@ -85,6 +85,7 @@ pub struct Options {
     /// `gateway/model`.
     pub model: String,
     pub task: Option<String>,
+    pub reads: Vec<String>,
     pub prompt: Option<String>,
     pub prompt_file: Option<PathBuf>,
     pub skills: Vec<String>,
@@ -137,6 +138,18 @@ fn execute(state: &Directories, options: &Options) -> Outcome<Exit> {
         return Err(usage(
             "--task requires 1 to 64 ASCII letters, digits, dots, underscores or hyphens",
         ));
+    }
+    if options.reads.len() > 16
+        || options.reads.iter().any(|path| {
+            path.is_empty()
+                || path.len() > 4096
+                || Path::new(path).is_absolute()
+                || Path::new(path)
+                    .components()
+                    .any(|part| matches!(part, std::path::Component::ParentDir))
+        })
+    {
+        return Err(usage("--read accepts up to 16 workspace-relative paths of 1 to 4096 bytes without parent traversal"));
     }
     let selection = crate::agent::backend::parse_selection(&options.model);
     if selection.gateway.is_empty() || selection.model.is_empty() {
@@ -268,6 +281,7 @@ fn execute(state: &Directories, options: &Options) -> Outcome<Exit> {
     let request = TurnRequest {
         mode: Default::default(),
         task: options.task.clone(),
+        reads: options.reads.clone(),
         skills: options.skills.clone(),
         prompt,
         run_id: options.run_id.clone(),

@@ -79,6 +79,7 @@ impl Turn<'_> {
             mode.label(),
             self.context.task.as_deref(),
         )?;
+        let preload_reads = !self.context.reads.is_empty();
         let mut tools = ToolRuntime::load(
             &paths,
             self.state,
@@ -94,6 +95,13 @@ impl Turn<'_> {
                 "explicit skill loading is disabled: no installed skill is approved by the active tool policy"
             ))?;
             runtime.load_explicit(skills, &mut messages, sender)?;
+        }
+        if preload_reads {
+            cancelled(&cancel)?;
+            tools
+                .as_mut()
+                .ok_or_else(|| Error::policy("explicit reads require an active tool policy"))?
+                .load_reads(&mut messages, sender)?;
         }
         let (schemas, policy_details) = tools.as_ref().map(ToolRuntime::model_capabilities).unzip();
         let names: Vec<_> = schemas.iter().flatten().map(|schema| schema.name).collect();

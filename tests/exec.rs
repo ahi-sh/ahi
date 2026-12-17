@@ -1284,3 +1284,58 @@ fn explicit_task_selects_guidance_and_is_part_of_retry_identity() {
     assert!(err(&conflict).contains("different task"));
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn explicit_reads_are_authorized_recorded_and_checked_on_retry() {
+    let (url, gateway) = loopback(vec![stream(STREAM)]);
+    let dir = fixture(&url);
+    fs::write(dir.join("work/src/b.rs"), "fn b() {}\n").unwrap();
+    fs::write(dir.join("work/private.txt"), "hidden-marker").unwrap();
+    let policy = dir.join("ops/read.yaml");
+    fs::write(&policy, "version: 1\ndefault: deny\nrules:\n- {id: src, action: tool_call, match: {tool: read_file, path: src}, effect: approve}\n").unwrap();
+    let args = [
+        "-p",
+        "inspect",
+        "--format",
+        "json",
+        "--tools",
+        policy.to_str().unwrap(),
+    ];
+    let read = |extra: &[&str]| exec(&dir, &[&args[..], extra].concat());
+    assert_eq!(code(&read(&["--read", "../private.txt"])), 2);
+    let denied = read(&["--read", "private.txt"]);
+    assert_ne!(code(&denied), 0);
+    assert!(!out(&denied).contains("hidden-marker"));
+    let files = [
+        "--read", "src/b.rs", "--read", "src/a.rs", "--run-id", "known",
+    ];
+    let result = read(&files);
+    assert_eq!(code(&result), 0, "{}", err(&result));
+    let doc: serde_json::Value = serde_json::from_str(&out(&result)).unwrap();
+    assert_eq!(
+        doc["requested_reads"],
+        serde_json::json!(["src/b.rs", "src/a.rs"])
+    );
+    assert_eq!(doc["tools"]["calls"], 2);
+    assert_eq!(doc["tools"]["rounds"], 1);
+    assert_eq!(doc["effects"], "none");
+    let requests = gateway.join().unwrap();
+    assert!(!requests[0].contains("hidden-marker"));
+    assert!(requests[0].find("fn b()").unwrap() < requests[0].find("fn a()").unwrap());
+    let session = doc["session"].as_str().unwrap();
+    assert_eq!(
+        code(&read(&[&files[..], &["--session", session]].concat())),
+        0
+    );
+    let changed = read(&[
+        "--read",
+        "src/a.rs",
+        "--run-id",
+        "known",
+        "--session",
+        session,
+    ]);
+    assert_eq!(code(&changed), 7, "{}", err(&changed));
+    assert!(err(&changed).contains("different explicit reads"));
+    fs::remove_dir_all(dir).unwrap();
+}

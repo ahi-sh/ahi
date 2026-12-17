@@ -38,6 +38,7 @@ pub(super) struct TurnContext {
     pub(super) scratch: crate::tools::Scratch,
     pub(super) local_delegator: Option<Arc<dyn crate::tools::delegate::LocalDelegator>>,
     pub(super) mode: crate::tool_policy::ExecutionMode,
+    pub(super) reads: Vec<String>,
     pub(super) task: Option<String>,
     pub(super) caller: Caller,
     /// The turn's deadline: no call starts past it and a command's own
@@ -237,6 +238,49 @@ impl ToolRuntime {
                 )]),
             })
             .collect();
+        self.preload(
+            calls,
+            messages,
+            sender,
+            "an explicitly requested skill could not be loaded; no model request was sent",
+        )
+    }
+
+    pub(super) fn load_reads(
+        &mut self,
+        messages: &mut Vec<ChatMessage>,
+        sender: &Sender<ResponseEvent>,
+    ) -> Result<()> {
+        let batch = crate::session::run_id();
+        let calls = self
+            .turn
+            .reads
+            .iter()
+            .enumerate()
+            .map(|(index, path)| ToolCall {
+                id: format!("read_{batch}_{index}"),
+                name: tools::READ_FILE.to_string(),
+                arguments: serde_json::Map::from_iter([(
+                    "path".into(),
+                    serde_json::Value::String(path.clone()),
+                )]),
+            })
+            .collect();
+        self.preload(
+            calls,
+            messages,
+            sender,
+            "an explicit read failed before inference",
+        )
+    }
+
+    fn preload(
+        &mut self,
+        calls: Vec<ToolCall>,
+        messages: &mut Vec<ChatMessage>,
+        sender: &Sender<ResponseEvent>,
+        failure: &'static str,
+    ) -> Result<()> {
         emit(
             sender,
             ResponseEvent::ToolCallsRequested {
@@ -256,9 +300,7 @@ impl ToolRuntime {
             .any(|message| message.role != (TranscriptRole::Tool { exit_code: EXIT_OK }));
         messages.extend(results);
         if failed {
-            return Err(Error::policy(
-                "an explicitly requested skill could not be loaded; no model request was sent",
-            ));
+            return Err(Error::policy(failure));
         }
         Ok(())
     }

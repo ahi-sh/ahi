@@ -130,6 +130,7 @@ impl ChatSession {
         }
         let turn = TurnRequest {
             mode: request.mode,
+            reads: Vec::new(),
             task: None,
             skills: request.skills,
             prompt,

@@ -2602,6 +2602,7 @@ fn measure_parallel_read_batch() {
             scratch: Default::default(),
             local_delegator: None,
             mode: crate::tool_policy::ExecutionMode::Policy,
+            reads: Vec::new(),
             task: None,
             caller: Default::default(),
             deadline: None,

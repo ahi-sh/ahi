@@ -342,6 +342,7 @@ fn a_session_at_its_budget_is_listed_but_takes_no_new_turn() {
             },
             crate::agent::runtime::TurnRequest {
                 mode: Default::default(),
+                reads: Vec::new(),
                 task: None,
                 skills: Vec::new(),
                 prompt: "more".into(),
