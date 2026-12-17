@@ -137,8 +137,21 @@ pub(super) fn collect<O: Send, E: Send>(
     let stderr = child.stderr.take().expect("command stderr is piped");
     let (send, pending) = std::sync::mpsc::channel();
     thread::scope(|scope| {
-        let stdout = scope.spawn(move || read_stdout(stdout, send));
-        let stderr = scope.spawn(move || read_stderr(stderr));
+        // Wake the waiter when both drains finish. A process may close its
+        // pipes early, so only try_wait can confirm that it has exited.
+        let (out_done, drained) = std::sync::mpsc::channel::<()>();
+        let err_done = out_done.clone();
+        let stdout = scope.spawn(move || {
+            let result = read_stdout(stdout, send);
+            drop(out_done);
+            result
+        });
+        let stderr = scope.spawn(move || {
+            let result = read_stderr(stderr);
+            drop(err_done);
+            result
+        });
+        let mut after_eof = None;
         // Coalesce tiny writes. The drain sends only the bounded retained prefix.
         let mut flush = || {
             let bytes: Vec<u8> = pending.try_iter().flatten().collect();
@@ -165,7 +178,18 @@ pub(super) fn collect<O: Send, E: Send>(
                     kill_tree(&mut child);
                     break None;
                 }
-                Ok(None) => thread::sleep(Duration::from_millis(5)),
+                Ok(None) => {
+                    const POLL: Duration = Duration::from_millis(5);
+                    if let Some(delay) = after_eof {
+                        thread::sleep(delay);
+                        after_eof = Some((delay * 2).min(POLL));
+                    } else if matches!(
+                        drained.recv_timeout(POLL),
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+                    ) {
+                        after_eof = Some(Duration::from_micros(50));
+                    }
+                }
                 Err(_) => {
                     kill_tree(&mut child);
                     return Err(RunError::after("cannot wait for the program"));
@@ -392,4 +416,21 @@ pub(crate) fn render(argv: &[String]) -> String {
         return cut;
     }
     out
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn closing_both_pipes_does_not_complete_the_command() {
+    let argv = ["sh", "-c", "exec 1>&- 2>&-; sleep 0.05; exit 7"].map(str::to_owned);
+    let (_, report, _) = run(
+        &argv,
+        Path::new("."),
+        5,
+        &[],
+        None,
+        &AtomicBool::new(false),
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(report.exit_code, Some(7));
 }
