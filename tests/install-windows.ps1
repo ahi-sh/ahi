@@ -24,13 +24,16 @@ $Registry.SetValue('Path', '%USERPROFILE%\ahi-test-path', [Microsoft.Win32.Regis
 $OriginalProcessPath = $env:Path
 $OriginalInstallDir = $env:AHI_INSTALL_DIR
 $OriginalInstallTag = $env:AHI_INSTALL_TAG
+$OriginalPromptDisabled = $env:GH_PROMPT_DISABLED
 $env:AHI_INSTALL_DIR = $Destination
 $env:AHI_INSTALL_TAG = "v$Version"
 $RejectAttestation = $false
+$RejectAuth = $false
 
 function gh {
     $global:LASTEXITCODE = 0
     switch ($args[0]) {
+        'auth' { if ($RejectAuth) { $global:LASTEXITCODE = 1 } }
         'release' {
             $Target = $args[([array]::IndexOf($args, '--dir') + 1)]
             Copy-Item -LiteralPath (Join-Path $Fixture $ArchiveName) -Destination $Target
@@ -45,7 +48,19 @@ function gh {
 }
 
 try {
-    # Exercise the same invocation pattern shown on the website.
+    # Exercise both invocation patterns shown on the website.
+    & ([scriptblock]::Create((Get-Content -Raw -LiteralPath $Installer))) -GhOnly
+    if (Test-Path -LiteralPath (Join-Path $Destination 'ahi.exe')) { throw 'GitHub CLI-only mode installed ahi.' }
+    $RejectAuth = $true
+    $env:GH_PROMPT_DISABLED = '1'
+    $Failed = $false
+    try { & $Installer } catch {
+        $Failed = $true
+        if ($_.Exception.Message -notlike '*auth login*') { throw }
+    }
+    if (-not $Failed -or (Test-Path -LiteralPath (Join-Path $Destination 'ahi.exe'))) { throw 'Installer continued without GitHub authentication.' }
+    $RejectAuth = $false
+    $env:GH_PROMPT_DISABLED = $OriginalPromptDisabled
     Get-Content -Raw -LiteralPath $Installer | Invoke-Expression
     $Binary = Join-Path $Destination 'ahi.exe'
     if ((& $Binary --version) -cne "ahi $Version") { throw 'Installed version mismatch.' }
@@ -75,6 +90,42 @@ try {
         if ((Get-FileHash -LiteralPath $Binary).Hash -ne $InstalledDigest) { throw 'Existing binary changed after failed verification.' }
     }
     if (Get-ChildItem -LiteralPath $Destination -Filter '.ahi-install-*') { throw 'Temporary installation directory was not removed.' }
+
+    # Exercise the portable bootstrap with the real pinned archive, but no credentials or interactive login.
+    Remove-Item Function:\gh
+    $GhDirectories = @(Get-Command gh -All -CommandType Application -ErrorAction SilentlyContinue | ForEach-Object { Split-Path $_.Source -Parent })
+    $ProcessPath = [Environment]::GetEnvironmentVariable('Path', 'Process')
+    $FilteredPath = (@($ProcessPath -split ';' | Where-Object { $GhDirectories -notcontains $_.TrimEnd('\') }) -join ';')
+    [Environment]::SetEnvironmentVariable('Path', $FilteredPath, 'Process')
+    if (Get-Command gh -ErrorAction SilentlyContinue) { throw 'GitHub CLI bootstrap fixture still has gh on PATH.' }
+    $Bootstrap = Join-Path $Root 'portable gh'
+    $env:AHI_INSTALL_DIR = $Bootstrap
+    $SavedGhEnvironment = @{}
+    foreach ($Name in @('GH_CONFIG_DIR', 'GH_TOKEN', 'GITHUB_TOKEN', 'GH_ENTERPRISE_TOKEN', 'GH_PROMPT_DISABLED', 'GH_HOST')) {
+        $SavedGhEnvironment[$Name] = [Environment]::GetEnvironmentVariable($Name, 'Process')
+        [Environment]::SetEnvironmentVariable($Name, $null, 'Process')
+    }
+    $env:GH_CONFIG_DIR = Join-Path $Root 'isolated-gh-config'
+    $env:GH_PROMPT_DISABLED = '1'
+    try {
+        $Failed = $false
+        try { & $Installer -GhOnly } catch {
+            $Failed = $true
+            if ($_.Exception.Message -notlike '*auth login*') { throw }
+        }
+        if (-not $Failed) { throw 'Credential-free bootstrap unexpectedly completed login.' }
+        $PortableGh = Join-Path $Bootstrap 'gh.exe'
+        $PrintedGhVersion = @(& $PortableGh --version)
+        if ($LASTEXITCODE -ne 0 -or $PrintedGhVersion[0] -notlike 'gh version 2.108.0*') {
+            throw 'Portable GitHub CLI version mismatch.'
+        }
+        if (Test-Path -LiteralPath (Join-Path $Bootstrap 'ahi.exe')) { throw 'Bootstrap installed Ahi before login.' }
+        if (Get-ChildItem -LiteralPath $Bootstrap -Filter '.ahi-install-*') { throw 'Bootstrap temporary directory was not removed.' }
+    } finally {
+        foreach ($Name in $SavedGhEnvironment.Keys) {
+            [Environment]::SetEnvironmentVariable($Name, $SavedGhEnvironment[$Name], 'Process')
+        }
+    }
 } finally {
     if ($null -eq $OriginalUserPath) { $Registry.DeleteValue('Path', $false) }
     else { $Registry.SetValue('Path', $OriginalUserPath, $OriginalUserPathKind) }
@@ -82,5 +133,6 @@ try {
     $env:Path = $OriginalProcessPath
     $env:AHI_INSTALL_DIR = $OriginalInstallDir
     $env:AHI_INSTALL_TAG = $OriginalInstallTag
+    $env:GH_PROMPT_DISABLED = $OriginalPromptDisabled
     Remove-Item -LiteralPath $Root -Recurse -Force
 }
