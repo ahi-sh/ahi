@@ -193,6 +193,7 @@ pub(super) enum Arguments {
         ignore_case: bool,
         glob: Option<String>,
         limit: usize,
+        extract: Option<String>,
         /// Lines shown around each match, 0 to `search_files::MAX_CONTEXT`.
         context: usize,
     },
@@ -639,6 +640,7 @@ pub(super) fn schemas(
                         "literal": {"type": "boolean", "description": "Treat pattern as exact text"},
                         "ignore_case": {"type": "boolean", "description": "Case-insensitive match"},
                         "limit": integer("Matching lines, default 100, max 500", 1),
+                        "extract": string("Optional Rust regex. Return only the first nonempty match per line in the pattern and context window. Runs before clipping. limit counts extracted lines."),
                         "context_lines": {"type": "integer", "minimum": 0, "maximum": 5, "description": "Lines before and after each match, default 0."}
                     },
                     "required": ["pattern"],
@@ -818,6 +820,7 @@ struct RawArguments {
     literal: Option<bool>,
     ignore_case: Option<bool>,
     context_lines: Option<u64>,
+    extract: Option<String>,
     old: Option<String>,
     new: Option<String>,
     replace_all: Option<bool>,
@@ -907,6 +910,9 @@ pub(super) fn prepare_with_targets(
     }
     let raw: RawArguments =
         serde_json::from_value(Value::Object(call.arguments.clone())).map_err(|_| INVALID)?;
+    if raw.extract.is_some() && tool != SEARCH_FILES {
+        return Err(INVALID);
+    }
     // The empty-placeholder filter below rebuilds `raw`, so the path is
     // matched on a copy; the clone is one short string per tool call.
     let path = match (tool, raw.path.clone()) {
@@ -1336,7 +1342,15 @@ pub(super) fn prepare_with_targets(
                 Some(n) if n <= search_files::MAX_CONTEXT as u64 => n as usize,
                 Some(_) => return Err("context_lines must be 0 to 5"),
             };
+            if raw
+                .extract
+                .as_ref()
+                .is_some_and(|value| !(1..=512).contains(&value.len()))
+            {
+                return Err("extract must be 1 to 512 bytes");
+            }
             Arguments::Search {
+                extract: raw.extract,
                 pattern,
                 literal: raw.literal.unwrap_or(false),
                 ignore_case: raw.ignore_case.unwrap_or(false),
@@ -1765,6 +1779,7 @@ pub(super) fn execute(
             })
         }
         Arguments::Search {
+            extract,
             pattern,
             literal,
             ignore_case,
@@ -1784,6 +1799,8 @@ pub(super) fn execute(
                     glob: glob.as_deref(),
                     limit: *limit,
                     context: *context,
+                    extract: extract.as_deref(),
+                    cancel,
                 },
             )?;
             Ok(Executed {
@@ -1867,6 +1884,7 @@ mod tests {
         assert_eq!(
             ok(SEARCH_FILES, json!({"pattern": "fn main", "literal": true})).arguments,
             Arguments::Search {
+                extract: None,
                 pattern: "fn main".into(),
                 literal: true,
                 ignore_case: false,
@@ -1880,6 +1898,7 @@ mod tests {
         assert_eq!(
             ok(SEARCH_FILES, json!({"pattern": "fn main", "glob": ""})).arguments,
             Arguments::Search {
+                extract: None,
                 pattern: "fn main".into(),
                 literal: false,
                 ignore_case: false,
@@ -2332,6 +2351,7 @@ mod tests {
                         tool: SEARCH_FILES,
                         path: path.into(),
                         arguments: Arguments::Search {
+                            extract: None,
                             pattern: pattern.into(),
                             literal,
                             ignore_case,
@@ -2698,6 +2718,59 @@ mod tests {
     }
 
     #[test]
+    fn extraction_filters_whole_lines_before_display_and_match_limits() {
+        let (root, workspace) = fixture("search-extract");
+        fs::write(
+            root.join("a.txt"),
+            format!(
+                "id=0\nignored\nid=1\r\nanchor\r\n{}id=2 id=3\nanchor\nid=4",
+                "x".repeat(4096)
+            ),
+        )
+        .unwrap();
+        let extract = |limit, expression: &str| {
+            let prepared = prepare(&call(
+                "s",
+                SEARCH_FILES,
+                json!({
+                    "pattern":"^anchor", "context_lines":1, "limit":limit, "extract":expression
+                }),
+            ))
+            .unwrap();
+            run_text(&prepared, &workspace)
+        };
+        assert_eq!(
+            extract(3, r"id=\d").unwrap(),
+            "a.txt:3:id=1\na.txt:5:id=2\na.txt:7:id=4"
+        );
+        assert_eq!(extract(1, "id=4").unwrap(), "a.txt:7:id=4");
+        assert_eq!(extract(1, "id=0").unwrap(), "[no matches]");
+        assert_eq!(
+            extract(1, r"id=\d").unwrap(),
+            "a.txt:3:id=1\n[more extractions omitted at match or output limit]"
+        );
+        assert!(extract(1, "[").is_err());
+        assert!(prepare(&call(
+            "s",
+            SEARCH_FILES,
+            json!({"pattern":"a","extract":"x".repeat(513)})
+        ))
+        .is_err());
+        assert!(prepare(&call("f", FIND_FILES, json!({"pattern":"*","extract":"x"}))).is_err());
+
+        fs::write(
+            root.join("a.txt"),
+            format!("anchor {}\n", "é".repeat(300)).repeat(500),
+        )
+        .unwrap();
+        let output = extract(500, "é+").unwrap();
+        assert!(output.len() <= search_files::MAX_OUTPUT_BYTES);
+        assert!(output.contains("...\n"));
+        assert!(output.ends_with("[more extractions omitted at match or output limit]"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn search_context_frames_matches_without_counting_toward_the_limit() {
         let (root, workspace) = fixture("tools-context");
         fs::write(
@@ -2711,6 +2784,7 @@ mod tests {
                     tool: SEARCH_FILES,
                     path: String::new(),
                     arguments: Arguments::Search {
+                        extract: None,
                         pattern: "needle".into(),
                         literal: true,
                         ignore_case: false,
@@ -3100,6 +3174,7 @@ mod tests {
                 tool: SEARCH_FILES,
                 path: abs("sub"),
                 arguments: Arguments::Search {
+                    extract: None,
                     pattern: "outside".into(),
                     literal: true,
                     ignore_case: false,
@@ -4820,6 +4895,8 @@ mod timing {
             );
             let started = Instant::now();
             let query = search_files::Query {
+                extract: None,
+                cancel: &std::sync::atomic::AtomicBool::new(false),
                 pattern: "fn main",
                 literal: true,
                 ignore_case: false,
@@ -4835,6 +4912,8 @@ mod timing {
             );
             let started = Instant::now();
             let query = search_files::Query {
+                extract: None,
+                cancel: &std::sync::atomic::AtomicBool::new(false),
                 pattern: r"pub\s+fn\s+\w+",
                 literal: false,
                 ignore_case: false,

@@ -41,3 +41,7 @@ The [local runtime](../src/agent/runtime/admission.rs) resolves the workspace an
 The [delegate policy example](../examples/tools/delegate.yaml) permits a recorded parent to request a child with `local_profile: workspace` after approval. The parent waits while the child runs in the same workspace with its own session. The [child admission checks](../src/agent/runtime/children.rs) verify the active parent, current policy and prior task ownership on follow-up. A revoked grant or changed policy stops child admission. A child cannot delegate again. Calls that need human approval are denied.
 
 Run `cargo build --locked` and `uv run --no-project --offline scripts/smoke-model-picker.py --workspace-modes-only` for the launch directory and mode checks. Use `--local-runtime-only` for policy revocation on resume, writer conflicts and command cancellation.
+
+## Read-only mode examples
+
+Compare [three retrieval modes](RETRIEVAL_MODES.md) for known files, content search and directory discovery. The offline experiment measures the request size for each mode.

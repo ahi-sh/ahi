@@ -1,5 +1,59 @@
 use super::*;
 
+#[derive(Default)]
+struct TurnUsage {
+    last: Option<Value>,
+    attempts: u64,
+    current: Option<(u64, u64)>,
+    measured: u64,
+    input: u64,
+    cached: u64,
+}
+
+impl TurnUsage {
+    fn begin_attempt(&mut self) {
+        self.settle();
+        self.attempts += 1;
+    }
+
+    // Streams may revise their usage. Count only the final report per attempt.
+    fn settle(&mut self) {
+        if let Some((input, cached)) = self.current.take() {
+            if let Some(total) = self.input.checked_add(input) {
+                self.input = total;
+                self.cached += cached;
+                self.measured += 1;
+            }
+        }
+    }
+
+    fn record(&mut self, input: u64, output: u64, cached: Option<u64>, cost: Option<f64>) {
+        self.current = cached.filter(|n| *n <= input).map(|n| (input, n));
+        self.last = Some(json!({
+            "input_tokens": input,
+            "output_tokens": output,
+            "cached_input_tokens": cached,
+            "cost_usd": cost,
+        }));
+    }
+
+    fn write(mut self, doc: &mut Value) {
+        self.settle();
+        if let Some(last) = self.last {
+            doc["usage"] = last;
+        }
+        if self.attempts > 0 {
+            doc["input_cache"] = json!({
+                "attempts": self.attempts,
+                "measured_attempts": self.measured,
+                "input_tokens": (self.measured > 0).then_some(self.input),
+                "cached_input_tokens": (self.measured > 0).then_some(self.cached),
+                "fraction": (self.input > 0).then(|| self.cached as f64 / self.input as f64),
+            });
+        }
+    }
+}
+
 /// One turn, on its own thread.
 pub(super) struct Turn {
     pub(super) messages: Option<Vec<ChatMessage>>,
@@ -52,7 +106,7 @@ impl Turn {
         };
         let mut ledger = Ledger::default();
         let mut text = String::new();
-        let mut usage = None;
+        let mut usage = TurnUsage::default();
         let mut context_window = None;
         let mut timed_out = false;
         // Set when the turn was cancelled or timed out: the engine gets
@@ -136,9 +190,7 @@ impl Turn {
                 "message": message,
             });
         }
-        if let Some(usage) = &usage {
-            doc["usage"] = usage.clone();
-        }
+        usage.write(&mut doc);
         if let Some(window) = context_window {
             doc["context_window"] = json!(window);
         }
@@ -194,7 +246,7 @@ impl Turn {
         event: ResponseEvent,
         ledger: &mut Ledger,
         text: &mut String,
-        usage: &mut Option<Value>,
+        usage: &mut TurnUsage,
         context_window: &mut Option<u64>,
         outcome: &mut Option<Result<(), (ErrorKind, String)>>,
     ) {
@@ -229,6 +281,9 @@ impl Turn {
             }
             ResponseEvent::ProviderAttempt(reply) => {
                 let result = live.recorder.provider_attempt();
+                if result.is_ok() {
+                    usage.begin_attempt();
+                }
                 reply.send(result);
             }
             ResponseEvent::ConfirmRecording(reply) => {
@@ -363,12 +418,7 @@ impl Turn {
                         cost_usd,
                     });
                 }
-                *usage = Some(json!({
-                    "input_tokens": input_tokens,
-                    "output_tokens": output_tokens,
-                    "cached_input_tokens": cached_input_tokens,
-                    "cost_usd": cost_usd,
-                }));
+                usage.record(input_tokens, output_tokens, cached_input_tokens, cost_usd);
             }
             ResponseEvent::ContextWindow(window) => {
                 *context_window = Some(window);

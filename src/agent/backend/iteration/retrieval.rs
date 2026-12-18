@@ -22,7 +22,7 @@ pub(super) fn last_result(messages: &mut [ChatMessage]) -> Option<&mut String> {
 }
 
 impl History {
-    /// The recorder already has the original bytes. Only the next request sees the note.
+    /// The recorder already has the original bytes. Keep notes in the provider view for this turn.
     pub(super) fn annotate(
         &mut self,
         calls: &[ToolCall],
@@ -65,6 +65,11 @@ impl History {
     }
 
     fn observe(&mut self, call: &ToolCall, content: &str) -> bool {
+        if call.name == tools::SEARCH_FILES && call.arguments.contains_key("extract") {
+            // A projected substring is not evidence for the whole source line.
+            let args = serde_json::to_vec(&call.arguments).expect("JSON arguments serialize");
+            return self.remember((&call.name, args, content));
+        }
         let path = call
             .arguments
             .get("path")

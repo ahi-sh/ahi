@@ -244,10 +244,65 @@ fn a_prompt_turn_prints_the_answer_and_is_recorded() {
     assert_eq!(doc["origin"], "exec");
     assert_eq!(doc["session"], id);
     assert_eq!(doc["usage"]["input_tokens"], 42);
+    assert_eq!(doc["input_cache"]["attempts"], 1);
+    assert_eq!(doc["input_cache"]["measured_attempts"], 0);
+    assert!(doc["input_cache"]["fraction"].is_null());
+    assert!(doc["input_cache"]["cached_input_tokens"].is_null());
     assert!(err(&output).contains("started"), "{}", err(&output));
     let requests = gateway.join().unwrap();
     assert!(requests[0].contains("\"say hello\"") && requests[0].contains("\"again\""));
     assert_eq!(sessions(&dir)[0]["turns"], 2);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn input_cache_weights_measured_rounds_and_keeps_missing_reports_unknown() {
+    let mut rounds = Vec::new();
+    for id in ["first", "second", "third"] {
+        let mut pair = tool_round(
+            &[(id, "read_file", serde_json::json!({"path":"src/a.rs"}))],
+            "done",
+        );
+        if id != "third" {
+            pair.pop();
+        }
+        rounds.extend(pair);
+    }
+    let report = |input, cached| {
+        let chunk = serde_json::json!({"choices": [], "usage":{
+            "prompt_tokens": input, "completion_tokens": 1,
+            "prompt_tokens_details":{"cached_tokens":cached}
+        }});
+        format!("data: {chunk}\n\n")
+    };
+    for (round, usage) in rounds.iter_mut().zip([
+        report(5, 4) + &report(10, 0),
+        String::new(),
+        report(20, 30),
+        report(90, 80),
+    ]) {
+        round.2 = round.2.replace("data: [DONE]", &(usage + "data: [DONE]"));
+    }
+    let (url, gateway) = loopback(rounds);
+    let dir = fixture(&url);
+    fs::write(dir.join("work/ahi.tools.yaml"), "version: 1\nrules:\n- {id: src, action: tool_call, match: {tool: read_file, path: src}, effect: approve}\n").unwrap();
+    let output = exec(&dir, &["-p", "read", "--format", "json"]);
+    assert!(output.status.success(), "{}", err(&output));
+    assert_eq!(gateway.join().unwrap().len(), 4);
+    let doc: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(doc["usage"]["input_tokens"], 90);
+    assert_eq!(
+        doc["input_cache"],
+        serde_json::json!({
+            "attempts":4, "measured_attempts":2, "input_tokens":100,
+            "cached_input_tokens":80, "fraction":0.8
+        })
+    );
+    let shown = ahi(&dir)
+        .args(["session", "show", doc["session"].as_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(out(&shown).contains("input cache 80/100 tokens (80.0%), 2/4 attempts measured"));
     fs::remove_dir_all(dir).unwrap();
 }
 

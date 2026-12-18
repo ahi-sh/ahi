@@ -5,14 +5,14 @@
 //! assistant message that requested it. A turn that failed between a request
 //! and its results therefore never produces an invalid follow-up request.
 
-use std::borrow::Cow;
+mod manager;
+pub(in crate::agent::backend) use manager::ContextManager;
 use std::collections::{HashMap, HashSet};
 
 use crate::agent::message::{ChatMessage, ToolPayload, TranscriptRole};
 use crate::tools::ToolCall;
 
-/// Total paired tool-result bytes below which replay stays 100% verbatim to
-/// preserve provider KV-cache prefixes on short/medium sessions.
+/// Soft tool-result budget, independent of the serialized request ceiling.
 const FOLD_TRIGGER_BYTES: usize = 64 * 1024;
 /// Minimum single tool-result size eligible for superseded folding.
 const MIN_FOLDABLE_BYTES: usize = 1024;
@@ -36,21 +36,29 @@ impl BitSet {
     }
 }
 
-/// Which calls and results form complete exchanges in a transcript, plus
-/// KV-cache-safe superseded tool-result tombstones for long sessions.
+#[derive(Clone, Copy, PartialEq)]
+enum Fold {
+    None,
+    Duplicates,
+    Superseded,
+}
+
+/// Which calls and results form complete exchanges in a transcript.
 pub(super) struct Exchanges {
     /// Result messages whose call was found in the preceding assistant message.
     paired_results: BitSet,
     /// `(assistant message index, position of the call in its batch)`, sorted.
     answered: Vec<(u32, u16)>,
-    /// Compact tombstones replacing strictly superseded large tool outputs in
-    /// provider replay once total tool-result bytes exceed `FOLD_TRIGGER_BYTES`.
-    /// The durable JSONL session log always retains full outputs.
+    paired_bytes: usize,
     folded: HashMap<usize, String>,
 }
 
 impl Exchanges {
     pub(super) fn of(messages: &[ChatMessage]) -> Self {
+        Self::plan(messages, Fold::None, &HashMap::new())
+    }
+
+    fn plan(messages: &[ChatMessage], mode: Fold, hints: &HashMap<usize, usize>) -> Self {
         let mut paired_results = BitSet::new(messages.len());
         let mut answered = Vec::new();
         // Record `(result_msg_index, assistant_msg_index, &ToolCall, content_len)`
@@ -83,7 +91,14 @@ impl Exchanges {
                             answered.push((*assistant as u32, position as u16));
                             paired_results.set(index);
                             total_result_bytes = total_result_bytes.saturating_add(content.len());
-                            paired_meta.push((index, *assistant, &calls[position], content.len()));
+                            if mode != Fold::None {
+                                paired_meta.push((
+                                    index,
+                                    *assistant,
+                                    &calls[position],
+                                    content.len(),
+                                ));
+                            }
                         }
                     }
                 }
@@ -91,13 +106,14 @@ impl Exchanges {
             }
         }
         answered.sort_unstable();
-        let folded = if total_result_bytes > FOLD_TRIGGER_BYTES {
-            compute_superseded_folds(&paired_meta)
+        let folded = if mode != Fold::None {
+            compute_superseded_folds(&paired_meta, messages, mode, hints)
         } else {
             HashMap::new()
         };
         Self {
             paired_results,
+            paired_bytes: total_result_bytes,
             answered,
             folded,
         }
@@ -120,32 +136,57 @@ impl Exchanges {
     pub(super) fn is_paired_result(&self, index: usize) -> bool {
         self.paired_results.get(index)
     }
-
-    /// Content to replay to the model for a paired tool result at `index`.
-    /// Returns the original slice untouched unless this result is large and
-    /// strictly superseded by a later call in a long session.
-    pub(super) fn replay_content<'a>(&'a self, index: usize, content: &'a str) -> Cow<'a, str> {
-        match self.folded.get(&index) {
-            Some(tombstone) => Cow::Borrowed(tombstone.as_str()),
-            None => Cow::Borrowed(content),
-        }
-    }
 }
 
-/// Identify strictly superseded large tool results by scanning backwards from
-/// newest assistant batch to oldest. Never folds results from the latest
-/// assistant batch, and never lets a call supersede a sibling in the same batch.
-fn compute_superseded_folds(paired: &[(usize, usize, &ToolCall, usize)]) -> HashMap<usize, String> {
+/// Keep the earliest exact search/listing so later occurrences can append a
+/// reference without changing the prefix. Reads and mutations use the newest
+/// batch instead, since a later edit can invalidate earlier file contents.
+fn compute_superseded_folds(
+    paired: &[(usize, usize, &ToolCall, usize)],
+    messages: &[ChatMessage],
+    mode: Fold,
+    hints: &HashMap<usize, usize>,
+) -> HashMap<usize, String> {
     let mut folded = HashMap::new();
     let Some(&(_, latest_assistant, _, _)) = paired.last() else {
         return folded;
     };
 
+    let mut ids = HashSet::new();
+    let mut ambiguous = HashSet::new();
+    for &(_, _, call, _) in paired {
+        if !ids.insert(call.id.as_str()) {
+            ambiguous.insert(call.id.as_str());
+        }
+    }
+    let mut first = HashMap::new();
+    for &(index, batch, call, bytes) in paired {
+        if bytes < MIN_FOLDABLE_BYTES || !is_discovery(call) {
+            continue;
+        }
+        if let Some(key) = repeat_key(call, &messages[index], hints.get(&index), mode) {
+            let (previous, id) = *first.entry(key).or_insert((batch, call.id.as_str()));
+            if previous != batch
+                && !id.is_empty()
+                && !ambiguous.contains(id)
+                && id.len() <= 128
+                && id
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+            {
+                folded.insert(
+                    index,
+                    format!("[identical {} output retained at call {id}]", call.name),
+                );
+            }
+        }
+    }
+
     // Track paths mutated or re-read in strictly later assistant batches, and
     // exact repeat keys seen in strictly later assistant batches.
     let mut mutated_paths: HashSet<String> = HashSet::new();
     let mut global_mutation = false;
-    let mut seen_repeat_keys: HashSet<String> = HashSet::new();
+    let mut seen_repeat_keys: HashSet<RepeatKey<'_>> = HashSet::new();
 
     // Process one assistant batch at a time from newest to oldest.
     let mut end = paired.len();
@@ -159,16 +200,17 @@ fn compute_superseded_folds(paired: &[(usize, usize, &ToolCall, usize)]) -> Hash
 
         if batch_assistant < latest_assistant {
             for &(result_idx, _, call, byte_len) in batch {
-                if byte_len < MIN_FOLDABLE_BYTES {
+                if byte_len < MIN_FOLDABLE_BYTES || is_discovery(call) {
                     continue;
                 }
-                let repeat_key = call_repeat_key(call);
+                let repeat_key =
+                    repeat_key(call, &messages[result_idx], hints.get(&result_idx), mode);
                 let read_target = call_read_path(call);
                 let superseded_reason = if let Some(path) = read_target.as_deref() {
                     if global_mutation || mutated_paths.contains(path) {
                         Some(format!("later edit of `{path}`"))
                     } else if repeat_key
-                        .as_deref()
+                        .as_ref()
                         .is_some_and(|k| seen_repeat_keys.contains(k))
                     {
                         Some(format!("newer read of `{path}`"))
@@ -176,7 +218,7 @@ fn compute_superseded_folds(paired: &[(usize, usize, &ToolCall, usize)]) -> Hash
                         None
                     }
                 } else if repeat_key
-                    .as_deref()
+                    .as_ref()
                     .is_some_and(|k| seen_repeat_keys.contains(k))
                 {
                     Some(format!("newer `{}` call", call.name))
@@ -196,17 +238,29 @@ fn compute_superseded_folds(paired: &[(usize, usize, &ToolCall, usize)]) -> Hash
         }
 
         // Commit this batch's keys/mutations only for strictly earlier batches.
-        for &(_, _, call, _) in batch {
-            if let Some(key) = call_repeat_key(call) {
+        for &(index, _, call, _) in batch {
+            if is_discovery(call) {
+                continue;
+            }
+            if let Some(key) = repeat_key(call, &messages[index], hints.get(&index), mode) {
                 seen_repeat_keys.insert(key);
             }
-            collect_mutated_paths(call, &mut mutated_paths, &mut global_mutation);
+            if mode == Fold::Superseded {
+                collect_mutated_paths(call, &mut mutated_paths, &mut global_mutation);
+            }
         }
 
         end = start;
     }
 
     folded
+}
+
+fn is_discovery(call: &ToolCall) -> bool {
+    matches!(
+        call.name.as_str(),
+        "search_files" | "find_files" | "list_dir"
+    )
 }
 
 fn call_read_path(call: &ToolCall) -> Option<String> {
@@ -220,22 +274,45 @@ fn call_read_path(call: &ToolCall) -> Option<String> {
     }
 }
 
-fn call_repeat_key(call: &ToolCall) -> Option<String> {
-    match call.name.as_str() {
-        "read_file" => {
-            let path = call.arguments.get("path")?.as_str()?;
-            let offset = call
-                .arguments
-                .get("offset")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(1);
-            let limit = call
-                .arguments
-                .get("limit")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(250);
-            Some(format!("read_file:{path}:{offset}:{limit}"))
+#[derive(Eq, Hash, PartialEq)]
+enum RepeatKey<'a> {
+    Read(String, &'a str),
+    Operation(String),
+}
+
+fn repeat_key<'a>(
+    call: &ToolCall,
+    result: &'a ChatMessage,
+    hint: Option<&usize>,
+    mode: Fold,
+) -> Option<RepeatKey<'a>> {
+    if call.name == "read_file" || is_discovery(call) {
+        // The same path and range can return a different revision. Borrow the
+        // result so comparing evidence does not duplicate large buffers.
+        let (
+            TranscriptRole::Tool { exit_code: 0 },
+            Some(ToolPayload::Result { content, name, .. }),
+        ) = (&result.role, &result.tool)
+        else {
+            return None;
+        };
+        let content = content.get(..hint.copied().unwrap_or(content.len()))?;
+        if name != &call.name || content.len() < MIN_FOLDABLE_BYTES {
+            return None;
         }
+        return Some(RepeatKey::Read(
+            serde_json::to_string(&(&call.name, &call.arguments)).ok()?,
+            content,
+        ));
+    }
+    if mode == Fold::Duplicates {
+        return None;
+    }
+    operation_key(call).map(RepeatKey::Operation)
+}
+
+fn operation_key(call: &ToolCall) -> Option<String> {
+    match call.name.as_str() {
         "read_pdf" => {
             let path = call.arguments.get("path")?.as_str()?;
             let op = call
@@ -404,10 +481,7 @@ mod tests {
             mk_res("c2", "edit_file", "edited a.rs"),
         ];
         let small_ex = Exchanges::of(&small);
-        assert_eq!(
-            small_ex.replay_content(2, &"y".repeat(2000)),
-            "y".repeat(2000)
-        );
+        assert!(small_ex.paired_bytes < FOLD_TRIGGER_BYTES);
 
         // Above 64 KiB: superseded read_file + superseded run_command fold cleanly;
         // non-superseded read_file and latest batch stay untouched.
@@ -428,17 +502,16 @@ mod tests {
             mk_call("cmd2", "run_command", json!({"argv": ["cargo", "test"]})),
             mk_res("cmd2", "run_command", "test result: ok"),
         ];
-        let ex = Exchanges::of(&large);
-        assert!(ex
-            .replay_content(2, &big_body)
-            .starts_with("[superseded by later edit of `a.rs`; 40000 bytes omitted"));
+        let ex = Exchanges::plan(&large, Fold::Superseded, &HashMap::new());
+        assert!(
+            ex.folded[&2].starts_with("[superseded by later edit of `a.rs`; 40000 bytes omitted")
+        );
         // keep.rs was never edited or re-read -> untouched
-        assert_eq!(ex.replay_content(4, &"k".repeat(4000)), "k".repeat(4000));
+        assert!(!ex.folded.contains_key(&4));
         // cmd1 superseded by identical cmd2 -> folded
-        assert!(ex
-            .replay_content(6, &big_body)
+        assert!(ex.folded[&6]
             .starts_with("[superseded by newer `run_command` call; 40000 bytes omitted"));
         // latest batch cmd2 -> untouched
-        assert_eq!(ex.replay_content(10, "test result: ok"), "test result: ok");
+        assert!(!ex.folded.contains_key(&10));
     }
 }

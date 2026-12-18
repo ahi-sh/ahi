@@ -199,11 +199,45 @@ If a search answers the question, skip the separate file read. If a match needs 
 
 [Read results](../src/tools/read_file.rs) retain the `[lines a-b of N]` header. Ordinary pages no longer suggest the next offset. The [tool loop](../src/agent/backend/tool_loop.rs) remembers the last line returned for each file in the preceding round. A consecutive page can suggest `search_files` when it starts at that line plus one, the file exceeds 250 lines, more lines remain and the suggestion fits the byte budget. This check skips slices and requires search to be available. It never blocks a read or runs a search itself. It cannot tell whether a result answers the question.
 
+### Replay of earlier reads
+
+The [context manager](../src/agent/backend/protocol/replay/manager.rs) owns
+a provider view for one turn. It counts the UTF-8 bytes of paired tool
+results. Its preparation budget is 64 KiB or the model's smaller
+`inputLimits.maxRequestBytes`. This is a scheduling threshold. Exact
+serialized request limits still apply, including instructions, schemas,
+native replay and escaping. Neither byte count estimates model tokens.
+
+At 70% of that budget, a local worker looks for duplicate results. The
+foreground continues. At the next request boundary, ahi applies a ready
+plan to its snapshot positions and keeps subsequent messages. At the
+budget, ahi waits for pending work and checks cancellation and the turn
+deadline. A batch that jumps over the threshold gets a synchronous pass.
+Only the turn owns the worker's receiver. Replacing the prefix, retrying
+a rejected request or ending the turn discards the pending plan. A worker
+failure leaves the original messages available.
+
+For results of at least 1 KiB, identical successful `search_files`,
+`list_dir` and `find_files` calls in later batches can reference the
+first full result. Matching requires the same tool, arguments and output.
+A repeated `read_file` keeps the newest copy. The comparison excludes
+only hints that ahi appended to the provider view. Above 64 KiB the
+existing supersession rules also apply, including later edits to a file.
+Some replacements can change a previously sent prefix. All calls still
+execute under policy. Recorded sessions retain the original results.
+
+If serialization exceeds the request limit, ahi can drop optional hints
+and try exact duplicate removal even below the preparation threshold.
+An oversized request with no further reduction fails before transmission.
+There is no summarization request or additional model charge for preparation.
+See [offline measurements](RETRIEVAL_MODES.md#prepare-a-context-view-while-work-continues)
+and [reported cache usage](STORAGE_FIRST_RUNTIME.md#measure-input-cache-reuse).
+
 ### Repeated retrieval in one turn
 
 The [runtime](../src/agent/backend/iteration/retrieval.rs) compares successful retrieval results after execution. It compares source lines by path, line number and text. For example, a search that returns lines 8–12 can cover a later read of lines 9–11. A read that also returns a new line 13 gets no advisory. Directory listings, file discovery and unrecognized output require the same tool, arguments and result.
 
-If the entire round repeats earlier evidence, the next provider request carries a short advisory on the last tool result. The model can answer or continue investigating. Every call still goes through policy and executes if approved. Events and session records retain the original results. The runtime omits the advisory if it would exceed the result or request size limit.
+If the entire round repeats earlier evidence, the next provider request carries a short advisory on the last tool result. The model can answer or continue investigating. Every call still goes through policy and executes if approved. Events and session records retain the original results. A hint that exceeds the result limit is omitted. Sent hints stay in their original positions for the rest of the turn. This keeps earlier messages stable for provider prefix caching. If the request exceeds its byte limit, ahi removes the newest unsent hint first. If necessary, it drops prior hints together and checks the size again before transmission. The next turn starts from recorded evidence without these hints.
 
 History starts empty each turn. Errors, denials and calls outside these four tools clear it. The runtime discards the set at 32,768 fingerprints to bound memory. Fingerprints can miss equivalent output or collide. A repeated result can still matter, for example when checking whether a file changed. The advisory neither establishes completeness nor imposes a round limit.
 
