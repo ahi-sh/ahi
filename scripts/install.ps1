@@ -44,8 +44,15 @@ param([switch]$GhOnly)
                 Write-Host "Installed GitHub CLI at $Gh."
             }
         }
-        & $Gh auth status --hostname github.com *> $null
-        if ($LASTEXITCODE -ne 0) {
+        # Windows PowerShell treats redirected native stderr as an error record.
+        try {
+            $ErrorActionPreference = 'Continue'
+            & $Gh auth status --hostname github.com *> $null
+            $Authenticated = $LASTEXITCODE -eq 0
+        } finally {
+            $ErrorActionPreference = 'Stop'
+        }
+        if (-not $Authenticated) {
             if ([Console]::IsInputRedirected -or $env:GH_PROMPT_DISABLED -eq '1') {
                 throw "Run & '$($Gh.Replace("'", "''"))' auth login --hostname github.com, then rerun the installer."
             }
