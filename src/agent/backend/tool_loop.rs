@@ -40,6 +40,7 @@ pub(super) struct TurnContext {
     pub(super) mode: crate::tool_policy::ExecutionMode,
     pub(super) reads: Vec<String>,
     pub(super) task: Option<String>,
+    pub(super) profile: Option<String>,
     pub(super) caller: Caller,
     /// The turn's deadline: no call starts past it and a command's own
     /// timeout is clamped to what remains. `None` is unbounded.

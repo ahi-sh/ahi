@@ -344,6 +344,7 @@ fn a_session_at_its_budget_is_listed_but_takes_no_new_turn() {
                 mode: Default::default(),
                 reads: Vec::new(),
                 task: None,
+                profile: None,
                 skills: Vec::new(),
                 prompt: "more".into(),
                 run_id: None,

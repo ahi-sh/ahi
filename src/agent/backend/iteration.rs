@@ -78,6 +78,7 @@ impl Turn<'_> {
             self.context.caller.origin,
             mode.label(),
             self.context.task.as_deref(),
+            self.context.profile.as_deref(),
         )?;
         let preload_reads = !self.context.reads.is_empty();
         let mut tools = ToolRuntime::load(

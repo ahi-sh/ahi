@@ -47,6 +47,7 @@ struct Binding {
 struct Config {
     version: u32,
     profiles: BTreeMap<String, Profile>,
+    #[serde(default)]
     bindings: Vec<Binding>,
 }
 
@@ -58,14 +59,25 @@ pub(crate) fn valid_task(label: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'))
 }
 
+pub(crate) fn check_tui_profile(
+    config: &Path,
+    selection: &Selection,
+    mode: &str,
+    task: Option<&str>,
+    profile: Option<&str>,
+) -> Result<()> {
+    Profile::load(config, selection, Origin::Tui, mode, task, profile).map(|_| ())
+}
+
 pub(crate) fn check_exec(
     config: &Path,
     selection: &Selection,
     protocol: Protocol,
     task: Option<&str>,
+    profile: Option<&str>,
 ) -> Result<()> {
     let mode = crate::tool_policy::ExecutionMode::default();
-    let profile = Profile::load(config, selection, Origin::Exec, mode.label(), task)?;
+    let profile = Profile::load(config, selection, Origin::Exec, mode.label(), task, profile)?;
     check_sampling(profile.sampling.as_ref(), protocol)
 }
 
@@ -78,24 +90,36 @@ pub(super) fn check_sampling(sampling: Option<&Sampling>, protocol: Protocol) ->
     Ok(())
 }
 
-impl Profile {
-    pub(super) fn load(
-        config: &Path,
-        selection: &Selection,
-        origin: Origin,
-        mode: &str,
-        task: Option<&str>,
-    ) -> Result<Self> {
+pub(crate) fn tui_tasks(config: &Path, selection: &Selection, mode: &str) -> Result<Vec<String>> {
+    let tasks = Config::read(config)?
+        .into_iter()
+        .flat_map(|config| config.bindings)
+        .filter(|b| {
+            b.origin == Origin::Tui
+                && b.gateway == selection.gateway
+                && b.model == selection.model
+                && b.mode.as_deref().is_none_or(|label| label == mode)
+        })
+        .filter_map(|b| b.task)
+        .collect::<BTreeSet<_>>();
+    Ok(tasks.into_iter().collect())
+}
+
+pub(crate) fn profile_names(config: &Path) -> Result<Vec<String>> {
+    Ok(Config::read(config)?
+        .into_iter()
+        .flat_map(|config| config.profiles.into_keys())
+        .filter(|name| valid_task(name))
+        .collect())
+}
+
+impl Config {
+    fn read(config: &Path) -> Result<Option<Self>> {
         let path = config.join("profiles.json");
         match path.metadata() {
             Ok(metadata) if metadata.is_file() => {}
             Ok(_) => return Err(Error::new("profiles.json must be a regular file")),
-            Err(e) if e.kind() == ErrorKind::NotFound && task.is_none() => {
-                return Ok(Self::default())
-            }
-            Err(e) if e.kind() == ErrorKind::NotFound => {
-                return Err(Error::new("--task requires profiles.json"))
-            }
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
             Err(_) => return Err(Error::new("cannot inspect profiles.json")),
         }
         let file = File::open(path).map_err(|_| Error::new("cannot open profiles.json"))?;
@@ -106,17 +130,11 @@ impl Profile {
         if bytes.len() as u64 > LIMIT {
             return Err(Error::limit("profiles.json exceeds 64 KiB"));
         }
-        Self::resolve(&bytes, selection, origin, mode, task)
+        Self::parse(&bytes).map(Some)
     }
 
-    fn resolve(
-        bytes: &[u8],
-        selection: &Selection,
-        origin: Origin,
-        mode: &str,
-        task: Option<&str>,
-    ) -> Result<Self> {
-        let mut config: Config = serde_json::from_slice(bytes).map_err(|e| {
+    fn parse(bytes: &[u8]) -> Result<Self> {
+        let config: Config = serde_json::from_slice(bytes).map_err(|e| {
             Error::new(format!(
                 "invalid profiles.json at line {}, column {}",
                 e.line(),
@@ -137,20 +155,43 @@ impl Profile {
             }
         }
         let mut seen = BTreeSet::new();
-        let mut fallback = None;
-        let mut exact = None;
         for b in &config.bindings {
             if !config.profiles.contains_key(&b.profile) {
                 return Err(Error::new("unknown profile in profiles.json binding"));
             }
             if let Some(label) = &b.task {
-                if b.origin != Origin::Exec || !valid_task(label) {
-                    return Err(Error::new("invalid exec task binding in profiles.json"));
+                if !matches!(b.origin, Origin::Exec | Origin::Tui) || !valid_task(label) {
+                    return Err(Error::new("invalid task binding in profiles.json"));
                 }
             }
             if !seen.insert((&b.gateway, &b.model, b.origin.as_str(), &b.mode, &b.task)) {
                 return Err(Error::new("duplicate profiles.json binding"));
             }
+        }
+        Ok(config)
+    }
+
+    fn resolve(
+        mut self,
+        selection: &Selection,
+        origin: Origin,
+        mode: &str,
+        task: Option<&str>,
+        profile: Option<&str>,
+    ) -> Result<Profile> {
+        if let Some(name) = profile {
+            if task.is_some() || !valid_task(name) || !matches!(origin, Origin::Exec | Origin::Tui)
+            {
+                return Err(Error::new("invalid explicit profile selection"));
+            }
+            return self
+                .profiles
+                .remove(name)
+                .ok_or_else(|| Error::new("unknown profile in profiles.json"));
+        }
+        let mut fallback = None;
+        let mut exact = None;
+        for b in &self.bindings {
             if b.gateway == selection.gateway
                 && b.model == selection.model
                 && b.origin == origin
@@ -165,11 +206,29 @@ impl Profile {
         }
         let matched = exact.or(fallback);
         if task.is_some() && matched.is_none() {
-            return Err(Error::new("no matching exec task binding in profiles.json"));
+            return Err(Error::new("no matching task binding in profiles.json"));
         }
         Ok(matched
-            .and_then(|name| config.profiles.remove(name))
+            .and_then(|name| self.profiles.remove(name))
             .unwrap_or_default())
+    }
+}
+
+impl Profile {
+    pub(super) fn load(
+        config: &Path,
+        selection: &Selection,
+        origin: Origin,
+        mode: &str,
+        task: Option<&str>,
+        profile: Option<&str>,
+    ) -> Result<Self> {
+        match Config::read(config)? {
+            Some(config) => config.resolve(selection, origin, mode, task, profile),
+            None if profile.is_some() => Err(Error::new("--profile requires profiles.json")),
+            None if task.is_some() => Err(Error::new("--task requires profiles.json")),
+            None => Ok(Self::default()),
+        }
     }
 
     pub(super) fn guidance(&self) -> String {
@@ -212,13 +271,76 @@ mod tests {
         origin: Origin,
         mode: &str,
     ) -> Result<Profile> {
-        Profile::resolve(
-            &serde_json::to_vec(config).unwrap(),
+        Config::parse(&serde_json::to_vec(config).unwrap())?.resolve(
             &ahi_agent::parse_selection(id),
             origin,
             mode,
             None,
+            None,
         )
+    }
+
+    #[test]
+    fn named_profiles_are_explicit_and_do_not_need_bindings() {
+        let dir = tempfile::tempdir().unwrap();
+        let selection = ahi_agent::parse_selection("lab/org/model");
+        let load = |origin, task: Option<&str>, name: &str| {
+            Profile::load(dir.path(), &selection, origin, "Plan", task, Some(name))
+        };
+        assert!(profile_names(dir.path()).unwrap().is_empty());
+        assert!(load(Origin::Exec, None, "general").is_err());
+        let mut config = fixture();
+        let file = dir.path().join("profiles.json");
+        std::fs::write(&file, config.to_string()).unwrap();
+        let selected = load(Origin::Exec, None, "general").unwrap();
+        assert_eq!(selected.guidance(), "\n\nModel guidance\nbe concise");
+        assert!(selected.sampling.is_none());
+        assert!(load(Origin::Tui, Some("task"), "general").is_err());
+        assert!(load(Origin::Exec, None, "unlisted").is_err());
+        assert!(load(Origin::Delegate, None, "general").is_err());
+        config.as_object_mut().unwrap().remove("bindings");
+        config["profiles"]["unsafe label"] = json!({});
+        std::fs::write(&file, config.to_string()).unwrap();
+        assert_eq!(
+            profile_names(dir.path()).unwrap(),
+            ["general", "investigate"]
+        );
+        assert!(load(Origin::Tui, None, "unsafe label").is_err());
+        assert_eq!(
+            json!(load(Origin::Tui, None, "investigate").unwrap().sampling),
+            json!({"temperature":0.7})
+        );
+        assert!(check_exec(
+            dir.path(),
+            &selection,
+            Protocol::AnthropicMessages,
+            None,
+            Some("investigate")
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn tui_tasks_are_scoped_to_the_mode_and_caller() {
+        let mut config = fixture();
+        config["bindings"][0]["origin"] = json!("tui");
+        config["bindings"][0]["task"] = json!("capacity");
+        let selection = ahi_agent::parse_selection("lab/org/model");
+        let resolve = |origin, mode: &str| {
+            Config::parse(&serde_json::to_vec(&config).unwrap())?.resolve(
+                &selection,
+                origin,
+                mode,
+                Some("capacity"),
+                None,
+            )
+        };
+        assert!(resolve(Origin::Tui, "Plan")
+            .unwrap()
+            .guidance()
+            .contains("check units"));
+        assert!(resolve(Origin::Tui, "Policy").is_err());
+        assert!(resolve(Origin::Exec, "Plan").is_err());
     }
 
     #[test]
@@ -248,12 +370,12 @@ mod tests {
         let mut config = fixture();
         let selection = ahi_agent::parse_selection("lab/org/model");
         let resolve = |config: &serde_json::Value, mode: &str, task: Option<&str>| {
-            Profile::resolve(
-                &serde_json::to_vec(config).unwrap(),
+            Config::parse(&serde_json::to_vec(config).unwrap())?.resolve(
                 &selection,
                 Origin::Exec,
                 mode,
                 task,
+                None,
             )
         };
         config["bindings"][0]["task"] = json!("capacity");

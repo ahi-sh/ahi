@@ -200,6 +200,9 @@ impl Turn {
         if !self.request.reads.is_empty() {
             doc["requested_reads"] = json!(self.request.reads);
         }
+        if let Some(profile) = &self.request.profile {
+            doc["requested_profile"] = json!(profile);
+        }
         if let Some(task) = &self.request.task {
             doc["requested_task"] = json!(task);
         }
@@ -495,6 +498,9 @@ pub(super) fn close_failed(live: &Arc<Mutex<Live>>, session: &str, run_id: &str,
             .filter(|r| !r.is_empty())
         {
             doc["requested_reads"] = json!(reads);
+        }
+        if let Some(profile) = submission.settings["profile"].as_str() {
+            doc["requested_profile"] = json!(profile);
         }
         if let Some(task) = submission.settings["task"].as_str() {
             doc["requested_task"] = json!(task);

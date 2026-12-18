@@ -1302,6 +1302,48 @@ fn a_skill_load_is_in_the_result_the_session_and_the_audit_log() {
 }
 
 #[test]
+fn explicit_profile_overrides_binding_and_is_part_of_retry_identity() {
+    let (url, gateway) = loopback(vec![stream(STREAM)]);
+    let dir = fixture(&url);
+    let check = |name: &str| exec(&dir, &["--check", "--profile", name]);
+    assert_eq!(code(&check("invalid name")), 2);
+    assert_eq!(code(&check("quick")), 3);
+    fs::write(dir.join("state/profiles.json"), r#"{
+        "version":1,
+        "profiles":{"quick":{"model":"Follow decisive branches.","sampling":{"top_k":4}},"usual":{"task":"Review every branch."}},
+        "bindings":[{"gateway":"local","model":"vendor/model","origin":"exec","profile":"usual"}]
+    }"#).unwrap();
+    assert_eq!(code(&check("unknown")), 3);
+    assert_eq!(code(&check("quick")), 0);
+    assert_eq!(
+        code(&exec(
+            &dir,
+            &["--check", "--profile", "quick", "--task", "build"]
+        )),
+        2
+    );
+    let args = ["-p", "inspect", "--run-id", "named", "--format", "json"];
+    let run = exec(&dir, &[&args[..], &["--profile", "quick"]].concat());
+    assert_eq!(code(&run), 0, "{}", err(&run));
+    let doc: serde_json::Value = serde_json::from_str(&out(&run)).unwrap();
+    assert_eq!(doc["requested_profile"], "quick");
+    assert!(doc.get("requested_task").is_none());
+    let requests = gateway.join().unwrap();
+    assert!(requests[0].contains("Follow decisive branches."));
+    assert!(!requests[0].contains("Review every branch."));
+    assert_eq!(request_body(&requests[0])["top_k"], 4);
+    let session = sessions(&dir)[0]["id"].as_str().unwrap().to_string();
+    let retry = |flags: &[&str]| exec(&dir, &[&args[..], &["--session", &session], flags].concat());
+    assert_eq!(code(&retry(&["--profile", "quick"])), 0);
+    for flags in [&["--profile", "usual"][..], &[]] {
+        let conflict = retry(flags);
+        assert_eq!(code(&conflict), 7, "{}", err(&conflict));
+        assert!(err(&conflict).contains("different profile"));
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn explicit_task_selects_guidance_and_is_part_of_retry_identity() {
     let (url, gateway) = loopback(vec![stream(STREAM)]);
     let dir = fixture(&url);

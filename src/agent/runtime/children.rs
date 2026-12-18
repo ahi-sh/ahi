@@ -323,6 +323,7 @@ impl delegate::LocalDelegator for ChildLauncher {
             prompt: prompt.to_owned(),
             reads: Vec::new(),
             task: None,
+            profile: None,
             skills: Vec::new(),
             run_id: Some(child_run.clone()),
             prompt_sha256: None,

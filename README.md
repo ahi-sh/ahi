@@ -146,9 +146,9 @@ Every subcommand also accepts global flags: `-c/--config <path>` selects the con
 | [`ahi precommit install`, `ahi precommit uninstall`](#ahi-precommit-install--uninstall) | Hook shim commands; not implemented, exit 1. |
 | [`ahi update`](#ahi-update) | Replace the binary with the latest attested release archive. |
 | [`ahi tools list`, `ahi tools examples [list\|show [<name>]]`, `ahi tools init [--example <name>] [--write]`](#ahi-tools) | Show the working directory's chat tool policy, show the shipped examples, or write one into the working directory. |
-| [`ahi --session <id>` / `ahi tui [--refresh] [--session <id>] [--no-history]`](#ahi-tui) | Pick models, register gateways and run local chat with policy checks. |
+| [`ahi --session <id>` / `ahi tui [--refresh] [--session <id>] [--no-history] [--profile NAME \| --task LABEL]`](#ahi-tui) | Pick models, register gateways and run local chat with policy checks. |
 | [`ahi session list\|show\|export\|import`](#ahi-session) | List recorded sessions, print one, copy one out of the store, or bring one in. |
-| [`ahi exec --model <gateway/model> (-p <text> \| --prompt-file <path> \| stdin)`](#ahi-exec) | Run one local turn with policy checks, a recorded result and an exit code. |
+| [`ahi exec --model <gateway/model> [--profile NAME \| --task LABEL] (-p <text> \| --prompt-file <path> \| stdin)`](#ahi-exec) | Run one local turn with policy checks, a recorded result and an exit code. |
 | [`ahi login`](#ahi-login) | Sign in with ChatGPT in the browser. |
 | [`ahi dev [build\|run\|shell\|status\|clean]`](#ahi-dev) | Open a shell, or run a command, in the published development image with the working directory mounted. |
 | [`ahi sandbox check`](#ahi-sandbox) | Report the containment backend this host offers and whether an outer sandbox is already active. |
@@ -295,7 +295,9 @@ Press **`/`** in **Chat, Models, or Catalog** to open the same **Commands** popu
 
 #### Model instructions
 
-Use an optional [prompt and sampling profile](docs/MODEL_CONTEXT.md#prompt-and-sampling-profiles) to tailor a gateway and model for chat, headless execution or a specific execution mode. Store `profiles.json` next to `models.json`. A missing file or unmatched selection keeps the standard behavior.
+Use an optional [prompt and sampling profile](docs/MODEL_CONTEXT.md#prompt-and-sampling-profiles) to tailor a gateway and model for chat, headless execution or a specific execution mode. Store `profiles.json` next to `models.json`. Use `/profile` to pick a named profile or `/task` to pick a task bound to the current model and mode. Use `/profile @auto` to restore automatic bindings. Neither picker changes permissions or thinking level.
+
+Start with `ahi tui --profile NAME` or `ahi tui --task LABEL`. The same flags work with `ahi exec`. Choose one per invocation. An explicit selection must resolve before inference. With neither flag, a missing file or unmatched binding keeps the standard behavior.
 
 Each turn loads optional operator `~/.agents/AGENTS.md` and repository-root `AGENTS.md` instructions. The model also receives a summary of its selected mode, available tools, command prefixes, and path restrictions, generated from the effective policy. Repository guidance overrides operator defaults for project matters; permission checks remain enforced by the mode and policy. Instructions stay fixed through a turn and refresh on the next one. See [Model instructions and capabilities](docs/MODEL_CONTEXT.md) for precedence, file limits, service behavior, and verification.
 

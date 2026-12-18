@@ -43,10 +43,13 @@ pub fn run(
     actions: Option<&Path>,
     resume: Option<&str>,
     record: bool,
+    task: Option<&str>,
+    profile: Option<&str>,
 ) -> Result<RunOutput> {
     if !record && resume.is_some() {
         return Err(Error::new("--no-history cannot be combined with --session"));
     }
+    let choice = chat::ProfileChoice::from_args(task, profile)?;
     let appearance = chat::appearance::Appearance::load(&state.config)?;
     let actions =
         match actions {
@@ -116,10 +119,11 @@ pub fn run(
                 actions.as_deref(),
                 record,
                 appearance,
+                choice,
                 reopen,
             )?,
             Selected::Resumed(id) => {
-                chat::interact_resumed(state, &id, actions.as_deref(), appearance, reopen)?
+                chat::interact_resumed(state, &id, actions.as_deref(), appearance, choice, reopen)?
             }
         };
         if !exit.conversation.is_empty() {

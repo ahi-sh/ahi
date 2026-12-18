@@ -17,6 +17,9 @@ mod location;
 mod mode;
 mod open;
 mod preferences;
+mod profile;
+use profile::ChatBackend;
+pub(crate) use profile::ProfileChoice;
 mod program_resume;
 mod queue;
 mod scroll_navigation;
@@ -89,6 +92,7 @@ enum SessionEnd {
 
 /// Screen state, independent of the terminal.
 struct ChatScreen {
+    profile_choice: ProfileChoice,
     modes: mode::Modes,
     state_dir: Directories,
     selection: Selection,
@@ -687,6 +691,7 @@ impl ChatScreen {
 
     fn new(state_dir: &Directories, selection: &str) -> Self {
         let mut screen = Self {
+            profile_choice: ProfileChoice::Auto,
             modes: mode::Modes::default(),
             runtime: None,
             task_updates: None,
@@ -893,10 +898,14 @@ impl ChatScreen {
     }
 
     fn thinking_label(&self) -> String {
-        self.settings_menu.thinking.label(self.thinking)
+        let level = self.settings_menu.thinking.label(self.thinking);
+        match self.profile_choice {
+            ProfileChoice::Auto => level,
+            _ => format!("{level} · {}", self.profile_choice.label()),
+        }
     }
 
-    fn choose_model(&mut self, chosen: &str, backend: &mut dyn CompletionBackend) {
+    fn choose_model(&mut self, chosen: &str, backend: &mut dyn ChatBackend) {
         let next = parse_selection(chosen);
         if next == self.selection {
             self.refresh_thinking_choices();
@@ -916,6 +925,9 @@ impl ChatScreen {
     fn set_selection(&mut self, selection: &str) {
         let selection = parse_selection(selection);
         if selection != self.selection {
+            if self.profile_choice != ProfileChoice::Auto {
+                self.choose_profile(ProfileChoice::Auto);
+            }
             self.meters.context_tokens = None;
             self.meters.context_window = None;
             self.push_message(ChatMessage::model_change(
@@ -978,7 +990,7 @@ impl ChatScreen {
     fn apply_terminal_event(
         &mut self,
         event: Event,
-        backend: &mut dyn CompletionBackend,
+        backend: &mut dyn ChatBackend,
     ) -> Result<ScreenAction> {
         use crossterm::event::{KeyCode, KeyEventKind};
         if self.queue_view.is_some() {
@@ -1152,7 +1164,7 @@ impl ChatScreen {
     fn apply_action(
         &mut self,
         action: KeyAction,
-        backend: &mut dyn CompletionBackend,
+        backend: &mut dyn ChatBackend,
     ) -> Result<ScreenAction> {
         if !self.skill_menu.dismissed {
             if let Some(query) = self.input.skill_query() {
@@ -1221,6 +1233,7 @@ impl ChatScreen {
                         .is_some()
                         && (self.settings_menu.navigated
                             || text == "/"
+                            || matches!(text.as_str(), "/profile " | "/task ")
                             || matches!(command::parse(&text), ParsedCommand::Unknown { .. })) =>
                 {
                     // Preserve the draft and active turn, just like typed
@@ -1228,19 +1241,21 @@ impl ChatScreen {
                     let command = self
                         .settings_menu
                         .chosen(&text, CommandContext::Chat)
-                        .expect("matched command");
+                        .expect("matched command")
+                        .to_owned();
                     if self.turn.is_active()
                         && !matches!(
-                            command::parse(command),
+                            command::parse(&command),
                             ParsedCommand::Exit | ParsedCommand::Mode | ParsedCommand::RevokeTrust
                         )
                     {
                         return Ok(ScreenAction::Continue);
                     }
                     self.input_history.take(&mut self.input);
-                    self.input_history.remember(InputEditor::from_text(command));
+                    self.input_history
+                        .remember(InputEditor::from_text(&command));
                     self.dismiss_input_menus();
-                    return self.dispatch_command(command, backend);
+                    return self.dispatch_command(&command, backend);
                 }
                 _ => {}
             }
@@ -1627,7 +1642,7 @@ impl ChatScreen {
     /// per turn: the dequeued prompt goes through `send_transcript`, so it
     /// records, admits under the current mode, and reports like a typed one.
     /// Failure or cancellation holds pending work until explicit resume.
-    fn drain_prompt_queue(&mut self, backend: &mut dyn CompletionBackend) {
+    fn drain_prompt_queue(&mut self, backend: &mut dyn ChatBackend) {
         if self.turn.is_active() || self.queue_view.is_some() || self.modes.dialog.is_some() {
             return;
         }
@@ -1915,6 +1930,10 @@ impl ChatScreen {
     }
 
     fn admit_prompt(&mut self, backend: &dyn CompletionBackend) -> Result<bool> {
+        if let Err(error) = self.check_choice(&self.profile_choice) {
+            self.push_alert(format!("{error}. Draft kept."));
+            return Ok(false);
+        }
         if let (Some(runtime), Some(id)) = (&self.runtime, backend.session_id()) {
             if let Err(error) = runtime.check_chat(id) {
                 self.push_alert(error.message);
@@ -1941,7 +1960,7 @@ impl ChatScreen {
         Ok(true)
     }
 
-    fn submit_input(&mut self, backend: &mut dyn CompletionBackend) -> Result<ScreenAction> {
+    fn submit_input(&mut self, backend: &mut dyn ChatBackend) -> Result<ScreenAction> {
         let trimmed = self.input.contents();
         let trimmed = trimmed.trim();
         if matches!(trimmed, "/mode" | "/mode revoke" | "/workers" | "/tasks")
@@ -1998,7 +2017,7 @@ impl ChatScreen {
         Ok(ScreenAction::Continue)
     }
 
-    fn send_transcript(&mut self, backend: &mut dyn CompletionBackend) {
+    fn send_transcript(&mut self, backend: &mut dyn ChatBackend) {
         self.resend_available = false;
         self.refresh_location();
         self.modes.active = Some(self.modes.selected.clone());
@@ -2021,7 +2040,7 @@ impl ChatScreen {
         };
         self.meters.context_tokens = None;
         self.meters.context_window = None;
-        self.turn = TurnState::start(backend.submit(request));
+        self.turn = TurnState::start(backend.submit_choice(request, &self.profile_choice));
         self.report_status(crate::osc7501::State::Working, "");
     }
 
@@ -2065,7 +2084,7 @@ impl ChatScreen {
     fn dispatch_command(
         &mut self,
         text: &str,
-        backend: &mut dyn CompletionBackend,
+        backend: &mut dyn ChatBackend,
     ) -> Result<ScreenAction> {
         match command::parse(text) {
             ParsedCommand::Mode => {
@@ -2183,6 +2202,28 @@ impl ChatScreen {
             }
             ParsedCommand::Select => {
                 self.enter_selection_mode();
+                Ok(ScreenAction::Continue)
+            }
+            ParsedCommand::Profile(None) => {
+                self.open_profiles(false);
+                Ok(ScreenAction::Continue)
+            }
+            ParsedCommand::Task(None) => {
+                self.open_profiles(true);
+                Ok(ScreenAction::Continue)
+            }
+            ParsedCommand::Profile(Some(name)) | ParsedCommand::Task(Some(name))
+                if name == "@auto" =>
+            {
+                self.choose_profile(ProfileChoice::Auto);
+                Ok(ScreenAction::Continue)
+            }
+            ParsedCommand::Profile(Some(name)) => {
+                self.choose_profile(ProfileChoice::Named(name));
+                Ok(ScreenAction::Continue)
+            }
+            ParsedCommand::Task(Some(task)) => {
+                self.choose_profile(ProfileChoice::Task(task));
                 Ok(ScreenAction::Continue)
             }
             ParsedCommand::ShowThinking => {
@@ -2533,7 +2574,7 @@ impl ChatScreen {
         self.push_message(ChatMessage::new(TranscriptRole::Alert, text));
     }
 
-    fn close_active_turn(&mut self, backend: &mut dyn CompletionBackend) -> Result<()> {
+    fn close_active_turn(&mut self, backend: &mut dyn ChatBackend) -> Result<()> {
         if !self.turn.is_active() {
             return Ok(());
         }
@@ -2589,7 +2630,7 @@ impl ChatScreen {
         }
     }
 
-    fn cancel_response(&mut self, backend: &mut dyn CompletionBackend) {
+    fn cancel_response(&mut self, backend: &mut dyn ChatBackend) {
         self.prompt_queue_held = true;
         self.interrupt_command();
         backend.cancel();
@@ -2678,6 +2719,7 @@ pub(crate) fn interact(
     actions: Option<&Path>,
     record: bool,
     appearance: appearance::Appearance,
+    choice: ProfileChoice,
     reopen_picker: impl FnMut(
         PickerView,
         &str,
@@ -2694,6 +2736,7 @@ pub(crate) fn interact(
         record,
         actions,
         appearance,
+        choice,
         reopen_picker,
     )
 }
@@ -2703,6 +2746,7 @@ pub(crate) fn interact_resumed(
     session_id: &str,
     actions: Option<&Path>,
     appearance: appearance::Appearance,
+    choice: ProfileChoice,
     reopen_picker: impl FnMut(
         PickerView,
         &str,
@@ -2723,6 +2767,7 @@ pub(crate) fn interact_resumed(
         true,
         actions,
         appearance,
+        choice,
         reopen_picker,
     )
 }
@@ -2736,6 +2781,7 @@ fn interact_screen(
     record: bool,
     actions: Option<&Path>,
     appearance: appearance::Appearance,
+    choice: ProfileChoice,
     mut reopen_picker: impl FnMut(
         PickerView,
         &str,
@@ -2768,6 +2814,8 @@ fn interact_screen(
         &state_dir.state,
         screen.actions_file.as_deref(),
     )?;
+    screen.check_choice(&choice)?;
+    screen.profile_choice = choice;
     screen.appearance = appearance;
     screen.push_header();
     screen.report_status(crate::osc7501::State::Idle, "");
@@ -2830,7 +2878,7 @@ fn interact_screen(
 fn session_loop(
     terminal: &mut crate::term::DefaultTerminal,
     screen: &mut ChatScreen,
-    backend: &mut dyn CompletionBackend,
+    backend: &mut dyn ChatBackend,
     mut resume: Option<&mut program_resume::Reporter>,
 ) -> Result<SessionEnd> {
     // Each terminal entry starts with capture disabled, including picker return.
@@ -3225,6 +3273,17 @@ mod tests {
         requests: Vec<ChatRequest>,
     }
 
+    impl ChatBackend for RecordingBackend {
+        fn submit_choice(
+            &mut self,
+            request: ChatRequest,
+            choice: &ProfileChoice,
+        ) -> Receiver<ResponseEvent> {
+            assert_eq!(choice, &ProfileChoice::Auto);
+            self.submit(request)
+        }
+    }
+
     impl CompletionBackend for RecordingBackend {
         fn submit(&mut self, request: ChatRequest) -> Receiver<ResponseEvent> {
             self.requests.push(request);
@@ -3239,6 +3298,17 @@ mod tests {
         requests: Vec<ChatRequest>,
         sender: Option<mpsc::Sender<ResponseEvent>>,
         cancels: usize,
+    }
+
+    impl ChatBackend for HangingBackend {
+        fn submit_choice(
+            &mut self,
+            request: ChatRequest,
+            choice: &ProfileChoice,
+        ) -> Receiver<ResponseEvent> {
+            assert_eq!(choice, &ProfileChoice::Auto);
+            self.submit(request)
+        }
     }
 
     impl CompletionBackend for HangingBackend {
@@ -3540,6 +3610,104 @@ mod tests {
 
     fn screen_in(state: &Path) -> ChatScreen {
         ChatScreen::load(&Directories::single_root(state), "openai/gpt-4.1")
+    }
+
+    #[test]
+    fn invalid_profile_keeps_the_choice_and_a_missing_profile_keeps_the_draft() {
+        let state = crate::fixture_directory::create_unique_fixture_directory("profile-draft");
+        let mut screen = screen_in(&state);
+        let mut backend = RecordingBackend {
+            requests: Vec::new(),
+        };
+        let config = state.join("profiles.json");
+        fs::write(
+            &config,
+            r#"{"version":1,"profiles":{"quick":{"model":"Be brief"}}}"#,
+        )
+        .unwrap();
+        for command in ["/profile quick", "/profile missing", "/task missing"] {
+            screen.set_input_text(command);
+            screen.submit_input(&mut backend).unwrap();
+            assert_eq!(screen.profile_choice, ProfileChoice::Named("quick".into()));
+        }
+        fs::remove_file(config).unwrap();
+        screen.set_input_text("keep this draft");
+        screen.submit_input(&mut backend).unwrap();
+        assert_eq!(screen.input_text(), "keep this draft");
+        assert!(backend.requests.is_empty());
+        screen.choose_model("other/model", &mut backend);
+        assert_eq!(screen.profile_choice, ProfileChoice::Auto);
+        let _ = fs::remove_dir_all(state);
+    }
+
+    #[test]
+    fn profile_picker_and_task_switch_only_change_next_turn_selection() {
+        use crossterm::event::KeyCode;
+        let state = crate::fixture_directory::create_unique_fixture_directory("profile-picker");
+        let dirs = Directories::single_root(&state);
+        let (mut backend, provider) = local_chat(
+            &state,
+            vec![text_stream("one"), text_stream("two"), text_stream("three")],
+            true,
+            None,
+        );
+        fs::write(state.join("profiles.json"), json!({
+            "version":1,
+            "profiles":{"quick":{"model":"Short answers"},"review":{"task":"Review the changes"}},
+            "bindings":[
+                {"gateway":"fixture","model":"gpt-4.1","origin":"tui","task":"audit","profile":"review"},
+                {"gateway":"fixture","model":"gpt-5","origin":"tui","task":"other","profile":"quick"}
+            ]
+        }).to_string()).unwrap();
+        let mut screen = ChatScreen::load(&dirs, "fixture/gpt-4.1");
+        screen.workspace_root = state.clone();
+        let mode = screen.modes.selected.clone();
+        let thinking = screen.thinking;
+        for (command, expected) in [
+            ("/profile", ProfileChoice::Named("review".into())),
+            ("/task", ProfileChoice::Task("audit".into())),
+            ("/profile @auto", ProfileChoice::Auto),
+        ] {
+            screen.set_input_text(command);
+            press(&mut screen, &mut backend, KeyCode::Enter);
+            if command == "/profile" {
+                assert_eq!(screen.input_text(), "/profile ");
+                press(&mut screen, &mut backend, KeyCode::Down);
+                press(&mut screen, &mut backend, KeyCode::Enter);
+            } else if command == "/task" {
+                assert_eq!(
+                    screen.settings_menu.profiles,
+                    ["/task audit", "/task @auto"]
+                );
+                press(&mut screen, &mut backend, KeyCode::Enter);
+            }
+            assert_eq!(screen.profile_choice, expected);
+            assert_eq!(screen.modes.selected, mode);
+            assert_eq!(screen.thinking, thinking);
+            screen.set_input_text("test");
+            press(&mut screen, &mut backend, KeyCode::Enter);
+            poll_until(&mut screen, |s| !s.turn.is_active());
+        }
+        provider.join().unwrap();
+        let stored = session::open_store(&dirs)
+            .open(backend.session_id().unwrap())
+            .unwrap();
+        let results: Vec<_> = stored
+            .entries()
+            .iter()
+            .filter_map(|entry| match &entry.kind {
+                session::Kind::Turn(turn) => Some(&turn.result),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(results.len(), 3);
+        assert_eq!(results[0]["requested_profile"], "review");
+        assert_eq!(results[1]["requested_task"], "audit");
+        assert!(results[1].get("requested_profile").is_none());
+        assert!(results[2].get("requested_task").is_none());
+        assert!(results[2].get("requested_profile").is_none());
+        drop(backend);
+        let _ = fs::remove_dir_all(state);
     }
 
     #[test]
@@ -5700,7 +5868,7 @@ mod tests {
 
     fn press(
         screen: &mut ChatScreen,
-        backend: &mut dyn CompletionBackend,
+        backend: &mut dyn ChatBackend,
         code: crossterm::event::KeyCode,
     ) -> ScreenAction {
         screen

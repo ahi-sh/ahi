@@ -105,10 +105,28 @@ impl ChatSession {
         Ok(id)
     }
 
+    pub(crate) fn submit_selected(
+        &mut self,
+        request: ChatRequest,
+        task: Option<String>,
+        profile: Option<String>,
+    ) -> Receiver<ResponseEvent> {
+        let (sender, receiver) = mpsc::channel();
+        if let Err(error) = self.start(request, sender.clone(), task, profile) {
+            let _ = sender.send(ResponseEvent::Failed {
+                kind: error_kind(error.kind),
+                message: error.message,
+            });
+        }
+        receiver
+    }
+
     fn start(
         &mut self,
         request: ChatRequest,
         sender: mpsc::Sender<ResponseEvent>,
+        task: Option<String>,
+        profile: Option<String>,
     ) -> RuntimeResult<()> {
         let prompt = request
             .messages
@@ -131,7 +149,8 @@ impl ChatSession {
         let turn = TurnRequest {
             mode: request.mode,
             reads: Vec::new(),
-            task: None,
+            task,
+            profile,
             skills: request.skills,
             prompt,
             run_id: None,
@@ -156,14 +175,7 @@ impl CompletionBackend for ChatSession {
         self.session.as_deref().filter(|_| self.recorded)
     }
     fn submit(&mut self, request: ChatRequest) -> Receiver<ResponseEvent> {
-        let (sender, receiver) = mpsc::channel();
-        if let Err(error) = self.start(request, sender.clone()) {
-            let _ = sender.send(ResponseEvent::Failed {
-                kind: error_kind(error.kind),
-                message: error.message,
-            });
-        }
-        receiver
+        self.submit_selected(request, None, None)
     }
     fn switch_model(
         &mut self,

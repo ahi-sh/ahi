@@ -85,6 +85,7 @@ pub struct Options {
     /// `gateway/model`.
     pub model: String,
     pub task: Option<String>,
+    pub profile: Option<String>,
     pub reads: Vec<String>,
     pub prompt: Option<String>,
     pub prompt_file: Option<PathBuf>,
@@ -137,6 +138,18 @@ fn execute(state: &Directories, options: &Options) -> Outcome<Exit> {
     {
         return Err(usage(
             "--task requires 1 to 64 ASCII letters, digits, dots, underscores or hyphens",
+        ));
+    }
+    if options.task.is_some() && options.profile.is_some() {
+        return Err(usage("--task and --profile cannot be combined"));
+    }
+    if options
+        .profile
+        .as_deref()
+        .is_some_and(|name| !crate::agent::backend::valid_task(name))
+    {
+        return Err(usage(
+            "--profile requires 1 to 64 ASCII letters, digits, dots, underscores or hyphens",
         ));
     }
     if options.reads.len() > 16
@@ -249,6 +262,7 @@ fn execute(state: &Directories, options: &Options) -> Outcome<Exit> {
                     &selection,
                     connection.protocol,
                     options.task.as_deref(),
+                    options.profile.as_deref(),
                 )?;
                 connection.check_thinking(thinking.as_deref().unwrap_or("default"))
             })
@@ -281,6 +295,7 @@ fn execute(state: &Directories, options: &Options) -> Outcome<Exit> {
     let request = TurnRequest {
         mode: Default::default(),
         task: options.task.clone(),
+        profile: options.profile.clone(),
         reads: options.reads.clone(),
         skills: options.skills.clone(),
         prompt,

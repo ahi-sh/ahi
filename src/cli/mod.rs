@@ -139,6 +139,8 @@ enum Command {
     /// requests. In a terminal, Enter saves the selection and opens the chat.
     /// In a pipe, the providers and catalog membership are printed instead.
     Tui {
+        #[command(flatten)]
+        selection: ProfileArgs,
         /// Refresh the reference catalogs first.
         #[arg(long)]
         refresh: bool,
@@ -211,14 +213,31 @@ struct VersionArgs {
     field: Option<String>,
 }
 
+fn profile_label(value: &str) -> Result<String, &'static str> {
+    if crate::agent::backend::valid_task(value) {
+        Ok(value.to_owned())
+    } else {
+        Err("expected 1 to 64 ASCII letters, digits, dots, underscores or hyphens")
+    }
+}
+
+#[derive(clap::Args, Default)]
+struct ProfileArgs {
+    /// Select an operator-defined task binding from profiles.json.
+    #[arg(long, value_name = "LABEL", conflicts_with = "profile", value_parser = profile_label)]
+    task: Option<String>,
+    /// Select a named prompt and sampling profile from profiles.json.
+    #[arg(long, value_name = "NAME", value_parser = profile_label)]
+    profile: Option<String>,
+}
+
 #[derive(clap::Args)]
 struct ExecArgs {
     /// Gateway and model as gateway/model-id, curated in models.json.
     #[arg(long, value_name = "GATEWAY/MODEL")]
     model: String,
-    /// Select an operator-defined task binding from profiles.json.
-    #[arg(long, value_name = "LABEL")]
-    task: Option<String>,
+    #[command(flatten)]
+    selection: ProfileArgs,
     /// Request a read_file first page before inference (repeatable, up to 16).
     #[arg(long = "read", value_name = "PATH")]
     reads: Vec<String>,
@@ -441,6 +460,7 @@ pub fn run() -> ExitCode {
         return ExitCode::from(2);
     }
     let command = cli.command.take().unwrap_or_else(|| Command::Tui {
+        selection: ProfileArgs::default(),
         refresh: false,
         tools: None,
         resume: cli.session.clone(),
@@ -479,6 +499,7 @@ pub fn run() -> ExitCode {
             precommit::migrate_config(cli.config.as_deref(), args.write, args.force)
         }
         Command::Tui {
+            selection,
             refresh,
             tools,
             resume,
@@ -489,6 +510,7 @@ pub fn run() -> ExitCode {
             tools.as_deref(),
             resume.as_deref(),
             !no_history,
+            selection,
         ),
         Command::Session { command } => session(&cli, command),
         Command::Exec(args) => exec(&cli, args),
@@ -716,6 +738,7 @@ fn tui(
     actions: Option<&std::path::Path>,
     resume: Option<&str>,
     record: bool,
+    selection: &ProfileArgs,
 ) -> ExitCode {
     let state = match directories(cli) {
         Ok(dirs) => dirs,
@@ -724,7 +747,15 @@ fn tui(
             return ExitCode::from(1);
         }
     };
-    match crate::tui::run(&state, refresh, actions, resume, record) {
+    match crate::tui::run(
+        &state,
+        refresh,
+        actions,
+        resume,
+        record,
+        selection.task.as_deref(),
+        selection.profile.as_deref(),
+    ) {
         Ok(output) => {
             if !output.text.is_empty() {
                 println!("{}", output.text);
@@ -766,7 +797,8 @@ fn exec(cli: &Cli, args: &ExecArgs) -> ExitCode {
     };
     let options = crate::exec::Options {
         model: args.model.clone(),
-        task: args.task.clone(),
+        task: args.selection.task.clone(),
+        profile: args.selection.profile.clone(),
         reads: args.reads.clone(),
         prompt: args.prompt.clone(),
         prompt_file: args.prompt_file.clone(),
@@ -859,6 +891,28 @@ mod cli_tests {
     use super::*;
 
     const ID: &str = "01a1db77-ba18-74c2-b4cd-f05cf247eb76";
+
+    #[test]
+    fn tui_selects_one_profile_or_task() {
+        for option in ["--task", "--profile"] {
+            let cli = Cli::try_parse_from(["ahi", "tui", option, "quick"]).unwrap();
+            let Some(Command::Tui { selection, .. }) = cli.command else {
+                panic!("expected the TUI command");
+            };
+            assert_eq!(
+                selection.profile.as_deref(),
+                (option == "--profile").then_some("quick")
+            );
+            assert_eq!(
+                selection.task.as_deref(),
+                (option == "--task").then_some("quick")
+            );
+            assert!(Cli::try_parse_from(["ahi", "tui", option, "invalid label"]).is_err());
+        }
+        assert!(
+            Cli::try_parse_from(["ahi", "tui", "--profile", "quick", "--task", "lookup"]).is_err()
+        );
+    }
 
     #[test]
     fn session_entry_points_preserve_the_selected_id() {
