@@ -37,6 +37,7 @@ docs/*
 !docs/STORAGE_FIRST_RUNTIME.md
 !docs/SKILLS.md
 !docs/WORKSPACE_TRUST.md
+!docs/RETRIEVAL_MODES.md
 !docs/CHAT_QUEUE.md
 !docs/MODEL_CONTEXT.md
 !docs/SOURCE_SEARCH.md

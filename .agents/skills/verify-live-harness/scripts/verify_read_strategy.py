@@ -21,21 +21,9 @@ CODES = ["CT42", "GA57", "NV81", "WA19"]
 Call = tuple[str, dict]
 
 
-def verify(
-    binary: Path,
-    root: Path,
-    rounds: list[list[Call]],
-    *,
-    allowed: frozenset[str] = TOOLS,
-    denied: bool = False,
-    commands: tuple[list[str], ...] = (),
-    expected_paths: list[str] | None = None,
-    repeated_rounds: tuple[int, ...] = (),
-    request_limit: int | None = None,
-) -> int:
-    """Execute one read plan and recover the answer from the final request."""
-    bodies: list[bytes] = []
-    state, work = root / "state", root / "work"
+def write_legacy_policy(
+    work: Path, allowed: frozenset[str], commands: tuple[list[str], ...]
+) -> None:
     (work / "ahi.tools.yaml").write_text(
         "version: 1\ndefault: deny\nrules:\n"
         + "".join(
@@ -49,6 +37,31 @@ def verify(
             for index, argv in enumerate(commands)
         )
     )
+
+
+def verify(
+    binary: Path,
+    root: Path,
+    rounds: list[list[Call]],
+    *,
+    allowed: frozenset[str] = TOOLS,
+    mode: str | None = None,
+    expected_noise: int | None = None,
+    denied: bool = False,
+    commands: tuple[list[str], ...] = (),
+    expected_paths: list[str] | None = None,
+    repeated_rounds: tuple[int, ...] = (),
+    request_limit: int | None = None,
+) -> int:
+    """Execute one read plan and recover the answer from the final request."""
+    bodies: list[bytes] = []
+    state, work = root / "state", root / "work"
+    if mode:
+        example = Path(__file__).resolve().parents[4] / "examples/modes/retrieval.yaml"
+        policy = example.read_text().replace("default_mode: locate", f"default_mode: {mode}")
+        (work / "ahi.modes.yaml").write_text(policy)
+    else:
+        write_legacy_policy(work, allowed, commands)
 
     class Provider(BaseHTTPRequestHandler):
         def log_message(self, *args: object) -> None:
@@ -158,6 +171,8 @@ def verify(
         assert ["search_files" in result for result in results[:3]] == [
             False, "search_files" in allowed, False
         ]
+    if expected_noise is not None:
+        assert sum(result.count("unused") for result in results) == expected_noise
     if expected_paths is not None:
         discovery, = [
             m["content"] for m in json.loads(bodies[1])["messages"] if m["role"] == "tool"
@@ -168,8 +183,7 @@ def verify(
     return len(bodies[-1])
 
 
-def compare(binary: Path, root: Path, compare_commands: bool) -> None:
-    """Keep the operator prompt, available tools and files fixed across plans."""
+def station_fixture(root: Path) -> tuple[list[dict], dict]:
     (root / "state").mkdir()
     work = root / "work"
     (work / "records").mkdir(parents=True)
@@ -179,10 +193,51 @@ def compare(binary: Path, root: Path, compare_commands: bool) -> None:
         path = f"records/{number}.ini"
         (work / path).write_text("#" * 1024 + f"\n\n[station]\ncode={code}\n")
         files.append({"path": path})
-    reads = [("read_file", file) for file in files]
     search = {
         "path": "records", "pattern": "[station]", "literal": True, "context_lines": 1,
     }
+    return files, search
+
+
+def compare_modes(binary: Path, root: Path) -> None:
+    """Hold reads fixed across modes, then vary the selectivity of search."""
+    files, arguments = station_fixture(root)
+    records = root / "work/records"
+    reads = [("read_file", file) for file in files]
+    search = ("search_files", arguments)
+    scoped = ("search_files", {**arguments, "glob": "*.ini"})
+    wider = ("search_files", {**scoped[1], "context_lines": 2})
+    modes = {
+        "known": frozenset({"read_file"}),
+        "locate": frozenset({"read_file", "search_files"}),
+        "explore": frozenset({"read_file", "search_files", "find_files", "list_dir"}),
+    }
+    for mode, allowed in modes.items():
+        print(mode, "grouped reads", end="    ", flush=True)
+        verify(binary, root, [reads], mode=mode, allowed=allowed)
+        print(mode, "outside scope", end="    ", flush=True)
+        verify(binary, root, [[("read_file", {"path": "private.ini"})]],
+               mode=mode, allowed=allowed, denied=True)
+    print("known search denied", end="    ", flush=True)
+    verify(binary, root, [[search]], mode="known", allowed=modes["known"], denied=True)
+    for matches in (0, 8, 32):
+        (records / "notes.txt").write_text(("#" * 256 + "\n[station]\nunused\n") * matches)
+        for label, batch, noise in (
+            ("grouped reads", reads, 0),
+            ("search", [search], matches),
+            ("glob search", [scoped], 0),
+            ("glob search with two context lines", [wider], 0),
+        ):
+            print(f"locate {matches} extra matches {label}", end="    ", flush=True)
+            verify(binary, root, [batch], mode="locate", allowed=modes["locate"],
+                   expected_noise=noise)
+
+
+def compare(binary: Path, root: Path, compare_commands: bool) -> None:
+    """Keep the operator prompt, available tools and files fixed across plans."""
+    files, search = station_fixture(root)
+    work = root / "work"
+    reads = [("read_file", file) for file in files]
     plans = {
         "serial read_file": [[read] for read in reads],
         "grouped read_file": [reads],
@@ -252,7 +307,12 @@ if __name__ == "__main__":
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--compare-commands", action="store_true",
                         help="Also run installed rg, fd and sed on disposable files")
+    parser.add_argument("--compare-modes", action="store_true",
+                        help="Also compare the named retrieval modes and search noise")
     options = parser.parse_args()
     binary = options.binary.resolve(strict=True)
     with tempfile.TemporaryDirectory() as directory:
         compare(binary, Path(directory), options.compare_commands)
+    if options.compare_modes:
+        with tempfile.TemporaryDirectory() as directory:
+            compare_modes(binary, Path(directory))

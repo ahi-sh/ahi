@@ -53,6 +53,8 @@ uv run --offline --no-project .agents/skills/verify-live-harness/scripts/verify_
 
 The script creates disposable files, policies and sessions. It checks the same four codes for each plan, the exclusion and denial of `read_files` under a legacy grant, and denial of a private path. Expect five provider requests for serial reads and two for grouped calls or a search with context. On a 600-line file, only the second of three consecutive pages should suggest search, and only when search is available. Compare body sizes only within a policy group. Paths can change the byte counts.
 
+Append `--compare-modes` to compare the [retrieval modes](../../../docs/RETRIEVAL_MODES.md) with fixed reads and increasing numbers of unrelated search matches. Check that the INI glob excludes the unrelated matches.
+
 Append `--compare-commands` to run installed `rg`, `fd` and `sed` through scoped command rules in the fixture. If any executable is missing, run the native comparison alone. If the tool lists differ, check the selected binary and the effective schemas before changing guidance. A loopback bind error requires a host that permits local listeners.
 
 Scripted replies fix the tool choices. Use [recorded tool groups](../../../docs/MODEL_CONTEXT.md#inspect-a-recorded-turn) from an authorized session to diagnose actual model choices. Obtain explicit permission before running live inference.

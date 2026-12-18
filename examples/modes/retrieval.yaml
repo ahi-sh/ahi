@@ -1,0 +1,19 @@
+# Only files under records/ are in scope. Choose a default for ahi exec.
+version: 2
+default_mode: locate
+modes:
+  known:
+    allow:
+      files:
+        - tools: [read_file]
+          paths: [records]
+  locate:
+    allow:
+      files:
+        - tools: [read_file, search_files]
+          paths: [records]
+  explore:
+    allow:
+      files:
+        - tools: [read_file, search_files, list_dir, find_files]
+          paths: [records]
