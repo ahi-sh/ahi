@@ -23,7 +23,7 @@ Install a prebuilt release in your user account on Linux, macOS or Windows. The 
 Run in a terminal on Linux **x86_64** or **aarch64**, or on **Apple Silicon** macOS:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/ahi-sh/ahi/main/scripts/install.sh | bash
+curl -fsSL https://ahi.sh/install.sh | bash
 ```
 
 The installer puts `ahi` in `~/.local/bin` without sudo. If needed, it adds the default directory to the shell startup file for Bash or Zsh. Open a new terminal, or add the directory to your current shell's PATH. For Bash or Zsh, run `export PATH="$HOME/.local/bin:$PATH"`.
@@ -33,7 +33,7 @@ The installer puts `ahi` in `~/.local/bin` without sudo. If needed, it adds the 
 Run in PowerShell on **x86_64** Windows:
 
 ```powershell
-irm https://raw.githubusercontent.com/ahi-sh/ahi/main/scripts/install.ps1 | iex
+irm https://ahi.sh/install.ps1 | iex
 ```
 
 The installer puts `ahi.exe` in `%LOCALAPPDATA%\ahi\bin` and adds that directory to the current account's PATH. Administrator access is unnecessary. The binary is unsigned, so SmartScreen may prompt on first run.
