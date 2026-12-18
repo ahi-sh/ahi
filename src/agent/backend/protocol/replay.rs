@@ -51,6 +51,10 @@ pub(super) struct Exchanges {
 
 impl Exchanges {
     pub(super) fn of(messages: &[ChatMessage]) -> Self {
+        Self::with_trigger(messages, FOLD_TRIGGER_BYTES)
+    }
+
+    fn with_trigger(messages: &[ChatMessage], trigger: usize) -> Self {
         let mut paired_results = BitSet::new(messages.len());
         let mut answered = Vec::new();
         // Record `(result_msg_index, assistant_msg_index, &ToolCall, content_len)`
@@ -91,8 +95,8 @@ impl Exchanges {
             }
         }
         answered.sort_unstable();
-        let folded = if total_result_bytes > FOLD_TRIGGER_BYTES {
-            compute_superseded_folds(&paired_meta)
+        let folded = if total_result_bytes > trigger {
+            compute_superseded_folds(&paired_meta, messages)
         } else {
             HashMap::new()
         };
@@ -135,7 +139,10 @@ impl Exchanges {
 /// Identify strictly superseded large tool results by scanning backwards from
 /// newest assistant batch to oldest. Never folds results from the latest
 /// assistant batch, and never lets a call supersede a sibling in the same batch.
-fn compute_superseded_folds(paired: &[(usize, usize, &ToolCall, usize)]) -> HashMap<usize, String> {
+fn compute_superseded_folds(
+    paired: &[(usize, usize, &ToolCall, usize)],
+    messages: &[ChatMessage],
+) -> HashMap<usize, String> {
     let mut folded = HashMap::new();
     let Some(&(_, latest_assistant, _, _)) = paired.last() else {
         return folded;
@@ -145,7 +152,7 @@ fn compute_superseded_folds(paired: &[(usize, usize, &ToolCall, usize)]) -> Hash
     // exact repeat keys seen in strictly later assistant batches.
     let mut mutated_paths: HashSet<String> = HashSet::new();
     let mut global_mutation = false;
-    let mut seen_repeat_keys: HashSet<String> = HashSet::new();
+    let mut seen_repeat_keys: HashSet<RepeatKey<'_>> = HashSet::new();
 
     // Process one assistant batch at a time from newest to oldest.
     let mut end = paired.len();
@@ -162,13 +169,13 @@ fn compute_superseded_folds(paired: &[(usize, usize, &ToolCall, usize)]) -> Hash
                 if byte_len < MIN_FOLDABLE_BYTES {
                     continue;
                 }
-                let repeat_key = call_repeat_key(call);
+                let repeat_key = repeat_key(call, &messages[result_idx]);
                 let read_target = call_read_path(call);
                 let superseded_reason = if let Some(path) = read_target.as_deref() {
                     if global_mutation || mutated_paths.contains(path) {
                         Some(format!("later edit of `{path}`"))
                     } else if repeat_key
-                        .as_deref()
+                        .as_ref()
                         .is_some_and(|k| seen_repeat_keys.contains(k))
                     {
                         Some(format!("newer read of `{path}`"))
@@ -176,7 +183,7 @@ fn compute_superseded_folds(paired: &[(usize, usize, &ToolCall, usize)]) -> Hash
                         None
                     }
                 } else if repeat_key
-                    .as_deref()
+                    .as_ref()
                     .is_some_and(|k| seen_repeat_keys.contains(k))
                 {
                     Some(format!("newer `{}` call", call.name))
@@ -196,8 +203,8 @@ fn compute_superseded_folds(paired: &[(usize, usize, &ToolCall, usize)]) -> Hash
         }
 
         // Commit this batch's keys/mutations only for strictly earlier batches.
-        for &(_, _, call, _) in batch {
-            if let Some(key) = call_repeat_key(call) {
+        for &(index, _, call, _) in batch {
+            if let Some(key) = repeat_key(call, &messages[index]) {
                 seen_repeat_keys.insert(key);
             }
             collect_mutated_paths(call, &mut mutated_paths, &mut global_mutation);
@@ -220,22 +227,36 @@ fn call_read_path(call: &ToolCall) -> Option<String> {
     }
 }
 
-fn call_repeat_key(call: &ToolCall) -> Option<String> {
-    match call.name.as_str() {
-        "read_file" => {
-            let path = call.arguments.get("path")?.as_str()?;
-            let offset = call
-                .arguments
-                .get("offset")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(1);
-            let limit = call
-                .arguments
-                .get("limit")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(250);
-            Some(format!("read_file:{path}:{offset}:{limit}"))
+#[derive(Eq, Hash, PartialEq)]
+enum RepeatKey<'a> {
+    Read(String, &'a str),
+    Operation(String),
+}
+
+fn repeat_key<'a>(call: &ToolCall, result: &'a ChatMessage) -> Option<RepeatKey<'a>> {
+    if call.name == "read_file" {
+        // The same path and range can return a different revision. Borrow the
+        // result so comparing evidence does not duplicate large buffers.
+        let (
+            TranscriptRole::Tool { exit_code: 0 },
+            Some(ToolPayload::Result { content, name, .. }),
+        ) = (&result.role, &result.tool)
+        else {
+            return None;
+        };
+        if name != &call.name || content.len() < MIN_FOLDABLE_BYTES {
+            return None;
         }
+        return Some(RepeatKey::Read(
+            serde_json::to_string(&call.arguments).ok()?,
+            content,
+        ));
+    }
+    operation_key(call).map(RepeatKey::Operation)
+}
+
+fn operation_key(call: &ToolCall) -> Option<String> {
+    match call.name.as_str() {
         "read_pdf" => {
             let path = call.arguments.get("path")?.as_str()?;
             let op = call
@@ -442,3 +463,6 @@ mod tests {
         assert_eq!(ex.replay_content(10, "test result: ok"), "test result: ok");
     }
 }
+
+#[cfg(test)]
+mod prepared_view;

@@ -199,6 +199,14 @@ If a search answers the question, skip the separate file read. If a match needs 
 
 [Read results](../src/tools/read_file.rs) retain the `[lines a-b of N]` header. Ordinary pages no longer suggest the next offset. The [tool loop](../src/agent/backend/tool_loop.rs) remembers the last line returned for each file in the preceding round. A consecutive page can suggest `search_files` when it starts at that line plus one, the file exceeds 250 lines, more lines remain and the suggestion fits the byte budget. This check skips slices and requires search to be available. It never blocks a read or runs a search itself. It cannot tell whether a result answers the question.
 
+### Replay of earlier reads
+
+Above 64 KiB of paired tool output, replay can replace superseded results
+of at least 1 KiB with short notices. A later `read_file` qualifies as a
+repeat only when both reads succeeded and their arguments and output match.
+A later edit can independently supersede a read. The session retains the
+original results. See the [prepared view experiment](RETRIEVAL_MODES.md#prepare-a-context-view-while-work-continues).
+
 ### Repeated retrieval in one turn
 
 The [runtime](../src/agent/backend/iteration/retrieval.rs) compares successful retrieval results after execution. It compares source lines by path, line number and text. For example, a search that returns lines 8–12 can cover a later read of lines 9–11. A read that also returns a new line 13 gets no advisory. Directory listings, file discovery and unrecognized output require the same tool, arguments and result.

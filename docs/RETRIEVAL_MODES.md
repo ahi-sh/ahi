@@ -108,3 +108,46 @@ the provider reuses no input.
 3. **Result reuse.** Try a session-local handle for a bounded search result.
    Request slices twice, then change the file or revoke access. Check for
    stale evidence and denied access before measuring bytes saved on rereads.
+
+## Prepare a context view while work continues
+
+Run the [offline experiment](../src/agent/backend/protocol/replay/prepared_view.rs)
+with the three provider encoders.
+
+```sh
+cargo test --locked --lib prepared_view -- --nocapture
+```
+
+The fixture uses 70% of ahi's 64 KiB paired tool-result threshold as a
+preparation trigger. This measures replay bytes, not model context capacity.
+Two identical 24 KiB reads cross the preparation trigger. A worker prepares
+a replacement for the older result. The foreground adds an assistant update
+and a new user constraint. The next invocation can use the prepared prefix
+and both new messages. A changed snapshot invalidates the replacement.
+
+| Serialized request | Before preparation | With prepared view |
+| --- | ---: | ---: |
+| Chat Completions | 50,186 | 25,724 |
+| Responses | 50,125 | 25,663 |
+| Anthropic Messages | 50,222 | 25,760 |
+
+These numbers cover one foreground request on duplicate-heavy input. The
+worker runs local replay logic. A separate test step appends summarization
+instructions to a copy and checks that removing the appended item restores
+the original request fields. No summary request is sent. The test measures
+neither provider cache reuse nor the cost or quality of a generated summary.
+
+The second case adds a changed read before injection. If the worker is
+pending at the threshold, the fixture waits for it. All three encoders keep
+both versions, including after another revision pushes the prepared view
+over the threshold again. Production replay now requires identical arguments
+and identical successful output for a repeated `read_file` to replace an
+earlier result. Existing rules for explicit edits and other tools still apply.
+Keeping changed evidence can increase request size.
+
+Background preparation remains test-only. Before enabling model summaries,
+measure the actual model budget, preserve complete tool exchanges and
+native reasoning blocks, and bound waiting by cancellation and the turn
+deadline. Treat summaries as derived evidence. Keep the original session
+and current operator policy authoritative. Compare cached input, summary
+cost, foreground wait and missed constraints against ordinary replay.
