@@ -99,7 +99,7 @@ esac
             home.mkdir()
             commands = root / "commands"
             commands.mkdir()
-            for name in ("bash", "mkdir", "mktemp", "rm", "tar", "chmod", "mv", "grep", "cp"):
+            for name in ("bash", "mkdir", "mktemp", "rm", "tar", "gzip", "chmod", "mv", "grep", "cp"):
                 (commands / name).symlink_to(shutil.which(name))
             uname = commands / "uname"
             uname.write_text('#!/bin/sh\ncase "$1" in -s) echo Linux;; -m) echo x86_64;; esac\n')
