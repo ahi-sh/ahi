@@ -16,27 +16,43 @@ Tool permissions depend on the selected workspace mode. Define named modes in `a
 
 **Upgrading from `v0.28.0` or earlier?** The first `ahi-sh` release requires [one manual upgrade](MIGRATING.md#one-manual-upgrade-after-the-github-organization-transfer). Do not bypass an attestation failure in the old updater.
 
-Install a prebuilt release in your user account on Linux, macOS or Windows. The installers download the latest stable release and verify its GitHub build provenance and SHA-256 checksum before replacing the executable. They require an authenticated [GitHub CLI (`gh`)](https://cli.github.com/). To set up `gh` without administrator access, extract the appropriate [portable GitHub CLI archive](https://github.com/cli/cli/releases/latest) into a user-writable directory, add its `bin` directory (or the directory containing `gh.exe` on Windows) to your user PATH, and run `gh auth login`.
+Install a prebuilt release in your user account on Linux, macOS or Windows. The installers download the latest stable release and verify its GitHub build provenance and SHA-256 checksum before replacing the executable. The installers reuse an existing [GitHub CLI (`gh`)](https://cli.github.com/) or download a pinned portable copy and check its SHA-256 digest. They prompt for GitHub login when needed. Each platform also has a separate GitHub CLI setup command.
 
 ### Linux and macOS
 
-Run in a terminal on Linux **x86_64** or **aarch64**, or on **Apple Silicon** macOS:
+Run in a terminal on Linux **x86_64** or **aarch64**, or on **Apple Silicon** macOS.
+
+Optional GitHub CLI setup:
+
+```sh
+curl -fsSL https://ahi.sh/install.sh | bash -s -- --gh-only
+```
+
+Install Ahi:
 
 ```sh
 curl -fsSL https://ahi.sh/install.sh | bash
 ```
 
-The installer puts `ahi` in `~/.local/bin` without sudo. If needed, it adds the default directory to the shell startup file for Bash or Zsh. Open a new terminal, or add the directory to your current shell's PATH. For Bash or Zsh, run `export PATH="$HOME/.local/bin:$PATH"`.
+The installer puts `ahi` and the portable `gh`, when needed, in `~/.local/bin` without sudo. If needed, it adds the default directory to the shell startup file for Bash or Zsh. Open a new terminal, or add the directory to your current shell's PATH. For Bash or Zsh, run `export PATH="$HOME/.local/bin:$PATH"`.
 
 ### Windows
 
-Run in PowerShell on **x86_64** Windows:
+Run in PowerShell on **x86_64** Windows.
+
+Optional GitHub CLI setup:
+
+```powershell
+& ([scriptblock]::Create((irm https://ahi.sh/install.ps1))) -GhOnly
+```
+
+Install Ahi:
 
 ```powershell
 irm https://ahi.sh/install.ps1 | iex
 ```
 
-The installer puts `ahi.exe` in `%LOCALAPPDATA%\ahi\bin` and adds that directory to the current account's PATH. Administrator access is unnecessary. The binary is unsigned, so SmartScreen may prompt on first run.
+The installer puts `ahi.exe` and the portable `gh.exe`, when needed, in `%LOCALAPPDATA%\ahi\bin` and adds that directory to the current account's PATH. Administrator access is unnecessary. The binary is unsigned, so SmartScreen may prompt on first run.
 
 ### Check and update
 
