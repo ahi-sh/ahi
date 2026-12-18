@@ -25,7 +25,7 @@ Run in a terminal on Linux **x86_64** or **aarch64**, or on **Apple Silicon** ma
 Optional GitHub CLI setup:
 
 ```sh
-curl -fsSL https://ahi.sh/install.sh | bash -s -- --gh-only
+curl -fsSL https://ahi.sh/install-gh.sh | bash
 ```
 
 Install Ahi:
@@ -43,7 +43,7 @@ Run in PowerShell on **x86_64** Windows.
 Optional GitHub CLI setup:
 
 ```powershell
-& ([scriptblock]::Create((irm https://ahi.sh/install.ps1))) -GhOnly
+irm https://ahi.sh/install-gh.ps1 | iex
 ```
 
 Install Ahi:
