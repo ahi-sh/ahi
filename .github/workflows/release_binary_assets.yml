@@ -314,6 +314,14 @@ jobs:
           echo "version smoke: ${version_output}"
           [ "$version_output" = "ahi ${VERSION}" ]
 
+      - name: verify user-local Windows installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.resolve_release_identity.outputs.version }}
+        run: |
+          & ./workflow_tree/tests/install-windows.ps1 -Archive "release_assets/ahi-${env:VERSION}-windows-x86_64.tar.gz" -Version $env:VERSION
+
       - name: record archive digest
         env:
           ARCHITECTURE: ${{ matrix.architecture }}

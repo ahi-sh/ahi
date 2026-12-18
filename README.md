@@ -16,62 +16,51 @@ Tool permissions depend on the selected workspace mode. Define named modes in `a
 
 **Upgrading from `v0.28.0` or earlier?** The first `ahi-sh` release requires [one manual upgrade](MIGRATING.md#one-manual-upgrade-after-the-github-organization-transfer). Do not bypass an attestation failure in the old updater.
 
-Every platform can install from crates.io with Rust 1.88 or newer from [rustup](https://rustup.rs/):
+Install a prebuilt release in your user account on Linux, macOS or Windows. The installers download the latest stable release and verify its GitHub build provenance and SHA-256 checksum before replacing the executable. They require an authenticated [GitHub CLI (`gh`)](https://cli.github.com/). To set up `gh` without administrator access, extract the appropriate [portable GitHub CLI archive](https://github.com/cli/cli/releases/latest) into a user-writable directory, add its `bin` directory (or the directory containing `gh.exe` on Windows) to your user PATH, and run `gh auth login`.
+
+### Linux and macOS
+
+Run in a terminal on Linux **x86_64** or **aarch64**, or on **Apple Silicon** macOS:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/ahi-sh/ahi/main/scripts/install.sh | bash
+```
+
+The installer puts `ahi` in `~/.local/bin` without sudo. If needed, it adds the default directory to the shell startup file for Bash or Zsh. Open a new terminal, or add the directory to your current shell's PATH. For Bash or Zsh, run `export PATH="$HOME/.local/bin:$PATH"`.
+
+### Windows
+
+Run in PowerShell on **x86_64** Windows:
+
+```powershell
+irm https://raw.githubusercontent.com/ahi-sh/ahi/main/scripts/install.ps1 | iex
+```
+
+The installer puts `ahi.exe` in `%LOCALAPPDATA%\ahi\bin` and adds that directory to the current account's PATH. Administrator access is unnecessary. The binary is unsigned, so SmartScreen may prompt on first run.
+
+### Check and update
+
+```sh
+ahi --version
+ahi update
+```
+
+`ahi update` verifies the next release's provenance and checksum with `gh` before replacing the binary. To install a specific release with either installer, set `AHI_INSTALL_TAG` to a stable tag such as `v0.45.0`. Set `AHI_INSTALL_DIR` to override the binary directory. Check which copy your shell selects with `command -v ahi` on Linux or macOS, or `Get-Command ahi` in PowerShell.
+
+### Other installation methods
+
+The [release archives](https://github.com/ahi-sh/ahi/releases/latest) can also be downloaded and installed manually. [Verify both the checksum and the GitHub build-provenance attestation](#verifying-downloads) before extracting and putting `ahi` or `ahi.exe` on your user PATH.
+
+Every platform, including Intel Macs, can install from crates.io with Rust 1.88 or newer from [rustup](https://rustup.rs/):
 
 ```sh
 cargo install ahi --locked
 ahi --version
 ```
 
-Run the same command again to update. Linux, Windows, and Apple Silicon Macs can skip Cargo and use the prebuilt, attested archives below.
+Run the same Cargo command again to update a Cargo installation.
 
 For source search, symbol lookup, build diagnostics, or remote commands, run `ahi tools setup` after installing ahi. Choose the tools for the languages and hosts you use. [Tool installation guide](docs/ANALYSIS_TOOLS.md)
-
-### Linux
-
-Statically linked archives for **x86_64** and **aarch64** are on the [latest release](https://github.com/ahi-sh/ahi/releases/latest).
-
-1. Download `ahi-<version>-linux-<architecture>.tar.gz` and `ahi-<version>-sha256sums.txt`.
-2. [Verify the checksum and the GitHub build-provenance attestation](#verifying-downloads) before extracting.
-3. Extract and install `ahi` somewhere on your `PATH`:
-
-   ```sh
-   VERSION=0.28.1 ARCH=x86_64   # or aarch64
-   tar -xzf "ahi-$VERSION-linux-$ARCH.tar.gz"
-   install -D -m 755 ahi "$HOME/.local/bin/ahi"
-   ahi --version
-   ```
-
-Afterwards `ahi update` replaces the binary with the next release's archive, verifying the checksum file and the archive with the [GitHub CLI (`gh`)](https://cli.github.com/) before touching anything. It does not need Cargo.
-
-### Windows
-
-An **x86_64** archive is on the [latest release](https://github.com/ahi-sh/ahi/releases/latest).
-
-1. Download `ahi-<version>-windows-x86_64.tar.gz` and `ahi-<version>-sha256sums.txt`.
-2. [Verify the checksum and attestation](#verifying-downloads). In PowerShell, `Get-FileHash <archive> -Algorithm SHA256` gives the checksum to compare with the sums file, and `gh attestation verify` checks provenance.
-3. Extract in PowerShell and put `ahi.exe` on your user `PATH`:
-
-   ```powershell
-   tar -xzf ahi-0.28.1-windows-x86_64.tar.gz
-   .\ahi.exe --version
-   ```
-
-   The binary is unsigned, so SmartScreen may prompt on first run.
-
-`ahi update` works here too and requires `gh`.
-
-### macOS
-
-On **Apple Silicon**, install GitHub CLI and run `gh auth login`. From the release checkout, run `bash scripts/install-macos.sh`. Or download the installer from the same tag you intend to install:
-
-```sh
-tag=v0.28.1
-curl -fLsS "https://raw.githubusercontent.com/ahi-sh/ahi/$tag/scripts/install-macos.sh" -o install-macos.sh
-bash install-macos.sh "$tag"
-```
-
-The script verifies GitHub attestations and the checksum before installing to `~/.local/bin/ahi` without sudo. Set `AHI_INSTALL_DIR` to override the destination. Run `command -v ahi` to check that your shell selects this copy, then use `ahi update` for later releases. On Intel Macs, continue using `cargo install ahi --locked`.
 
 ## Getting started
 
