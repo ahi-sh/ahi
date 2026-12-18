@@ -1,0 +1,84 @@
+name: Live ahi.sh installers
+
+# Exercise production, including redirects and the latest attested release.
+# PRs still test unpublished installer code in the offline and packaging suites.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+    paths:
+      - scripts/install.sh
+      - scripts/install.ps1
+      - .github/workflows/live-install.yml
+  workflow_call:
+
+permissions:
+  contents: read
+  attestations: read
+
+jobs:
+  install:
+    name: ${{ matrix.os }} / ${{ matrix.command }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-2025]
+        command: [install, install-gh]
+    env:
+      GH_PROMPT_DISABLED: '1'
+      GH_CONFIG_DIR: ${{ github.workspace }}/gh-config
+      INSTALL_COMMAND: ${{ matrix.command }}
+    steps:
+      - name: Run the public Bash command without a system GitHub CLI
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # Ubuntu ships gh in /usr/bin alongside required system tools.
+          tools=$(mktemp -d)
+          for tool in awk bash chmod curl git grep gzip mkdir mktemp mv rm tar uname unzip; do
+            ln -s "$(command -v "$tool")" "$tools/$tool"
+          done
+          if [[ $RUNNER_OS == macOS ]]; then checksum=shasum; else checksum=sha256sum; fi
+          ln -s "$(command -v "$checksum")" "$tools/$checksum"
+          export PATH="$tools"
+          HOME=$(mktemp -d)
+          export HOME SHELL=/bin/bash
+          if command -v gh || command -v ahi; then exit 1; fi
+
+          if [[ $INSTALL_COMMAND == install-gh ]]; then
+            curl -fsSL https://ahi.sh/install-gh.sh | bash
+            [[ ! -e "$HOME/.local/bin/ahi" ]]
+          else
+            curl -fsSL https://ahi.sh/install.sh | bash
+            "$HOME/.local/bin/ahi" --version
+          fi
+          "$HOME/.local/bin/gh" --version
+
+      - name: Run the public PowerShell command without a system GitHub CLI
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:Path = "$env:SystemRoot\System32;$env:SystemRoot"
+          $bin = Join-Path $env:LOCALAPPDATA 'ahi\bin'
+          if (Test-Path $bin) { throw 'Expected a clean installation directory' }
+          if (Get-Command gh, ahi -ErrorAction SilentlyContinue) { throw 'Expected gh and ahi to be absent' }
+
+          if ($env:INSTALL_COMMAND -eq 'install-gh') {
+            irm https://ahi.sh/install-gh.ps1 | iex
+            if (Test-Path "$bin\ahi.exe") { throw 'GitHub CLI setup also installed Ahi' }
+          } else {
+            irm https://ahi.sh/install.ps1 | iex
+            & "$bin\ahi.exe" --version
+            if ($LASTEXITCODE -ne 0) { throw 'Installed Ahi failed' }
+          }
+          & "$bin\gh.exe" --version
+          if ($LASTEXITCODE -ne 0) { throw 'Installed GitHub CLI failed' }
