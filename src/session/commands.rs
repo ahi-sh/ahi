@@ -141,6 +141,26 @@ pub fn show(state: &Directories, target: &str, json: bool, branch: Option<u64>) 
     Ok(out)
 }
 
+fn cache_summary(cache: &Value) -> String {
+    let (Some(attempts), Some(measured)) = (
+        cache["attempts"].as_u64(),
+        cache["measured_attempts"].as_u64(),
+    ) else {
+        return String::new();
+    };
+    let rate = match (
+        cache["cached_input_tokens"].as_u64(),
+        cache["input_tokens"].as_u64(),
+        cache["fraction"].as_f64(),
+    ) {
+        (Some(cached), Some(input), Some(fraction)) => {
+            format!("{cached}/{input} tokens ({:.1}%)", fraction * 100.0)
+        }
+        _ => "unavailable".to_owned(),
+    };
+    format!("  input cache {rate}, {measured}/{attempts} attempts measured")
+}
+
 fn render(entry: &Entry) -> String {
     match &entry.kind {
         Kind::Message(StoredMessage {
@@ -174,10 +194,11 @@ fn render(entry: &Entry) -> String {
             text.lines().next().unwrap_or_default()
         ),
         Kind::Turn(turn) => format!(
-            "— turn {} {}  {}\n",
+            "— turn {} {}  {}{}\n",
             turn.run_id,
             turn.status.as_str(),
-            entry.timestamp
+            entry.timestamp,
+            cache_summary(&turn.result["input_cache"])
         ),
         Kind::ModelChange { gateway, model } => format!(
             "— {} switched model to {gateway}/{model}\n",

@@ -263,3 +263,19 @@ The [offline recovery check](../.agents/skills/verify-live-harness/scripts/verif
 A separate local check cut a two-entry terminal transaction at all 491 byte offsets. Each incomplete prefix left the run pending. A mismatched run, wrong parent, duplicate settlement and stale file descriptor all failed. The terminal checks covered cancellation, interruption, legacy tool details and resume in both engines. See the [verification procedure](../.agents/skills/verify-live-harness/SKILL.md#session-recording-failures).
 
 These results cover local process failure on macOS. Windows locking, network filesystems, actual device sync failures and power loss remain unverified. No live model was used.
+
+## Measure input cache reuse
+
+Run `ahi session show <id>` to see each turn's cached input tokens, total
+measured input tokens and coverage. For example, `input cache 80/100 tokens
+(80.0%), 2/4 attempts measured` means two logical provider requests reported
+usable counts. Only those requests contribute to the ratio.
+
+`ahi exec --format json` and recorded turn results expose the same data in
+`input_cache`. The `fraction` field divides summed `cached_input_tokens` by
+summed `input_tokens`. The existing `usage` field keeps the last usage event.
+For each recorded provider attempt, ahi counts only the final usage report.
+An explicit zero counts as measured. Missing counts, cached counts above input
+and totals that would overflow are excluded. Token totals are null without
+measurements. The fraction is null without positive measured input. Older
+turns and turns without recorded attempts omit the aggregate.

@@ -145,9 +145,35 @@ and identical successful output for a repeated `read_file` to replace an
 earlier result. Existing rules for explicit edits and other tools still apply.
 Keeping changed evidence can increase request size.
 
-Background preparation remains test-only. Before enabling model summaries,
-measure the actual model budget, preserve complete tool exchanges and
-native reasoning blocks, and bound waiting by cancellation and the turn
-deadline. Treat summaries as derived evidence. Keep the original session
-and current operator policy authoritative. Compare cached input, summary
-cost, foreground wait and missed constraints against ordinary replay.
+## Measure repeated searches
+
+Save a debug binary from the parent of the context manager change.
+Build the candidate with the same toolchain and features. Run the
+[loopback benchmark](../.agents/skills/verify-live-harness/scripts/verify_context_manager.py)
+from the repository root. Substitute the saved binary path below.
+
+```sh
+cargo build --locked --bin ahi
+python3 -B .agents/skills/verify-live-harness/scripts/verify_context_manager.py \
+  --binary target/debug/ahi --baseline /path/to/saved/ahi --rounds 32
+```
+
+The baseline was `ab70dbf`. Every round runs the same search and returns
+180 lines. The scripted provider resolves an explicit reference to the
+first result. The fixture checks the recovered value, each call ID, the
+complete message prefix, stable schemas and each original recorded result.
+
+| Searches | Total request bytes before | Total after | Reduction | Final request before | Final after |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 16 | 5,590,891 | 750,931 | 7.45× | 655,181 | 50,186 |
+| 32 | 21,621,227 | 1,616,059 | 13.38× | 1,307,821 | 57,498 |
+
+Both runs preserved every prior message prefix. In one debug run the
+16-search case took 426 ms before and 936 ms after. The 32-search case
+took 990 ms before and 519 ms after. These local timings include process
+startup, disk writes and the simulated provider. They do not establish
+a speedup. The byte reductions apply to highly repetitive searches.
+Distinct results may yield no savings. A real model may interpret
+references differently. The fixture reports no cached tokens. Use
+[measured cache coverage](STORAGE_FIRST_RUNTIME.md#measure-input-cache-reuse)
+to evaluate a recorded turn.

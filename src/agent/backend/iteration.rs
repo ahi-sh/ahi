@@ -52,7 +52,7 @@ impl Turn<'_> {
         selection: &super::Selection,
         destination: &str,
         skills: Vec<String>,
-        mut messages: Vec<ChatMessage>,
+        mut view: protocol::ContextManager,
         sender: &Sender<ResponseEvent>,
         mut generate: impl FnMut(ModelInput<'_>) -> Result<Generation>,
     ) -> Result<()> {
@@ -94,14 +94,14 @@ impl Turn<'_> {
             let runtime = tools.as_mut().ok_or_else(|| Error::policy(
                 "explicit skill loading is disabled: no installed skill is approved by the active tool policy"
             ))?;
-            runtime.load_explicit(skills, &mut messages, sender)?;
+            runtime.load_explicit(skills, view.preload(), sender)?;
         }
         if preload_reads {
             cancelled(&cancel)?;
             tools
                 .as_mut()
                 .ok_or_else(|| Error::policy("explicit reads require an active tool policy"))?
-                .load_reads(&mut messages, sender)?;
+                .load_reads(view.preload(), sender)?;
         }
         let (schemas, policy_details) = tools.as_ref().map(ToolRuntime::model_capabilities).unzip();
         let names: Vec<_> = schemas.iter().flatten().map(|schema| schema.name).collect();
@@ -112,34 +112,18 @@ impl Turn<'_> {
         let mut can_omit_policy = instructions.len() > policy_start;
         let mut tool_rounds = 0usize;
         let mut history = retrieval::History::default();
-        let mut advisories = Vec::new();
         loop {
             cancelled(&cancel)?;
             if child && deadline.is_some_and(|d| Instant::now() >= d) {
                 return Err(Error::new("assignment deadline reached"));
             }
             let outcome = generate(ModelInput {
-                messages: &messages,
+                messages: view.view(&cancel, deadline)?,
                 schemas: schemas.as_deref(),
                 instructions: &instructions,
                 sampling: profile.sampling.as_ref(),
             })?;
-            if matches!(outcome, Generation::RequestTooLarge(_)) && !advisories.is_empty() {
-                // Prefer dropping an unsent hint. If older hints alone overflow
-                // the request, remove them together before rejecting evidence.
-                let first = if advisories
-                    .last()
-                    .is_some_and(|&(end, _)| end == messages.len())
-                {
-                    advisories.len() - 1
-                } else {
-                    0
-                };
-                for (end, length) in advisories.drain(first..) {
-                    if let Some(content) = retrieval::last_result(&mut messages[..end]) {
-                        content.truncate(length);
-                    }
-                }
+            if matches!(outcome, Generation::RequestTooLarge(_)) && view.shrink() {
                 continue;
             }
             let (text, calls, native) = match outcome {
@@ -186,11 +170,7 @@ impl Turn<'_> {
             let advisory = history.annotate(&calls, &mut results);
             let mut assistant = ChatMessage::new(TranscriptRole::Assistant, text);
             assistant.tool = Some(ToolPayload::Calls { calls, native });
-            messages.push(assistant);
-            messages.extend(results);
-            if let Some(length) = advisory {
-                advisories.push((messages.len(), length));
-            }
+            view.append(assistant, results, advisory);
         }
     }
 }

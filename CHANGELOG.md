@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- The [context manager](docs/MODEL_CONTEXT.md#replay-of-earlier-reads) prepares a smaller provider view in the background. Recorded turns report [input cache coverage](docs/STORAGE_FIRST_RUNTIME.md#measure-input-cache-reuse).
+- Use [search extraction](docs/SOURCE_SEARCH.md#extract-values-near-a-marker) to select values before display clipping.
+
 - Chat, exec, headless turns and foreground children share one local session runtime. Reopening a session reads committed history. Unresolved work requires inspection.
 - **Breaking change.** Removed `ahi serve`, `ahi connect`, `ahi version protocol`, session routing flags and remote worker delegation. See [migration instructions](MIGRATING.md#local-execution) before replacing a running installation.
 

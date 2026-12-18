@@ -8,6 +8,7 @@
 pub(super) mod anthropic;
 pub(super) mod chat_completions;
 mod replay;
+pub(super) use replay::ContextManager;
 pub(super) mod responses;
 
 use std::io::Read;

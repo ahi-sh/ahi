@@ -61,6 +61,10 @@ Scripted replies fix the tool choices. Use [recorded tool groups](../../../docs/
 
 The repeated evidence plan searches, rereads the same lines, widens the read and repeats the search. Expect new advisories after rounds two and four. Earlier messages and schemas must stay stable. The smaller request budget must omit the last advisory. The tightest budget must also omit the earlier advisory without losing a call or adding a network attempt. If either check fails, compare the final tool message with the recorded result. Only the outgoing message can contain the advisory. See [repeated retrieval](../../../docs/MODEL_CONTEXT.md#repeated-retrieval-in-one-turn).
 
+## Verify the context manager offline
+
+Run `cargo test --locked --lib prepared_view` and the [repeated-search benchmark](../../../docs/RETRIEVAL_MODES.md#measure-repeated-searches). Omit `--baseline` to check the current binary alone. Check both 16 and 32 rounds. Report total bytes and final request bytes separately. Check prefix changes and original recorded results. Use reported cached input with its measurement coverage for cache claims.
+
 ## Compare live retrieval decisions
 
 For a runtime comparison, count advisories on the last tool message at the disposable relay. Retain counts only. Count exact repeats separately by comparing successful calls with earlier rounds in the same turn. A different tool can return the same lines. A repeated call can also occur alongside new evidence. Report later rounds after evidence separately from both counts. If no advisory reached a model, the comparison cannot establish its effect.

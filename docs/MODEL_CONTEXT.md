@@ -201,11 +201,37 @@ If a search answers the question, skip the separate file read. If a match needs 
 
 ### Replay of earlier reads
 
-Above 64 KiB of paired tool output, replay can replace superseded results
-of at least 1 KiB with short notices. A later `read_file` qualifies as a
-repeat only when both reads succeeded and their arguments and output match.
-A later edit can independently supersede a read. The session retains the
-original results. See the [prepared view experiment](RETRIEVAL_MODES.md#prepare-a-context-view-while-work-continues).
+The [context manager](../src/agent/backend/protocol/replay/manager.rs) owns
+a provider view for one turn. It counts the UTF-8 bytes of paired tool
+results. Its preparation budget is 64 KiB or the model's smaller
+`inputLimits.maxRequestBytes`. This is a scheduling threshold. Exact
+serialized request limits still apply, including instructions, schemas,
+native replay and escaping. Neither byte count estimates model tokens.
+
+At 70% of that budget, a local worker looks for duplicate results. The
+foreground continues. At the next request boundary, ahi applies a ready
+plan to its snapshot positions and keeps subsequent messages. At the
+budget, ahi waits for pending work and checks cancellation and the turn
+deadline. A batch that jumps over the threshold gets a synchronous pass.
+Only the turn owns the worker's receiver. Replacing the prefix, retrying
+a rejected request or ending the turn discards the pending plan. A worker
+failure leaves the original messages available.
+
+For results of at least 1 KiB, identical successful `search_files`,
+`list_dir` and `find_files` calls in later batches can reference the
+first full result. Matching requires the same tool, arguments and output.
+A repeated `read_file` keeps the newest copy. The comparison excludes
+only hints that ahi appended to the provider view. Above 64 KiB the
+existing supersession rules also apply, including later edits to a file.
+Some replacements can change a previously sent prefix. All calls still
+execute under policy. Recorded sessions retain the original results.
+
+If serialization exceeds the request limit, ahi can drop optional hints
+and try exact duplicate removal even below the preparation threshold.
+An oversized request with no further reduction fails before transmission.
+There is no summarization request or additional model charge for preparation.
+See [offline measurements](RETRIEVAL_MODES.md#prepare-a-context-view-while-work-continues)
+and [reported cache usage](STORAGE_FIRST_RUNTIME.md#measure-input-cache-reuse).
 
 ### Repeated retrieval in one turn
 

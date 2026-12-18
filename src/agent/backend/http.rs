@@ -318,7 +318,7 @@ fn complete(
         &request.selection,
         connection.destination(),
         request.skills,
-        request.messages,
+        protocol::ContextManager::new(request.messages, metadata),
         sender,
         |input| {
             let mut context = RequestContext::new(
