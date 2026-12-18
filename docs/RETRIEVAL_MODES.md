@@ -20,8 +20,8 @@ None grants writes, commands or delegation. A mode change changes permissions.
 | Mode | Available tools | When to try it | Bytes for four grouped reads |
 | --- | --- | --- | ---: |
 | known | read_file | Paths supplied, full text needed | 9,775 |
-| locate | known plus search_files | Marker or pattern supplied | 12,205 |
-| explore | locate plus list_dir and find_files | Directory structure unknown | 14,909 |
+| locate | known plus search_files | Marker or pattern supplied | 12,601 |
+| explore | locate plus list_dir and find_files | Directory structure unknown | 15,305 |
 
 The same four reads took two requests in each mode. The difference includes
 both schemas and mode-specific instructions. The fixture supplies the paths,
@@ -47,7 +47,7 @@ These measurements establish neither answer quality on other tasks nor
 inference cost, latency or cache hits.
 
 Under the legacy read and search policy, serial reads took five requests
-and 30,895 bytes. Grouping them took two requests and 12,205 bytes.
+and 31,885 bytes. Grouping them took two requests and 12,601 bytes.
 Batching avoided three model round trips without a new tool.
 
 Under `locate`, each plan took two requests. Each INI file has a 1 KiB
@@ -56,13 +56,44 @@ have a 256-character comment above them and no code below them.
 
 | Extra markers | Grouped reads | Search ±1 line | INI glob ±1 line | INI glob ±2 lines |
 | ---: | ---: | ---: | ---: | ---: |
-| 0 | 12,205 | 7,717 | 7,736 | 8,780 |
-| 8 | 12,205 | 10,324 | 7,736 | 8,780 |
-| 32 | 12,205 | 18,172 | 7,736 | 8,780 |
+| 0 | 12,601 | 8,113 | 8,132 | 9,176 |
+| 8 | 12,601 | 10,720 | 8,132 | 9,176 |
+| 32 | 12,601 | 18,568 | 8,132 | 9,176 |
 
 The glob cost 19 bytes on clean input and excluded every extra marker.
 One line sufficed because the code always followed the marker immediately.
 Keep the existing two-line guidance until a fixture varies that distance.
+
+## Extract before clipping
+
+The second fixture puts 120 irrelevant markers in each INI file. Each
+useful marker precedes a code after 4,096 padding characters. Both plans
+use one authorized search, an INI glob and one line of context.
+
+| Plan | Codes visible | Request bytes |
+| --- | ---: | ---: |
+| Display up to 500 matching lines | 0 of 4 | 34,994 |
+| [Extract](SOURCE_SEARCH.md#extract-values-near-a-marker) up to four codes | 4 of 4 | 8,003 |
+
+The scanner processes complete source lines within its read budgets.
+Only the selected text goes to the model. No raw result store or second
+read is necessary. The extra schema field costs 198 bytes per request
+advertising search in this fixture, even when unused. For short lines
+with little noise, ordinary search can be cheaper.
+
+## Preserve the request prefix
+
+The fixture compares each request's tools and earlier messages with the
+previous request. A repeated-read hint used to disappear on the following
+round. Keeping it in place costs 144 extra bytes per subsequent request
+in this fixture. A separate HTTP test checks 13 successive requests.
+The [budget fallback](MODEL_CONTEXT.md#repeated-retrieval-in-one-turn)
+can still shorten the prefix. The fixture verifies that no call disappears.
+
+Measure provider-reported cached input and elapsed time on authorized
+sessions before changing polling. A synchronous command can run without
+additional inference. A fixed timer could add paid requests even when
+the provider reuses no input.
 
 ## Next experiments
 

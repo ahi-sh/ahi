@@ -10,6 +10,29 @@ For example, use the following tool arguments to find calls in a Python script. 
 
 Structural results are JSON lines ordered by file and source offset. Each contains the matched source, its path, and start and exclusive end positions. Line numbers and UTF-16 columns start at one. To look up the declaration, pass the identifier's position, the enclosing project directory as `path`, and the source filename relative to that directory. Rust lookup accepts a `features` list. Omit it to use the crate defaults or pass an empty list to disable defaults.
 
+## Extract values near a marker
+
+Use `search_files` with `extract` when a value can occur beyond the displayed
+part of a line. The example returns station codes on the marker line or
+one line on either side.
+
+```json
+{"path":"records","glob":"*.ini","pattern":"[station]","literal":true,"context_lines":1,"extract":"code=[A-Z0-9]+","limit":4}
+```
+
+With extraction, ahi evaluates the pattern per line. It applies the second
+Rust regex to each complete line in the selected windows. Overlapping
+windows visit a line once. The first nonempty match on each line produces
+`path:line:value`. The `literal` and `ignore_case` flags apply only to the
+first pattern. Use `(?i)` in the extraction regex for case-insensitive matching.
+
+Each expression accepts 1 to 512 bytes. The limit counts extracted lines
+(default 100, maximum 500). Search skips binary files and files over 2 MiB.
+The scan budget is 256 MiB. Display limits still apply to each extracted
+value (240 characters) and the response (64 KiB). Check omission notices.
+Use `read_file` for the full source line. Extraction uses the existing
+search permission and retains no separate copy for later calls.
+
 ## Outline a file and trace its entry point
 
 Use `inspect_source` when the question concerns a declaration or the entry point selected by a build. The active file-tool policy must grant the inspection directory. Plan mode can inspect source. Source navigation reads project text or an existing compiler index. It does not launch the inspected application, import its modules, or start a simulation.

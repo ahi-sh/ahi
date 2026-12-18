@@ -47,6 +47,8 @@ def verify(
     allowed: frozenset[str] = TOOLS,
     mode: str | None = None,
     expected_noise: int | None = None,
+    expect_clipped: bool = False,
+    drop_prior_hints: bool = False,
     denied: bool = False,
     commands: tuple[list[str], ...] = (),
     expected_paths: list[str] | None = None,
@@ -139,14 +141,24 @@ def verify(
     assert tools["rounds"] == len(rounds) and tools["errors"] == 0, tools
     assert tools["calls"] == sum(map(len, rounds)), tools
     assert tools["denied"] == int(denied), tools
-    assert document["text"] == ("No codes" if denied else ", ".join(CODES)), document
+    assert document["text"] == ("No codes" if denied or expect_clipped else ", ".join(CODES)), document
     marker = "[Repeated retrieval:"
+    prefix = []
     for index, body in enumerate(bodies):
         request = json.loads(body)
         notices = [m for m in request["messages"] if marker in (m.get("content") or "")]
-        assert len(notices) == int(index in repeated_rounds), (index, notices)
-        if notices:
-            assert notices[0] == request["messages"][-1]
+        assert request["tools"] == json.loads(bodies[0])["tools"]
+        if drop_prior_hints and index == len(rounds):
+            for message in prefix:
+                if message["role"] == "tool":
+                    message["content"] = message["content"].split("\n" + marker)[0]
+            assert not notices
+        assert request["messages"][:len(prefix)] == prefix, f"prefix changed at {index}"
+        prefix = request["messages"]
+        if not (drop_prior_hints and index == len(rounds)):
+            assert len(notices) == sum(r <= index for r in repeated_rounds), (index, notices)
+        if index in repeated_rounds:
+            assert notices[-1] == request["messages"][-1]
         schemas = {t["function"]["name"] for t in request["tools"]}
         assert schemas == allowed - {"read_files"}, schemas
         system = request["messages"][0]
@@ -164,6 +176,8 @@ def verify(
         message["content"] for message in json.loads(bodies[-1])["messages"]
         if message["role"] == "tool"
     ]
+    if expect_clipped:
+        assert any("..." in result for result in results)
     assert all("next offset=" not in result for result in results)
     if rounds[0][0][1].get("path") == "records/long.txt":
         assert results[0].startswith("[lines 1-250 of 600]")
@@ -232,6 +246,23 @@ def compare_modes(binary: Path, root: Path) -> None:
             verify(binary, root, [batch], mode="locate", allowed=modes["locate"],
                    expected_noise=noise)
 
+    print("out-of-scope extraction denied", end="    ", flush=True)
+    verify(binary, root, [[("search_files", {"pattern": "code", "extract": "code=.+", "path": "."})]],
+           mode="locate", allowed=modes["locate"], denied=True)
+    for number, code in enumerate(CODES, 1):
+        (records / f"{number}.ini").write_text(
+            ("[station]\nunused\n" * 120) + "[station]\n" + "x" * 4096 + f" code={code}\n"
+        )
+    for label, extra in (
+        ("display only", {"limit": 500}),
+        ("local extraction", {"extract": "code=[A-Z0-9]+", "limit": 4}),
+    ):
+        print(label, end="    ", flush=True)
+        call = ("search_files", {**scoped[1], **extra})
+        verify(binary, root, [[call]], mode="locate", allowed=modes["locate"],
+               expect_clipped="extract" not in extra,
+               expected_noise=0 if "extract" in extra else 480)
+
 
 def compare(binary: Path, root: Path, compare_commands: bool) -> None:
     """Keep the operator prompt, available tools and files fixed across plans."""
@@ -252,7 +283,10 @@ def compare(binary: Path, root: Path, compare_commands: bool) -> None:
     repeated = [[("search_files", search)], nearby, reads, [("search_files", search)]]
     size = verify(binary, root, repeated, repeated_rounds=(2, 4))
     print("omit advisory to fit request", end="    ", flush=True)
-    verify(binary, root, repeated, repeated_rounds=(2,), request_limit=size - 1)
+    smaller = verify(binary, root, repeated, repeated_rounds=(2,), request_limit=size - 1)
+    print("omit prior hint only under pressure", end="    ", flush=True)
+    verify(binary, root, repeated, repeated_rounds=(2,), request_limit=smaller - 1,
+           drop_prior_hints=True)
     print("unadvertised read_files denied", end="    ", flush=True)
     verify(binary, root, [[("read_files", {"files": files})]], denied=True)
     print("private read denied", end="    ", flush=True)

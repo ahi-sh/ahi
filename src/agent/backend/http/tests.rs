@@ -2667,10 +2667,15 @@ fn repeated_tool_calls_continue_past_eight_rounds_and_complete() {
     assert_eq!(events.last(), Some(&ResponseEvent::Completed));
     let requests = server.join().unwrap();
     assert_eq!(requests.len(), 13);
+    let mut prefix = Vec::new();
     for (index, request) in requests.iter().enumerate() {
+        let body = request_body(request);
+        let messages = body["messages"].as_array().unwrap();
+        assert!(messages.starts_with(&prefix));
+        prefix.clone_from(messages);
         assert_eq!(
             request.matches("[Repeated retrieval:").count(),
-            usize::from(index >= 2)
+            index.saturating_sub(1)
         );
     }
 }

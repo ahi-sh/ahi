@@ -112,7 +112,7 @@ impl Turn<'_> {
         let mut can_omit_policy = instructions.len() > policy_start;
         let mut tool_rounds = 0usize;
         let mut history = retrieval::History::default();
-        let mut advisory = None;
+        let mut advisories = Vec::new();
         loop {
             cancelled(&cancel)?;
             if child && deadline.is_some_and(|d| Instant::now() >= d) {
@@ -124,13 +124,23 @@ impl Turn<'_> {
                 instructions: &instructions,
                 sampling: profile.sampling.as_ref(),
             })?;
-            if let Some(length) = advisory.take() {
-                if let Some(content) = retrieval::last_result(&mut messages) {
-                    content.truncate(length);
+            if matches!(outcome, Generation::RequestTooLarge(_)) && !advisories.is_empty() {
+                // Prefer dropping an unsent hint. If older hints alone overflow
+                // the request, remove them together before rejecting evidence.
+                let first = if advisories
+                    .last()
+                    .is_some_and(|&(end, _)| end == messages.len())
+                {
+                    advisories.len() - 1
+                } else {
+                    0
+                };
+                for (end, length) in advisories.drain(first..) {
+                    if let Some(content) = retrieval::last_result(&mut messages[..end]) {
+                        content.truncate(length);
+                    }
                 }
-                if matches!(outcome, Generation::RequestTooLarge(_)) {
-                    continue;
-                }
+                continue;
             }
             let (text, calls, native) = match outcome {
                 Generation::RequestTooLarge(_) if tool_rounds == 0 && can_omit_policy => {
@@ -173,11 +183,14 @@ impl Turn<'_> {
                 ));
             }
             let mut results = tools.run_round(&calls, sender)?;
-            advisory = history.annotate(&calls, &mut results);
+            let advisory = history.annotate(&calls, &mut results);
             let mut assistant = ChatMessage::new(TranscriptRole::Assistant, text);
             assistant.tool = Some(ToolPayload::Calls { calls, native });
             messages.push(assistant);
             messages.extend(results);
+            if let Some(length) = advisory {
+                advisories.push((messages.len(), length));
+            }
         }
     }
 }

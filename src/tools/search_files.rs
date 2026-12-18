@@ -10,7 +10,7 @@
 
 use std::io::Read;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 
 use regex::bytes::{Regex, RegexBuilder};
@@ -38,6 +38,8 @@ const CHUNK: usize = 64;
 pub(super) const MAX_CONTEXT: usize = 5;
 
 pub(super) struct Query<'a> {
+    pub(super) extract: Option<&'a str>,
+    pub(super) cancel: &'a AtomicBool,
     pub(super) pattern: &'a str,
     pub(super) literal: bool,
     pub(super) ignore_case: bool,
@@ -92,6 +94,15 @@ pub(super) fn run(
 
     let context = query.context.min(MAX_CONTEXT);
     let budget = AtomicU64::new(SCAN_BUDGET);
+    if let Some(expression) = query.extract {
+        let extract = RegexBuilder::new(expression)
+            .size_limit(1 << 20)
+            .dfa_size_limit(1 << 20)
+            .build()
+            .map_err(|_| "invalid extraction regex")?;
+        let mut scanner = Scanner::new(workspace, &regex, &budget, context);
+        return scanner.extract(&files, &extract, limit, query.cancel);
+    }
     let threads = workspace.parallelism.min(16);
     let scanned: Vec<FileResult> = if files.len() <= CHUNK || threads == 1 {
         let mut scanner = Scanner::new(workspace, &regex, &budget, context);
@@ -252,6 +263,16 @@ impl Hits {
     }
 }
 
+fn display_path(relative: &str) -> std::borrow::Cow<'_, str> {
+    if relative.contains([':', '"']) || relative.chars().any(char::is_control) {
+        serde_json::to_string(relative)
+            .expect("strings serialize as JSON")
+            .into()
+    } else {
+        relative.into()
+    }
+}
+
 /// The start of the line before the one starting at `start`, if any.
 fn previous_line_start(buffer: &[u8], start: usize) -> Option<usize> {
     let end = start.checked_sub(1)?;
@@ -306,17 +327,17 @@ impl<'a> Scanner<'a> {
         }
     }
 
-    fn scan(&mut self, relative: &str) -> FileResult {
+    fn load(&mut self, relative: &str) -> Result<(), FileResult> {
         let Ok(opened) = self.workspace.open_read(relative) else {
-            return FileResult::Skipped;
+            return Err(FileResult::Skipped);
         };
         let mut file = opened.file;
         let len = opened.size;
         if len > MAX_FILE_BYTES {
-            return FileResult::Skipped;
+            return Err(FileResult::Skipped);
         }
         if !reserve(self.budget, len) {
-            return FileResult::Exhausted;
+            return Err(FileResult::Exhausted);
         }
         self.buffer.clear();
         self.buffer.resize(len as usize, 0);
@@ -327,23 +348,99 @@ impl<'a> Scanner<'a> {
             match file.read(&mut self.buffer[filled..]) {
                 Ok(0) => break,
                 Ok(n) => filled += n,
-                Err(_) => return FileResult::Skipped,
+                Err(_) => return Err(FileResult::Skipped),
             }
         }
         self.buffer.truncate(filled);
         let buffer = &self.buffer[..];
         if buffer[..buffer.len().min(SNIFF)].contains(&0) {
-            return FileResult::Skipped;
+            return Err(FileResult::Skipped);
         }
-        // Keep the ordinary path:line:text spelling. JSON-quote paths that
-        // would make the delimiter ambiguous, including literal quote names.
-        let encoded;
-        let path = if relative.contains([':', '"']) || relative.chars().any(char::is_control) {
-            encoded = serde_json::to_string(relative).expect("strings serialize as JSON");
-            &encoded
+        Ok(())
+    }
+
+    fn extract(
+        &mut self,
+        files: &[&str],
+        extract: &Regex,
+        limit: usize,
+        cancel: &AtomicBool,
+    ) -> Result<(String, usize), &'static str> {
+        let mut out = String::new();
+        let mut shown = 0;
+        let mut skipped = 0;
+        let mut stopped = None;
+        'files: for &relative in files {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("cancelled");
+            }
+            match self.load(relative) {
+                Ok(()) => {}
+                Err(FileResult::Exhausted) => {
+                    stopped = Some("[read budget reached]");
+                    break;
+                }
+                Err(_) => {
+                    skipped += 1;
+                    continue;
+                }
+            }
+            let path = display_path(relative);
+            let lines = self.buffer.split_inclusive(|b| *b == b'\n').map(|line| {
+                let line = line.strip_suffix(b"\n").unwrap_or(line);
+                line.strip_suffix(b"\r").unwrap_or(line)
+            });
+            // Look ahead only as far as the current window. Overlapping windows
+            // visit each candidate once and never materialize intermediate rows.
+            let mut anchors = lines.clone().enumerate().peekable();
+            let mut last = None;
+            for (index, line) in lines.enumerate() {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err("cancelled");
+                }
+                while let Some((number, candidate)) =
+                    anchors.next_if(|(n, _)| *n <= index + self.context)
+                {
+                    if self.regex.is_match(candidate) {
+                        last = Some(number);
+                    }
+                }
+                if last.is_none_or(|n| n + self.context < index) {
+                    continue;
+                }
+                let Some(value) = extract.find_iter(line).find(|m| !m.is_empty()) else {
+                    continue;
+                };
+                let mut row = Hits::default();
+                row.push(&path, index + 1, value.as_bytes(), true);
+                if shown == limit || out.len() + row.rendered.len() + 128 > MAX_OUTPUT_BYTES {
+                    stopped = Some("[more extractions omitted at match or output limit]");
+                    break 'files;
+                }
+                out.push_str(&row.rendered);
+                out.push('\n');
+                shown += 1;
+            }
+        }
+        if let Some(reason) = stopped {
+            out.push_str(reason);
+        } else if shown == 0 {
+            out.push_str("[no matches]");
         } else {
-            relative
-        };
+            out.pop();
+        }
+        if skipped > 0 {
+            out.push_str(&format!("\n[{skipped} files skipped]"));
+        }
+        Ok((out, shown))
+    }
+
+    fn scan(&mut self, relative: &str) -> FileResult {
+        if let Err(reason) = self.load(relative) {
+            return reason;
+        }
+        let buffer = &self.buffer[..];
+        let path = &display_path(relative);
         // First the matching lines, as (number, start, end); then the rows,
         // so the context after one match never swallows the next match.
         let mut found_lines: Vec<(usize, usize, usize)> = Vec::new();
