@@ -105,8 +105,9 @@ public static extern System.IntPtr SendMessageTimeout(System.IntPtr window, uint
             Write-Warning 'User PATH was saved. Sign out and back in if new terminals do not inherit it.'
         }
     }
-    if (($env:Path -split ';') -notcontains $Destination) {
-        $env:Path = "$Destination;$env:Path"
+    $ProcessPath = [Environment]::GetEnvironmentVariable('Path', 'Process')
+    if (($ProcessPath -split ';') -notcontains $Destination) {
+        [Environment]::SetEnvironmentVariable('Path', (@($Destination, $ProcessPath) -join ';'), 'Process')
     }
     Write-Host "Installed ahi $Version at $Binary. Use ahi update for subsequent releases."
     Write-Host 'Open a new terminal if the current shell cannot find ahi.'

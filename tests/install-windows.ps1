@@ -7,7 +7,7 @@ $ErrorActionPreference = 'Stop'
 $Archive = (Resolve-Path -LiteralPath $Archive).Path
 $Installer = Join-Path $PSScriptRoot '../scripts/install.ps1'
 $Root = Join-Path $env:TEMP ('ahi-installer-test-' + [guid]::NewGuid())
-$Destination = Join-Path $Root 'user bin'
+$Destination = [IO.Path]::GetFullPath((Join-Path $Root 'user bin'))
 $Fixture = Join-Path $Root 'release'
 [void][IO.Directory]::CreateDirectory($Fixture)
 $ArchiveName = Split-Path $Archive -Leaf
@@ -50,7 +50,11 @@ try {
     $Binary = Join-Path $Destination 'ahi.exe'
     if ((& $Binary --version) -cne "ahi $Version") { throw 'Installed version mismatch.' }
     $InstalledDigest = (Get-FileHash -LiteralPath $Binary).Hash
-    if (($env:Path -split ';') -notcontains $Destination) { throw 'Process PATH was not updated.' }
+    $ProcessPath = [Environment]::GetEnvironmentVariable('Path', 'Process')
+    if (($ProcessPath -split ';') -notcontains $Destination) {
+        throw "Process PATH does not contain '$Destination'. First entry: '$(@($ProcessPath -split ';')[0])'."
+    }
+    if ((Get-Command ahi.exe -CommandType Application).Source -ne $Binary) { throw 'Installed binary is not first on PATH.' }
     & $Installer
     $UserPath = $Registry.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
     if ($Registry.GetValueKind('Path') -ne [Microsoft.Win32.RegistryValueKind]::ExpandString -or
