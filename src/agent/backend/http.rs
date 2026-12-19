@@ -48,6 +48,8 @@ pub(crate) struct HttpBackend {
     /// workspace's `ahi.tools.yaml`.
     reads: Vec<String>,
     task: Option<String>,
+    profile: Option<String>,
+    resolved: Option<crate::agent::backend::Profile>,
     actions: Option<PathBuf>,
     /// Named in every audit line a tool round appends.
     caller: Caller,
@@ -76,6 +78,8 @@ impl HttpBackend {
             workspace: None,
             reads: Vec::new(),
             task: None,
+            profile: None,
+            resolved: None,
             actions: None,
             caller: Caller::default(),
             deadline: None,
@@ -98,9 +102,17 @@ impl HttpBackend {
         self
     }
 
-    pub(super) fn with_task(mut self, task: Option<String>, reads: Vec<String>) -> Self {
+    pub(super) fn with_selection(
+        mut self,
+        task: Option<String>,
+        profile: Option<String>,
+        resolved: Option<crate::agent::backend::Profile>,
+        reads: Vec<String>,
+    ) -> Self {
         self.reads = reads;
         self.task = task;
+        self.profile = profile;
+        self.resolved = resolved;
         self
     }
 
@@ -212,6 +224,8 @@ impl CompletionBackend for HttpBackend {
         self.cancel = Arc::clone(&cancel);
         let reads = self.reads.clone();
         let task = self.task.clone();
+        let profile = self.profile.clone();
+        let resolved = self.resolved.clone();
         let caller = self.caller.clone();
         let deadline = self.deadline;
         let frozen = self.frozen.clone();
@@ -228,6 +242,8 @@ impl CompletionBackend for HttpBackend {
                     mode: request.mode.clone(),
                     reads,
                     task,
+                    profile,
+                    resolved,
                     caller,
                     scratch,
                     local_delegator,

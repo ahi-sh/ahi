@@ -93,6 +93,30 @@ const COMMANDS: &[CommandDefinition] = &[
         contexts: CHAT_CONTEXTS,
     },
     CommandDefinition {
+        command: "/profile",
+        label: "Prompt and sampling profile",
+        description: "Choose a named profile or restore automatic bindings",
+        aliases: &[],
+        action: None,
+        contexts: CHAT_CONTEXTS,
+    },
+    CommandDefinition {
+        command: "/task",
+        label: "Task binding",
+        description: "Select a task label for this model and mode",
+        aliases: &[],
+        action: None,
+        contexts: CHAT_CONTEXTS,
+    },
+    CommandDefinition {
+        command: "/function",
+        label: "Task function",
+        description: "Choose a function for the current task",
+        aliases: &[],
+        action: None,
+        contexts: CHAT_CONTEXTS,
+    },
+    CommandDefinition {
         command: "/workers",
         label: "Worker tasks",
         description: "List delegated worker sessions and statuses",
@@ -255,6 +279,7 @@ pub(crate) fn common_action(input: &str) -> Option<CommonAction> {
 
 #[derive(Default)]
 pub(crate) struct CommandMenu {
+    pub(crate) profiles: Vec<String>,
     pub(crate) thinking: crate::chat::thinking::Choices,
     pub(crate) selected: usize,
     pub(crate) dismissed: bool,
@@ -268,11 +293,34 @@ impl CommandMenu {
         self.navigated = false;
     }
 
-    pub(crate) fn matching(
-        &self,
-        input: &str,
-        context: CommandContext,
-    ) -> Vec<&'static CommandDefinition> {
+    pub(crate) fn matching(&self, input: &str, context: CommandContext) -> Vec<(&str, &str)> {
+        if context == CommandContext::Chat
+            && (input.starts_with("/profile ")
+                || input.starts_with("/task ")
+                || input.starts_with("/function "))
+        {
+            return self
+                .profiles
+                .iter()
+                .filter(|name| name.starts_with(input))
+                .map(|name| {
+                    (
+                        name.as_str(),
+                        if name == "/function @auto" {
+                            "Clear function"
+                        } else if name.ends_with(" @auto") {
+                            "Use bindings"
+                        } else if name.starts_with("/function ") {
+                            "Use function"
+                        } else if name.starts_with("/task ") {
+                            "Use task"
+                        } else {
+                            "Use profile"
+                        },
+                    )
+                })
+                .collect();
+        }
         if !input.starts_with('/') || input.contains('\n') {
             return Vec::new();
         }
@@ -295,6 +343,7 @@ impl CommandMenu {
             .iter()
             .filter(applicable)
             .filter(spelling_matches)
+            .map(|entry| (entry.command, entry.label))
             .collect();
         if !matches.is_empty() {
             return matches;
@@ -306,6 +355,7 @@ impl CommandMenu {
                 entry.label.to_lowercase().starts_with(&query)
                     || entry.description.to_lowercase().starts_with(&query)
             })
+            .map(|entry| (entry.command, entry.label))
             .collect()
     }
 
@@ -319,7 +369,7 @@ impl CommandMenu {
         true
     }
 
-    pub(crate) fn chosen(&self, input: &str, context: CommandContext) -> Option<&'static str> {
+    pub(crate) fn chosen(&self, input: &str, context: CommandContext) -> Option<&str> {
         if self.dismissed {
             return None;
         }
@@ -329,7 +379,7 @@ impl CommandMenu {
         let matches = self.matching(input, context);
         matches
             .get(self.selected.min(matches.len().saturating_sub(1)))
-            .map(|entry| entry.command)
+            .map(|entry| entry.0)
     }
 
     pub(crate) fn draw(
@@ -349,8 +399,8 @@ impl CommandMenu {
         let items = commands
             .iter()
             .map(|entry| {
-                let mut line = format!("{:<19} {}", entry.command, entry.label);
-                if entry.command == "/thinking default" {
+                let mut line = format!("{:<19} {}", entry.0, entry.1);
+                if entry.0 == "/thinking default" {
                     if let Some(level) = self.thinking.default_level() {
                         line.push_str(&format!(" ({level})"));
                     }

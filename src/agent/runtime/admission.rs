@@ -10,6 +10,9 @@ pub(crate) struct TurnRequest {
     pub(crate) prompt: String,
     pub(crate) reads: Vec<String>,
     pub(crate) task: Option<String>,
+    pub(crate) profile: Option<String>,
+    pub(crate) function: Option<String>,
+    pub(crate) resolved: Option<crate::agent::backend::Profile>,
     pub(crate) skills: Vec<String>,
     /// Caller-chosen; generated when absent. Idempotent per session.
     pub(crate) run_id: Option<String>,
@@ -86,6 +89,8 @@ impl TurnRequest {
             "mode": self.mode,
             "reads": self.reads,
             "task": self.task,
+            "profile": self.profile,
+            "function": self.function,
             "skills": self.skills,
             "gateway": settings.gateway,
             "model": settings.model,
@@ -121,6 +126,12 @@ impl TurnRequest {
         }
         if recorded["task"] != json!(self.task) {
             return Err(conflict("a different task label"));
+        }
+        if recorded["function"] != json!(self.function) {
+            return Err(conflict("a different function"));
+        }
+        if recorded["profile"] != json!(self.profile) {
+            return Err(conflict("a different profile"));
         }
         if recorded["skills"] != json!(self.skills) {
             return Err(conflict("different skill selections"));
@@ -277,6 +288,18 @@ impl Runtime {
                         format!("run_id {run_id} was already used with a different task label"),
                     ));
                 }
+                if found["requested_function"] != json!(request.function) {
+                    return Err(RuntimeError::new(
+                        "conflict",
+                        format!("run_id {run_id} was already used with a different function"),
+                    ));
+                }
+                if found["requested_profile"] != json!(request.profile) {
+                    return Err(RuntimeError::new(
+                        "conflict",
+                        format!("run_id {run_id} was already used with a different profile"),
+                    ));
+                }
                 let recorded_skills = found["requested_skills"]
                     .as_array()
                     .map(Vec::as_slice)
@@ -417,6 +440,8 @@ impl Runtime {
             },
             reads: request.reads.clone(),
             task: request.task.clone(),
+            profile: request.profile.clone(),
+            resolved: request.resolved.clone(),
             actions: request.tools.clone(),
             deadline,
             delegator,

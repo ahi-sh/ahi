@@ -19,6 +19,9 @@ pub(crate) enum ParsedCommand {
     ShowMouse,
     SetMouse(bool),
     Select,
+    Profile(Option<String>),
+    Task(Option<String>),
+    Function(Option<String>),
     ShowThinking,
     SetThinking(ThinkingLevel),
     UnknownThinkingLevel {
@@ -56,6 +59,12 @@ pub(crate) fn parse(text: &str) -> ParsedCommand {
     let name = parts.next().unwrap_or(text);
     let rest: Vec<&str> = parts.collect();
     match (name, rest.as_slice()) {
+        ("/profile", []) => ParsedCommand::Profile(None),
+        ("/profile", [name]) => ParsedCommand::Profile(Some((*name).into())),
+        ("/function", []) => ParsedCommand::Function(None),
+        ("/function", [name]) => ParsedCommand::Function(Some((*name).into())),
+        ("/task", []) => ParsedCommand::Task(None),
+        ("/task", [name]) => ParsedCommand::Task(Some((*name).into())),
         ("/mode", []) => ParsedCommand::Mode,
         ("/mode", ["revoke"]) => ParsedCommand::RevokeTrust,
         ("/clear", []) => ParsedCommand::Clear,

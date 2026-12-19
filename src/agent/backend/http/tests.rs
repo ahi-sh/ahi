@@ -2604,6 +2604,8 @@ fn measure_parallel_read_batch() {
             mode: crate::tool_policy::ExecutionMode::Policy,
             reads: Vec::new(),
             task: None,
+            profile: None,
+            resolved: None,
             caller: Default::default(),
             deadline: None,
             cancel: Default::default(),
@@ -3766,4 +3768,35 @@ fn profile_layers_and_sampling_reach_every_tool_round_without_changing_policy() 
     for field in ["temperature", "top_p", "top_k"] {
         assert!(plain.get(field).is_none());
     }
+}
+
+#[test]
+fn explicit_profile_overrides_the_tui_binding_and_clearing_restores_it() {
+    let (url, server) = server_sequence(vec![text_stream("one"), text_stream("two")]);
+    let fixture = ToolFixture::new(&url, APPROVE_READS, json!({"id":"vendor/model"}));
+    let profiles = json!({
+        "version": 1,
+        "profiles": {
+            "fast": {"model":"Short response.", "sampling":{"temperature":0.0}},
+            "usual": {"model":"Full response."}
+        },
+        "bindings":[{"gateway":"local","model":"vendor/model","origin":"tui","profile":"usual"}]
+    });
+    fs::write(fixture.state.join("profiles.json"), profiles.to_string()).unwrap();
+    let mut backend = fixture.backend();
+    for profile in [Some("fast"), None] {
+        backend = backend.with_selection(None, profile.map(str::to_owned), None, vec![]);
+        assert!(matches!(
+            collect(&mut backend, request()).last(),
+            Some(ResponseEvent::Completed)
+        ));
+    }
+    let received = server.join().unwrap();
+    let explicit = request_body(&received[0]);
+    let automatic = request_body(&received[1]);
+    assert_eq!(explicit["temperature"], 0.0);
+    assert!(automatic.get("temperature").is_none());
+    assert!(received[0].contains("Short response.") && !received[0].contains("Full response."));
+    assert!(received[1].contains("Full response.") && !received[1].contains("Short response."));
+    assert_eq!(advertised_tools(&explicit), advertised_tools(&automatic));
 }

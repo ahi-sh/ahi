@@ -40,6 +40,8 @@ pub(super) struct TurnContext {
     pub(super) mode: crate::tool_policy::ExecutionMode,
     pub(super) reads: Vec<String>,
     pub(super) task: Option<String>,
+    pub(super) profile: Option<String>,
+    pub(super) resolved: Option<crate::agent::backend::Profile>,
     pub(super) caller: Caller,
     /// The turn's deadline: no call starts past it and a command's own
     /// timeout is clamped to what remains. `None` is unbounded.
@@ -57,6 +59,7 @@ pub(super) struct ToolRuntime {
     state_dir: PathBuf,
     turn: TurnContext,
     advertised: Vec<String>,
+    fallback: bool,
     previous_read_ends: HashMap<String, usize>,
     /// Every skill both roots hold, for `load_skill`; names the policy does
     /// not approve are refused by the rule, not by their absence here.
@@ -151,6 +154,7 @@ impl ToolRuntime {
             turn,
             policy,
             advertised,
+            fallback: false,
             previous_read_ends: HashMap::new(),
             catalog,
             skills,
@@ -272,6 +276,52 @@ impl ToolRuntime {
             sender,
             "an explicit read failed before inference",
         )
+    }
+
+    pub(super) fn restrict_fallback(&mut self) {
+        self.fallback = true;
+        self.advertised.retain(|name| name != tools::RUN_COMMAND);
+    }
+
+    pub(super) fn load_script(
+        &mut self,
+        argv: &[String],
+        messages: &mut Vec<ChatMessage>,
+        sender: &Sender<ResponseEvent>,
+    ) -> Result<()> {
+        self.script_output(argv, messages, sender)?
+            .filter(|s| serde_json::from_str::<serde_json::Value>(s).is_ok())
+            .map(|_| ())
+            .ok_or_else(|| Error::policy("function script requires complete JSON stdout"))
+    }
+
+    pub(super) fn script_output(
+        &mut self,
+        argv: &[String],
+        messages: &mut Vec<ChatMessage>,
+        sender: &Sender<ResponseEvent>,
+    ) -> Result<Option<String>> {
+        let call = ToolCall {
+            id: format!("script_{}", crate::session::run_id()),
+            name: tools::RUN_COMMAND.into(),
+            arguments: serde_json::Map::from_iter([("argv".into(), serde_json::json!(argv))]),
+        };
+        self.preload(
+            vec![call],
+            messages,
+            sender,
+            "function script failed before inference",
+        )?;
+        match messages.last().and_then(|m| m.detail.as_ref()) {
+            Some(ahi_durable::ToolDetail::Command {
+                stdout,
+                stdout_cut: false,
+                stderr_cut: false,
+                exit_code: Some(0),
+                ..
+            }) => Ok(Some(stdout.clone())),
+            _ => Ok(None),
+        }
     }
 
     fn preload(
@@ -432,7 +482,9 @@ impl ToolRuntime {
     }
 
     fn plan(&self, mut prepared: PreparedCall) -> Plan {
-        if prepared.tool == tools::READ_FILES {
+        if prepared.tool == tools::READ_FILES
+            || (self.fallback && prepared.tool == tools::RUN_COMMAND)
+        {
             return Plan::Done(Box::new(denied(&prepared, "tool unavailable")));
         }
         if let Arguments::Read {

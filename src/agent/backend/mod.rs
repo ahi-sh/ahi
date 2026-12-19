@@ -22,7 +22,10 @@ pub(crate) use ahi_agent::{
     ProposedAction, ResponseEvent, Selection, ToolDecision,
 };
 pub(crate) use http::HttpBackend;
-pub(crate) use profile::{check_exec as check_exec_profile, valid_task};
+pub(crate) use profile::{
+    check_sampling, exec_profile, profile_names, resource_names, selected_profile, task_functions,
+    tui_tasks, valid_task, Profile,
+};
 #[allow(unused_imports)]
 pub(crate) use tool_loop::PREVIEW_LINES;
 
@@ -36,6 +39,8 @@ pub(crate) struct BackendConfig {
     pub(crate) caller: Caller,
     pub(crate) reads: Vec<String>,
     pub(crate) task: Option<String>,
+    pub(crate) profile: Option<String>,
+    pub(crate) resolved: Option<crate::agent::backend::Profile>,
     pub(crate) actions: Option<PathBuf>,
     pub(crate) deadline: Option<Instant>,
     pub(crate) delegator: Option<Arc<dyn crate::tools::delegate::LocalDelegator>>,
@@ -48,7 +53,7 @@ pub(crate) fn completion_backend(config: BackendConfig) -> Box<dyn CompletionBac
         .with_frozen_policy(config.policy)
         .with_scratch(config.scratch)
         .with_caller(config.caller)
-        .with_task(config.task, config.reads)
+        .with_selection(config.task, config.profile, config.resolved, config.reads)
         .with_actions(config.actions);
     if let Some(deadline) = config.deadline {
         backend = backend.with_deadline(deadline);

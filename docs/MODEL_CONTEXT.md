@@ -50,22 +50,130 @@ Place an optional `profiles.json` next to `models.json`. Use a regular UTF-8 JSO
   },
   "bindings": [
     { "gateway": "lab", "model": "vendor/model", "origin": "exec", "task": "investigation", "profile": "investigate" },
+    { "gateway": "lab", "model": "vendor/model", "origin": "tui", "task": "investigation", "profile": "investigate" },
     { "gateway": "lab", "model": "vendor/model", "origin": "tui", "mode": "Plan", "profile": "review" }
   ]
 }
 ```
 
-Match the gateway, full model ID and caller exactly. Caller values are `exec`, `tui`, `serve` and `delegate`. An optional `mode` matches the displayed mode label, such as `Policy`, `Plan`, `Trusted`, `Full Access` or a named mode. A mode-specific binding replaces the binding without a mode. Without an explicit task, a missing file or unmatched selection adds no instructions or sampling fields. Invalid configuration, duplicate bindings and missing profile references stop the turn before inference.
+#### Select a profile
 
-Use `ahi exec --model lab/vendor/model --task investigation --check` to validate this example offline. For a live turn, replace `--check` with the prompt options. The optional `task` in an exec binding is a case-sensitive label of 1 to 64 ASCII letters, digits, dots, underscores or hyphens. The profile's `task` field contains the guidance text. A label must match the binding for this model, gateway and mode. If no binding matches an explicit label, the turn fails before inference. Without `--task`, only bindings without a label can match.
+| Selection | Chat | Command line | Resolution |
+|---|---|---|---|
+| Named profile | `/profile review` | `--profile review` | Use that entry directly, regardless of bindings. |
+| Task | `/task investigation` | `--task investigation` | Require a matching task binding for the caller, gateway, model and mode. |
+| Both | `/profile review` then `/task investigation` | `--profile review --task investigation` | Use the named profile for sampling. Append the bound guidance within each layer. |
+| Automatic | `/profile @auto` or `/task @auto` | Omit both flags | Use a matching unlabeled binding when available. |
 
-A labeled turn records `requested_task` in the result. Repeat the same label when retrying a run ID. Each new turn requires its own selection. Child sessions do not inherit the label.
+Type `/profile` or `/task` and press Enter to open the picker. Use the arrow keys and Enter to apply a selection. The chat status shows an explicit selection. Each picker keeps the other selection. Either `@auto` command clears both. It applies to later turns in that chat, including after `/clear`. Switching models restores automatic selection. Starting a new process or reopening a session requires a fresh selection. Changing execution mode keeps the selection and rechecks task bindings at the next turn. Use `/thinking` for reasoning effort and `/mode` for permissions.
 
-Each turn loads one profile for all tool rounds. The optional harness, model and task text appears in that order after built-in guidance and before operator and repository instructions. Select the task through a binding. Prompt content cannot select a profile or grant permissions. To disable a profile, remove its binding before the next turn.
+Both `ahi tui` and `ahi exec` accept either or both flags. Named profiles can be used without a bindings list. Profile names for direct selection and task labels are case-sensitive. Use 1 to 64 ASCII letters, digits, dots, underscores or hyphens. A binding's `task` is a label. A profile's `task` is guidance text.
 
-Use sampling only with Chat Completions providers that accept the selected fields. The permitted ranges are 0 through 2 for temperature, greater than 0 through 1 for top-p, and integers 1 through 256 for top-k. Omit any field to leave it to the provider. Omit the sampling object for other protocols. Profiles leave `--thinking`, token budgets and policy checks unchanged.
+```sh
+ahi tui --profile review
+ahi exec --model lab/vendor/model --task investigation --check
+ahi exec --model lab/vendor/model --profile review --check
+```
+
+The checks validate local exec configuration without contacting the model. For a live exec turn, replace `--check` with prompt options. A turn records the explicit name as `requested_profile` and the selected label as `requested_task`. Repeat the same selection when retrying a run ID. Child sessions do not inherit it.
+
+Bindings match the gateway, full model ID and caller exactly. Caller values are `exec`, `tui`, `serve` and `delegate`. Only `exec` and `tui` accept task labels. An optional `mode` matches the displayed label, such as `Policy`, `Plan`, `Trusted`, `Full Access` or a named mode. A mode-specific match takes precedence over a match without a mode. Automatic selection adds no fields when no binding matches. Unknown explicit choices, invalid configuration, duplicate bindings and missing profile references stop the turn before inference.
+
+Each turn resolves its selections once for all tool rounds. A shared profile contributes guidance once. The optional harness, model and task text appears in that order after built-in guidance and before operator and repository instructions. Prompt content cannot select a profile or grant permissions. To disable an automatic profile, remove its binding before the next turn.
+
+Use sampling only with Chat Completions providers that accept the selected fields. The permitted ranges are 0 through 2 for temperature, greater than 0 through 1 for top-p, and integers 1 through 256 for top-k. Omit any field to leave it to the provider. Omit the sampling object for other protocols. Version 1 profiles leave `--thinking`, token budgets and policy checks unchanged.
 
 Run `ahi exec --check --model lab/vendor/model` to check the local configuration for the exec caller without sending a request. This cannot confirm which sampling fields the server supports.
+
+### Task and function presets
+
+Version 2 accepts the version 1 bindings and adds named tasks, functions and model-specific settings. The example uses illustrative names and a test budget. Choose a gateway that accepts the Chat Completions `thinking_budget` extension.
+
+```json
+{
+  "version": 2,
+  "profiles": {
+    "balanced": {
+      "thinking": "low",
+      "sampling": {"temperature": 0.7, "top_k": 20, "top_p": 0.95}
+    }
+  },
+  "tasks": {
+    "network": {
+      "profile": "balanced",
+      "guidance": "Compare normalized quantities.",
+      "functions": ["capacity"]
+    }
+  },
+  "functions": {
+    "capacity": {
+      "reads": ["report.json"],
+      "guidance": "Use the supplied capacity report for this circuit."
+    }
+  },
+  "optimizations": [
+    {
+      "gateway": "lab",
+      "model": "DeepSeek-V4.1-Flash-1214",
+      "task": "network",
+      "function": "capacity",
+      "thinking_budget": 448
+    }
+  ]
+}
+```
+
+```sh
+ahi gateway list
+ahi model list --json
+ahi profile list
+ahi task list
+ahi function list --task network --json
+ahi exec --model lab/DeepSeek-V4.1-Flash-1214 --task network --function capacity --explain-config
+ahi tui --task network --function capacity
+```
+
+Discovery uses local configuration and the curated registry. The gateway list includes built-in providers. Lists print sorted IDs, one per line. Use `--json` for a JSON array. The task list includes caller-specific bindings. Validate the chosen model and caller before running. An explanation prints JSON without submitting a turn or executing tools. It shows the selected profile, thinking source, Chat Completions effort, budget, sampling, matching rule count, reads, skills and script path. It omits credentials, instruction text and script arguments. It cannot verify provider support or tool permission.
+
+A task declares the functions it accepts. Select a task before choosing a function. In chat, use `/function` for the picker or `/function capacity` to select directly. Changing the task clears the function. Changing the profile retains the task and function. Use `/function @auto` to clear just the function. The other two reset commands clear all selections. A run ID retry must keep the same function.
+
+The task, function and matching optimizations apply in that order. Each optimization requires an exact model ID and task. Omit the gateway to match that model on every gateway. Within task rules and then function rules, gateway-specific settings apply last. Duplicate selectors and tasks that collide with older task bindings fail validation. The last specified profile supplies the base guidance and sampling. An explicit `--profile` selects the base instead. Layers append guidance and contribute reads and skills in order. A later layer overrides earlier thinking and budget defaults unless the explicit profile sets that field. In exec, `--thinking` takes priority. Chat keeps a nondefault interactive thinking level. A positive `thinking_budget` applies to each model request. It does not change the total output limit. Omit it for providers without this extension.
+
+Use `guidance` for inline instructions. Use `instructions` for a UTF-8 file under the configuration directory. Use `skills` for scoped skill IDs and `reads` for workspace-relative file paths. The normal skill and read policies apply. A function can also request a workspace executable. For example, replace the capacity function object with the following object.
+
+```json
+{
+  "script": "scripts/capacity",
+  "args": ["--json"],
+  "evidence": "preload",
+  "output": "json"
+}
+```
+
+The function requests `run_command` with argv `["./scripts/capacity", "--json"]` before inference. Use only trusted workspaces and reviewed executables. The active execution mode and command rules determine approval. No shell interprets arguments. A denial, nonzero exit, truncated stream or invalid JSON stdout stops inference. Command execution can have effects even if output validation fails. The result is evidence for the model. It grants no new permissions.
+
+#### Validated direct results
+
+For a fixed request with a trusted local implementation, add a `direct` object to the function. Keep `script`, `args`, `evidence: preload` and `output: json`. Set the following fields.
+
+| Field | Meaning |
+|---|---|
+| `prompt` | Exact operator message for this function, including whitespace |
+| `sha256` | SHA-256 digest of the reviewed executable, as 64 hexadecimal digits |
+| `items` | Required number of result strings, from 1 to 256 |
+| `inputs` | Optional map of workspace-relative dependency paths to SHA-256 digests, up to 32 files |
+
+Ahi checks the prompt, executable and pinned inputs before execution. Use reviewed workspaces and pin every relevant dependency. Each pinned file must resolve inside the workspace and fit within 1 MiB. Files are checked again after execution. These checks do not isolate the process or prevent a concurrent file replacement. Use an appropriate execution environment.
+
+Ahi appends a fresh invocation ID to the configured arguments. The executable must print one JSON object with `nonce` set to that last argument and `result` set to an array of nonblank strings. Each string must fit within 1024 bytes and contain no control characters. No extra keys are accepted. For a two-field function a Python executable can finish with the following statement.
+
+```python
+print(json.dumps({"nonce": sys.argv[-1], "result": [circuit_id, utilization]}))
+```
+
+Ahi returns the array as JSON and records `function_execution` as `direct`. The configured model remains required for fallback. No inference request is sent on a direct success. The executable is responsible for semantic correctness. A matching invocation ID and valid shape cannot establish the truth of the result.
+
+A prompt or file mismatch skips execution. An invalid envelope or changed dependency after execution also selects model fallback. The current fallback request excludes the rejected script exchange and disables `run_command`. Configure ordinary reads for any evidence the model needs. The local audit and session still record the command. Inspect `function_execution` for `model_fallback`. Policy denial, launch failure, nonzero exit and cancellation stop the turn. Repeating a recorded run ID returns the recorded result.
 
 ## Mode and policy remain the authority
 
