@@ -190,15 +190,20 @@ impl Turn {
                 "message": message,
             });
         }
-        if status == Status::Ok
-            && self
-                .request
-                .resolved
-                .as_ref()
-                .is_some_and(|p| p.direct.is_some())
+        if let Some(direct) = self
+            .request
+            .resolved
+            .as_ref()
+            .and_then(|p| p.direct.as_ref())
+            .filter(|_| status == Status::Ok)
         {
             doc["function_execution"] = json!(if usage.attempts == 0 {
                 "direct"
+            } else if direct
+                .interpreted
+                .load(std::sync::atomic::Ordering::Acquire)
+            {
+                "hybrid"
             } else {
                 "model_fallback"
             });

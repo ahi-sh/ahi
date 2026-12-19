@@ -118,6 +118,12 @@ impl Config {
                 if p.script.is_none()
                     || p.args.len() > 62
                     || d.prompt.trim().is_empty()
+                    || d.interpret.len() > 32
+                    || d.interpret.iter().enumerate().any(|(i, prompt)| {
+                        prompt.trim().is_empty()
+                            || prompt == &d.prompt
+                            || d.interpret[..i].contains(prompt)
+                    })
                     || !(1..=256).contains(&d.items)
                     || !valid_hash(&d.sha256)
                     || d.inputs.len() > 32
@@ -334,6 +340,10 @@ pub(crate) fn resource_names(root: &Path, functions: bool) -> Result<Vec<String>
 #[serde(deny_unknown_fields)]
 pub(crate) struct Direct {
     pub(crate) prompt: String,
+    #[serde(default)]
+    pub(crate) interpret: Vec<String>,
+    #[serde(skip)]
+    pub(crate) interpreted: std::sync::Arc<std::sync::atomic::AtomicBool>,
     sha256: String,
     items: usize,
     #[serde(default)]
@@ -396,6 +406,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn interpretation_requires_distinct_nonblank_prompts() {
+        let validate = |interpret: Vec<String>| {
+            let config: Config = serde_json::from_value(serde_json::json!({
+                "version":2, "profiles":{}, "tasks":{"audit":{"functions":["run"]}},
+                "functions":{"run":{"script":"report","output":"json","evidence":"preload",
+                    "direct":{"sha256":"a".repeat(64),"prompt":"compute","interpret":interpret,"items":1}}}
+            })).unwrap();
+            config.validate_v2()
+        };
+        assert!(validate(vec![]).is_ok());
+        assert!(validate(vec!["explain".into(), "summarize".into()]).is_ok());
+        assert!(validate(vec!["compute".into()]).is_err());
+        assert!(validate(vec![" ".into()]).is_err());
+        assert!(validate(vec!["explain".into(), "explain".into()]).is_err());
+        assert!(validate((0..33).map(|i| i.to_string()).collect()).is_err());
+    }
+
+    #[test]
     fn direct_requires_pinned_inputs_and_an_exact_result_shape() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap();
@@ -403,6 +431,8 @@ mod tests {
         std::fs::write(root.join("data"), "input").unwrap();
         let d = Direct {
             prompt: "run".into(),
+            interpret: vec![],
+            interpreted: Default::default(),
             items: 1,
             sha256: crate::session::sha256_hex(b"script"),
             inputs: BTreeMap::from([("data".into(), crate::session::sha256_hex(b"input"))]),

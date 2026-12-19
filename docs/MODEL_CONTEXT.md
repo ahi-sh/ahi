@@ -159,6 +159,7 @@ For a fixed request with a trusted local implementation, add a `direct` object t
 | Field | Meaning |
 |---|---|
 | `prompt` | Exact operator message for this function, including whitespace |
+| `interpret` | Optional array of up to 32 distinct, nonblank operator messages for hybrid execution. Exclude the direct prompt. |
 | `sha256` | SHA-256 digest of the reviewed executable, as 64 hexadecimal digits |
 | `items` | Required number of result strings, from 1 to 256 |
 | `inputs` | Optional map of workspace-relative dependency paths to SHA-256 digests, up to 32 files |
@@ -172,6 +173,16 @@ print(json.dumps({"nonce": sys.argv[-1], "result": [circuit_id, utilization]}))
 ```
 
 Ahi returns the array as JSON and records `function_execution` as `direct`. The configured model remains required for fallback. No inference request is sent on a direct success. The executable is responsible for semantic correctness. A matching invocation ID and valid shape cannot establish the truth of the result.
+
+#### Hybrid execution
+
+Set `"prompt": "Show circuit utilization"` and `"interpret": ["Explain circuit utilization"]` in the same direct contract. With the task and function selected, the first message returns the array locally. The second runs the same pinned command and asks the configured model to explain the array. Ahi records `function_execution` as `hybrid` on success.
+
+Ahi compares the latest operator message exactly before preloading evidence. The router does not classify paraphrases, parse model tokens or derive command arguments from the message. Omit `interpret` to leave hybrid execution off.
+
+For the current inference request Ahi replaces the script exchange with a `validated_report` tool result containing only the array. It disables further tool execution for this turn. The model also receives normal conversation context and any separately configured reads or skills. The session retains the original command and result. Treat both session history and report data as sensitive. Validation covers the function output only. Model interpretation can still be wrong.
+
+#### Fallback
 
 A prompt or file mismatch skips execution. An invalid envelope or changed dependency after execution also selects model fallback. The current fallback request excludes the rejected script exchange and disables `run_command`. Configure ordinary reads for any evidence the model needs. The local audit and session still record the command. Inspect `function_execution` for `model_fallback`. Policy denial, launch failure, nonzero exit and cancellation stop the turn. Repeating a recorded run ID returns the recorded result.
 

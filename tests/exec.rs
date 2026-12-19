@@ -1653,7 +1653,7 @@ fn v2_explicit_thinking_and_profile_override_specialized_defaults() {
 #[test]
 fn direct_functions_validate_fallback_and_record_retries() {
     use std::os::unix::fs::PermissionsExt;
-    let (url, gateway) = loopback(vec![stream(STREAM); 4]);
+    let (url, gateway) = loopback(vec![stream(STREAM); 6]);
     let dir = fixture(&url);
     let script = dir.join("work/report");
     let source = r#"#!/bin/sh
@@ -1674,7 +1674,7 @@ esac
         fs::write(dir.join("state/profiles.json"),serde_json::json!({
             "version":2,"profiles":{},"tasks":{"audit":{"functions":["run"]}},
             "functions":{"run":{"script":"report","args":[arg],"output":"json","evidence":"preload",
-                "direct":{"sha256":hash,"prompt":"compute","items":1}}}
+                "direct":{"sha256":hash,"prompt":"compute","interpret":["explain"],"items":1}}}
         }).to_string()).unwrap();
     };
     let flags = [
@@ -1707,6 +1707,17 @@ esac
         run(&["-p", "different"])["function_execution"],
         "model_fallback"
     );
+    let hybrid = run(&["-p", "explain"]);
+    assert_eq!(hybrid["function_execution"], "hybrid");
+    assert_eq!(hybrid["effects"], "some");
+    let retry = run(&[
+        "-p",
+        "explain",
+        "--session",
+        hybrid["session"].as_str().unwrap(),
+    ]);
+    assert_eq!(retry["function_execution"], "hybrid");
+    assert_eq!(retry["text"], hybrid["text"]);
     for arg in ["bad", "stale"] {
         configure(arg, &digest);
         assert_eq!(
@@ -1714,6 +1725,10 @@ esac
             "model_fallback"
         );
     }
+    assert_eq!(
+        run(&["-p", "explain"])["function_execution"],
+        "model_fallback"
+    );
     configure("good", &"0".repeat(64));
     let unpinned = run(&["-p", "compute"]);
     assert_eq!(unpinned["function_execution"], "model_fallback");
@@ -1725,7 +1740,13 @@ esac
         valid["session"].as_str().unwrap(),
     ]);
     assert_eq!(replay["text"], valid["text"]);
-    for request in gateway.join().unwrap() {
+    for (index, request) in gateway.join().unwrap().into_iter().enumerate() {
+        assert_eq!(request.contains("validated_report"), index == 1);
+        if index == 1 {
+            assert!(request.contains(r#"[\"valid\"]"#));
+            assert!(!request.contains("nonce"));
+            assert!(!request.contains(r#""tools":"#));
+        }
         assert!(!request.contains("invalid-marker"));
         assert!(!request.contains("run_command"));
     }

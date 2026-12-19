@@ -321,6 +321,7 @@ fn execute(state: &Directories, options: &Options) -> Outcome<Exit> {
                 "thinking_source":thinking_source,
                 "chat_reasoning_effort":effort,
                 "direct":resolved.direct.is_some(),
+                "interpret_prompts":resolved.direct.as_ref().map_or(0, |d| d.interpret.len()),
                 "profile_explicit":options.profile.is_some(),
                 "thinking_budget":resolved.thinking_budget,
                 "sampling":sampling,

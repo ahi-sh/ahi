@@ -184,7 +184,7 @@ impl Runtime {
     pub(super) fn submit_inner(
         &self,
         id: &str,
-        request: TurnRequest,
+        mut request: TurnRequest,
         policy_override: Option<crate::tool_policy::ActionPolicy>,
         (selection, delivery): (&Selection, Delivery),
     ) -> RuntimeResult<Submitted> {
@@ -426,6 +426,10 @@ impl Runtime {
                 live.grants = Default::default();
                 live.grant_scope = Some(scope);
             }
+        }
+        // Share the execution outcome with this turn only, even for cloned requests.
+        if let Some(direct) = request.resolved.as_mut().and_then(|p| p.direct.as_mut()) {
+            direct.interpreted = Default::default();
         }
         let backend = Arc::new(Mutex::new(completion_backend(BackendConfig {
             recorded,
