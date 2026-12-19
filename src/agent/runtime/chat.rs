@@ -110,9 +110,10 @@ impl ChatSession {
         request: ChatRequest,
         task: Option<String>,
         profile: Option<String>,
+        function: Option<String>,
     ) -> Receiver<ResponseEvent> {
         let (sender, receiver) = mpsc::channel();
-        if let Err(error) = self.start(request, sender.clone(), task, profile) {
+        if let Err(error) = self.start(request, sender.clone(), task, profile, function) {
             let _ = sender.send(ResponseEvent::Failed {
                 kind: error_kind(error.kind),
                 message: error.message,
@@ -127,6 +128,7 @@ impl ChatSession {
         sender: mpsc::Sender<ResponseEvent>,
         task: Option<String>,
         profile: Option<String>,
+        function: Option<String>,
     ) -> RuntimeResult<()> {
         let prompt = request
             .messages
@@ -135,7 +137,28 @@ impl ChatSession {
             .ok_or_else(|| RuntimeError::new("usage", "a new turn requires an operator prompt"))?
             .text
             .clone();
+        let resolved = crate::agent::backend::selected_profile(
+            &self.runtime.inner.state.config,
+            &request.selection,
+            (crate::agent::Origin::Tui, request.mode.label()),
+            task.as_deref(),
+            function.as_deref(),
+            profile.as_deref(),
+        )
+        .map_err(|e| RuntimeError::new("config", e.to_string()))?;
+        let mut skills = request.skills;
+        for skill in &resolved.skills {
+            if !skills.contains(skill) {
+                skills.push(skill.clone());
+            }
+        }
         let thinking = request.thinking.as_str();
+        let turn_level = if thinking == "default" {
+            resolved.thinking.as_deref().unwrap_or(thinking)
+        } else {
+            thinking
+        }
+        .to_owned();
         let id = self.ensure_session(&request.selection, thinking)?;
         let live = self.runtime.live(&id)?;
         {
@@ -148,17 +171,19 @@ impl ChatSession {
         }
         let turn = TurnRequest {
             mode: request.mode,
-            reads: Vec::new(),
+            reads: resolved.reads.clone(),
             task,
             profile,
-            skills: request.skills,
+            function,
+            resolved: Some(resolved),
+            skills,
             prompt,
             run_id: None,
             prompt_sha256: None,
             workdir: Some(self.workdir.clone()),
             tools: self.tools.clone(),
             timeout: None,
-            thinking: Some(thinking.to_owned()),
+            thinking: Some(turn_level),
             unattended: false,
             origin: crate::agent::Origin::Tui,
             client: "ahi tui".into(),
@@ -175,7 +200,7 @@ impl CompletionBackend for ChatSession {
         self.session.as_deref().filter(|_| self.recorded)
     }
     fn submit(&mut self, request: ChatRequest) -> Receiver<ResponseEvent> {
-        self.submit_selected(request, None, None)
+        self.submit_selected(request, None, None, None)
     }
     fn switch_model(
         &mut self,

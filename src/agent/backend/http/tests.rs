@@ -2605,6 +2605,7 @@ fn measure_parallel_read_batch() {
             reads: Vec::new(),
             task: None,
             profile: None,
+            resolved: None,
             caller: Default::default(),
             deadline: None,
             cancel: Default::default(),
@@ -3784,7 +3785,7 @@ fn explicit_profile_overrides_the_tui_binding_and_clearing_restores_it() {
     fs::write(fixture.state.join("profiles.json"), profiles.to_string()).unwrap();
     let mut backend = fixture.backend();
     for profile in [Some("fast"), None] {
-        backend = backend.with_selection(None, profile.map(str::to_owned), vec![]);
+        backend = backend.with_selection(None, profile.map(str::to_owned), None, vec![]);
         assert!(matches!(
             collect(&mut backend, request()).last(),
             Some(ResponseEvent::Completed)

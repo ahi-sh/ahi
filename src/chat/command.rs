@@ -21,6 +21,7 @@ pub(crate) enum ParsedCommand {
     Select,
     Profile(Option<String>),
     Task(Option<String>),
+    Function(Option<String>),
     ShowThinking,
     SetThinking(ThinkingLevel),
     UnknownThinkingLevel {
@@ -60,6 +61,8 @@ pub(crate) fn parse(text: &str) -> ParsedCommand {
     match (name, rest.as_slice()) {
         ("/profile", []) => ParsedCommand::Profile(None),
         ("/profile", [name]) => ParsedCommand::Profile(Some((*name).into())),
+        ("/function", []) => ParsedCommand::Function(None),
+        ("/function", [name]) => ParsedCommand::Function(Some((*name).into())),
         ("/task", []) => ParsedCommand::Task(None),
         ("/task", [name]) => ParsedCommand::Task(Some((*name).into())),
         ("/mode", []) => ParsedCommand::Mode,

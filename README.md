@@ -295,9 +295,11 @@ Press **`/`** in **Chat, Models, or Catalog** to open the same **Commands** popu
 
 #### Model instructions
 
-Use an optional [prompt and sampling profile](docs/MODEL_CONTEXT.md#prompt-and-sampling-profiles) to tailor a gateway and model for chat, headless execution or a specific execution mode. Store `profiles.json` next to `models.json`. Use `/profile` to pick a named profile or `/task` to pick a task bound to the current model and mode. Use `/profile @auto` to restore automatic bindings. Neither picker changes permissions or thinking level.
+Use an optional [prompt and sampling profile](docs/MODEL_CONTEXT.md#prompt-and-sampling-profiles) to tailor a gateway and model for chat, headless execution or a specific execution mode. Store `profiles.json` next to `models.json`. Use `/profile` to pick a named profile or `/task` to pick a task bound to the current model and mode. Use `/profile @auto` to restore automatic bindings. Selections keep the active tool policy. Version 2 presets can supply thinking defaults.
 
-Start with `ahi tui --profile NAME` or `ahi tui --task LABEL`. The same flags work with `ahi exec`. Choose one per invocation. An explicit selection must resolve before inference. With neither flag, a missing file or unmatched binding keeps the standard behavior.
+Start with `ahi tui --profile NAME` or `ahi tui --task LABEL`. The same flags work with `ahi exec`. Combine both flags to add task guidance to a named profile. The named profile controls sampling. An explicit selection must resolve before inference. With neither flag, a missing file or unmatched binding keeps the standard behavior.
+
+Use `ahi gateway list`, `ahi model list`, `ahi profile list`, `ahi task list` and `ahi function list` to inspect local choices. Append `--json` for scripts. Use `ahi function list --task NAME` to filter functions. With [version 2 presets](docs/MODEL_CONTEXT.md#task-and-function-presets), select a function with `/function` or `--function`. Preview a selection with `ahi exec --model GATEWAY/MODEL --task NAME --function NAME --explain-config`.
 
 Each turn loads optional operator `~/.agents/AGENTS.md` and repository-root `AGENTS.md` instructions. The model also receives a summary of its selected mode, available tools, command prefixes, and path restrictions, generated from the effective policy. Repository guidance overrides operator defaults for project matters; permission checks remain enforced by the mode and policy. Instructions stay fixed through a turn and refresh on the next one. See [Model instructions and capabilities](docs/MODEL_CONTEXT.md) for precedence, file limits, service behavior, and verification.
 

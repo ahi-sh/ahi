@@ -86,6 +86,8 @@ pub struct Options {
     pub model: String,
     pub task: Option<String>,
     pub profile: Option<String>,
+    pub function: Option<String>,
+    pub explain_config: bool,
     pub reads: Vec<String>,
     pub prompt: Option<String>,
     pub prompt_file: Option<PathBuf>,
@@ -140,9 +142,6 @@ fn execute(state: &Directories, options: &Options) -> Outcome<Exit> {
             "--task requires 1 to 64 ASCII letters, digits, dots, underscores or hyphens",
         ));
     }
-    if options.task.is_some() && options.profile.is_some() {
-        return Err(usage("--task and --profile cannot be combined"));
-    }
     if options
         .profile
         .as_deref()
@@ -152,6 +151,35 @@ fn execute(state: &Directories, options: &Options) -> Outcome<Exit> {
             "--profile requires 1 to 64 ASCII letters, digits, dots, underscores or hyphens",
         ));
     }
+    let selection = crate::agent::backend::parse_selection(&options.model);
+    let resolved = crate::agent::backend::exec_profile(
+        &state.config,
+        &selection,
+        options.task.as_deref(),
+        options.function.as_deref(),
+        options.profile.as_deref(),
+    )
+    .map_err(|e| (Exit::Config, e.to_string()))?;
+    let thinking_source = if options.thinking.is_some() {
+        "command_line"
+    } else if resolved.thinking.is_some() {
+        "profiles.json"
+    } else {
+        "model_preference_or_default"
+    };
+    let mut effective = options.clone();
+    for read in &resolved.reads {
+        if !effective.reads.contains(read) {
+            effective.reads.push(read.clone());
+        }
+    }
+    for skill in &resolved.skills {
+        if !effective.skills.contains(skill) {
+            effective.skills.push(skill.clone());
+        }
+    }
+    effective.thinking = effective.thinking.or_else(|| resolved.thinking.clone());
+    let options = &effective;
     if options.reads.len() > 16
         || options.reads.iter().any(|path| {
             path.is_empty()
@@ -164,7 +192,6 @@ fn execute(state: &Directories, options: &Options) -> Outcome<Exit> {
     {
         return Err(usage("--read accepts up to 16 workspace-relative paths of 1 to 4096 bytes without parent traversal"));
     }
-    let selection = crate::agent::backend::parse_selection(&options.model);
     if selection.gateway.is_empty() || selection.model.is_empty() {
         return Err(usage("--model takes gateway/model-id"));
     }
@@ -254,28 +281,56 @@ fn execute(state: &Directories, options: &Options) -> Outcome<Exit> {
     } else {
         options.thinking.clone()
     };
-    if options.check {
-        crate::harness::completion_connection(state, &selection.gateway, &selection.model)
-            .and_then(|connection| {
-                crate::agent::backend::check_exec_profile(
-                    &state.config,
-                    &selection,
-                    connection.protocol,
-                    options.task.as_deref(),
-                    options.profile.as_deref(),
-                )?;
-                connection.check_thinking(thinking.as_deref().unwrap_or("default"))
-            })
-            .map_err(|err| {
-                (
-                    if err.kind() == crate::error::ErrorKind::Auth {
-                        Exit::Auth
+    if options.check || options.explain_config {
+        let effort =
+            crate::harness::completion_connection(state, &selection.gateway, &selection.model)
+                .and_then(|connection| {
+                    crate::agent::backend::check_sampling(
+                        resolved.sampling.as_ref(),
+                        connection.protocol,
+                    )?;
+                    let level = thinking.as_deref().unwrap_or("default");
+                    connection.check_thinking(level)?;
+                    if connection.protocol == crate::harness::Protocol::OpenAiCompletions {
+                        Ok(connection.metadata.chat_effort(level)?.map(str::to_owned))
                     } else {
-                        Exit::Config
-                    },
-                    err.to_string(),
-                )
-            })?;
+                        Ok(None)
+                    }
+                })
+                .map_err(|err| {
+                    (
+                        if err.kind() == crate::error::ErrorKind::Auth {
+                            Exit::Auth
+                        } else {
+                            Exit::Config
+                        },
+                        err.to_string(),
+                    )
+                })?;
+        if options.explain_config {
+            let mut sampling = serde_json::json!(resolved.sampling);
+            if let Some(map) = sampling.as_object_mut() {
+                map.remove("thinking_budget");
+            }
+            let explanation = serde_json::json!({
+                "model":options.model,
+                "profile":resolved.chosen,
+                "task":options.task,
+                "function":options.function,
+                "thinking": thinking,
+                "thinking_source":thinking_source,
+                "chat_reasoning_effort":effort,
+                "profile_explicit":options.profile.is_some(),
+                "thinking_budget":resolved.thinking_budget,
+                "sampling":sampling,
+                "matched_optimizations":resolved.matched,
+                "reads":options.reads,
+                "skills":options.skills,
+                "script":resolved.script.as_ref().and_then(|argv|argv.first()),
+            });
+            println!("{explanation}");
+            return Ok(Exit::Ok);
+        }
         eprintln!("ok: {} resolves and the files are in place", options.model);
         return Ok(Exit::Ok);
     }
@@ -296,6 +351,8 @@ fn execute(state: &Directories, options: &Options) -> Outcome<Exit> {
         mode: Default::default(),
         task: options.task.clone(),
         profile: options.profile.clone(),
+        function: options.function.clone(),
+        resolved: Some(resolved),
         reads: options.reads.clone(),
         skills: options.skills.clone(),
         prompt,

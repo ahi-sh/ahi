@@ -1320,7 +1320,7 @@ fn explicit_profile_overrides_binding_and_is_part_of_retry_identity() {
             &dir,
             &["--check", "--profile", "quick", "--task", "build"]
         )),
-        2
+        3
     );
     let args = ["-p", "inspect", "--run-id", "named", "--format", "json"];
     let run = exec(&dir, &[&args[..], &["--profile", "quick"]].concat());
@@ -1352,7 +1352,7 @@ fn explicit_task_selects_guidance_and_is_part_of_retry_identity() {
     assert_eq!(code(&check("capacity")), 3);
     fs::write(dir.join("state/profiles.json"), r#"{
         "version":1,
-        "profiles":{"net":{"task":"Compare utilization fractions."},"code":{"task":"Trace the branch."}},
+        "profiles":{"base":{"task":"Check units.","sampling":{"top_k":5}},"net":{"task":"Compare utilization fractions.","sampling":{"top_k":7}},"code":{"task":"Trace the branch."}},
         "bindings":[
             {"gateway":"local","model":"vendor/model","origin":"exec","task":"capacity","profile":"net"},
             {"gateway":"local","model":"vendor/model","origin":"exec","task":"build","profile":"code"}
@@ -1360,13 +1360,24 @@ fn explicit_task_selects_guidance_and_is_part_of_retry_identity() {
     }"#).unwrap();
     assert_eq!(code(&check("unknown")), 3);
     assert_eq!(code(&check("capacity")), 0);
-    let args = ["-p", "inspect", "--run-id", "routed", "--format", "json"];
+    let args = [
+        "-p",
+        "inspect",
+        "--run-id",
+        "routed",
+        "--format",
+        "json",
+        "--profile",
+        "base",
+    ];
     let run = exec(&dir, &[&args[..], &["--task", "capacity"]].concat());
     assert_eq!(code(&run), 0, "{}", err(&run));
     let doc: serde_json::Value = serde_json::from_str(&out(&run)).unwrap();
     assert_eq!(doc["requested_task"], "capacity");
     let requests = gateway.join().unwrap();
-    assert!(requests[0].contains("Compare utilization fractions."));
+    assert_eq!(doc["requested_profile"], "base");
+    assert_eq!(request_body(&requests[0])["top_k"], 5);
+    assert!(requests[0].contains(r"Check units.\nCompare utilization fractions."));
     assert!(!requests[0].contains("Trace the branch."));
     let session = sessions(&dir)[0]["id"].as_str().unwrap().to_string();
     let retry = |label: &str| {
@@ -1434,5 +1445,206 @@ fn explicit_reads_are_authorized_recorded_and_checked_on_retry() {
     ]);
     assert_eq!(code(&changed), 7, "{}", err(&changed));
     assert!(err(&changed).contains("different explicit reads"));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn v2_lists_explains_applies_and_replays_function_settings() {
+    let (url, gateway) = loopback(vec![stream(STREAM)]);
+    let dir = fixture(&url);
+    fs::write(dir.join("state/guide.md"), "Private fixture guidance").unwrap();
+    fs::write(dir.join("state/profiles.json"), r#"{
+      "version":2,
+      "profiles":{"balanced":{"sampling":{"temperature":0.7}},"precise":{"sampling":{"top_k":1}}},
+      "tasks":{"audit":{"profile":"balanced","functions":["trace","verify"],"instructions":"guide.md"}},
+      "functions":{"trace":{"thinking_budget":384,"guidance":"Trace paths."},"verify":{}},
+      "optimizations":[
+        {"gateway":"other","model":"vendor/model","task":"audit","function":"trace","thinking_budget":99},
+        {"gateway":"local","model":"vendor/model","task":"audit","function":"trace","profile":"precise","thinking_budget":512}
+      ]
+    }"#).unwrap();
+    for (kind, id) in [
+        ("gateway", "local"),
+        ("model", "local/vendor/model"),
+        ("profile", "balanced"),
+        ("task", "audit"),
+        ("function", "trace"),
+    ] {
+        let output = ahi(&dir).args([kind, "list", "--json"]).output().unwrap();
+        assert_eq!(code(&output), 0, "{}", err(&output));
+        let ids: Vec<String> = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(ids.iter().any(|s| s == id));
+        assert!(!out(&output).contains("Private fixture"));
+    }
+    let filtered = ahi(&dir)
+        .args(["function", "list", "--task", "audit"])
+        .output()
+        .unwrap();
+    assert_eq!(out(&filtered), "trace\nverify\n");
+    let flags = ["--task", "audit", "--function", "trace"];
+    let explain = exec(&dir, &[&flags[..], &["--explain-config"]].concat());
+    assert_eq!(code(&explain), 0, "{}", err(&explain));
+    let doc: serde_json::Value = serde_json::from_slice(&explain.stdout).unwrap();
+    assert_eq!(doc["profile"], "precise");
+    assert_eq!(doc["thinking_budget"], 512);
+    assert_eq!(doc["matched_optimizations"], 1);
+    assert!(!out(&explain).contains("Private fixture"));
+    let other = exec(
+        &dir,
+        &[&flags[..], &["--profile", "balanced", "--explain-config"]].concat(),
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&other.stdout).unwrap()["profile"],
+        "balanced"
+    );
+    assert_eq!(
+        code(&exec(
+            &dir,
+            &["--task", "audit", "--function", "missing", "--check"]
+        )),
+        3
+    );
+    let args = ["-p", "inspect", "--run-id", "v2", "--format", "json"];
+    let run = exec(&dir, &[&args[..], &flags].concat());
+    assert_eq!(code(&run), 0, "{}", err(&run));
+    let doc: serde_json::Value = serde_json::from_slice(&run.stdout).unwrap();
+    assert_eq!(doc["requested_function"], "trace");
+    let requests = gateway.join().unwrap();
+    let body = request_body(&requests[0]);
+    assert_eq!(body["thinking_budget"], 512);
+    assert_eq!(body["top_k"], 1);
+    assert!(requests[0].contains("Private fixture guidance"));
+    assert!(requests[0].contains("Trace paths."));
+    let session = doc["session"].as_str().unwrap();
+    let retry = exec(
+        &dir,
+        &[
+            &args[..],
+            &[
+                "--session",
+                session,
+                "--task",
+                "audit",
+                "--function",
+                "verify",
+            ],
+        ]
+        .concat(),
+    );
+    assert_eq!(code(&retry), 7, "{}", err(&retry));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn v2_function_scripts_obey_policy_and_require_complete_json() {
+    use std::os::unix::fs::PermissionsExt;
+    let (url, gateway) = loopback(vec![stream(STREAM)]);
+    let dir = fixture(&url);
+    fs::write(dir.join("state/profiles.json"),r#"{
+        "version":2,"profiles":{},
+        "tasks":{"inspect":{"functions":["summary"]}},
+        "functions":{"summary":{"script":"report","args":["fixture"],"evidence":"preload","output":"json"}}
+    }"#).unwrap();
+    let script = dir.join("work/report");
+    fs::write(&script, "#!/bin/sh\necho invalid\n").unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+    let flags = [
+        "--task",
+        "inspect",
+        "--function",
+        "summary",
+        "-p",
+        "inspect",
+        "--format",
+        "json",
+    ];
+    let denied = exec(&dir, &flags);
+    assert_ne!(code(&denied), 0);
+    fs::write(dir.join("work/ahi.tools.yaml"),"version: 1\nrules:\n  - {id: report, action: command, match: {argv: [./report, fixture]}, effect: approve}\n").unwrap();
+    let bad = exec(&dir, &flags);
+    assert_ne!(code(&bad), 0);
+    assert!(
+        out(&bad).contains("complete JSON") || err(&bad).contains("complete JSON"),
+        "{} {}",
+        out(&bad),
+        err(&bad)
+    );
+    fs::write(&script, "#!/bin/sh\necho '[\"fixture-result\"]'\n").unwrap();
+    let good = exec(&dir, &flags);
+    assert_eq!(code(&good), 0, "{} {}", out(&good), err(&good));
+    let messages = gateway.join().unwrap();
+    assert!(messages[0].contains("fixture-result"));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn v2_invalid_configuration_is_rejected_before_inference() {
+    let dir = fixture("http://127.0.0.1:1/v1");
+    let file = dir.join("state/profiles.json");
+    let base = serde_json::json!({"version":2,"profiles":{"p":{}},"tasks":{"a":{"functions":["f"]}},"functions":{"f":{}}});
+    for (path, value) in [
+        ("/tasks/a", serde_json::json!({"functions":["missing"]})),
+        ("/tasks/a", serde_json::json!({"instructions":"../secret"})),
+        (
+            "/functions/f",
+            serde_json::json!({"script":"../bad","output":"json","evidence":"preload"}),
+        ),
+        ("/functions/f", serde_json::json!({"reads":["/etc/passwd"]})),
+        ("/functions/f", serde_json::json!({"thinking_budget":0})),
+        ("/profiles/p", serde_json::json!({"thinking":"invalid"})),
+        ("/version", serde_json::json!(1)),
+    ] {
+        let mut cfg = base.clone();
+        *cfg.pointer_mut(path).unwrap() = value;
+        fs::write(&file, cfg.to_string()).unwrap();
+        let result = exec(&dir, &["--explain-config", "--task", "a"]);
+        assert_eq!(code(&result), 3, "{cfg} {}", err(&result));
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn v2_explicit_thinking_and_profile_override_specialized_defaults() {
+    let dir = fixture("http://127.0.0.1:1/v1");
+    fs::write(dir.join("state/profiles.json"),r#"{
+        "version":2,
+        "profiles":{"manual":{"thinking":"medium","thinking_budget":800}},
+        "tasks":{"inspect":{"functions":["summary"],"thinking":"low"}},
+        "functions":{"summary":{"thinking_budget":256}},
+        "optimizations":[
+            {"model":"vendor/model","gateway":"local","task":"inspect","function":"summary","thinking_budget":512,"thinking":"high"},
+            {"model":"vendor/model","task":"inspect","function":"summary","thinking_budget":384},
+            {"model":"vendor/model","gateway":"local","task":"inspect","thinking_budget":300}
+        ]
+    }"#).unwrap();
+    let explain = |flags: &[&str]| {
+        let result = exec(
+            &dir,
+            &[
+                &[
+                    "--task",
+                    "inspect",
+                    "--function",
+                    "summary",
+                    "--explain-config",
+                ][..],
+                flags,
+            ]
+            .concat(),
+        );
+        assert_eq!(code(&result), 0, "{}", err(&result));
+        serde_json::from_slice::<serde_json::Value>(&result.stdout).unwrap()
+    };
+    let automatic = explain(&[]);
+    assert_eq!(automatic["thinking_budget"], 512);
+    assert_eq!(automatic["thinking"], "high");
+    assert_eq!(automatic["matched_optimizations"], 3);
+    let manual = explain(&["--profile", "manual"]);
+    assert_eq!(manual["thinking_budget"], 800);
+    assert_eq!(manual["thinking"], "medium");
+    let explicit = explain(&["--profile", "manual", "--thinking", "low"]);
+    assert_eq!(explicit["thinking"], "low");
+    assert_eq!(explicit["thinking_source"], "command_line");
     fs::remove_dir_all(dir).unwrap();
 }

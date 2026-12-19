@@ -691,7 +691,7 @@ impl ChatScreen {
 
     fn new(state_dir: &Directories, selection: &str) -> Self {
         let mut screen = Self {
-            profile_choice: ProfileChoice::Auto,
+            profile_choice: ProfileChoice::default(),
             modes: mode::Modes::default(),
             runtime: None,
             task_updates: None,
@@ -899,9 +899,10 @@ impl ChatScreen {
 
     fn thinking_label(&self) -> String {
         let level = self.settings_menu.thinking.label(self.thinking);
-        match self.profile_choice {
-            ProfileChoice::Auto => level,
-            _ => format!("{level} · {}", self.profile_choice.label()),
+        if self.profile_choice == ProfileChoice::default() {
+            level
+        } else {
+            format!("{level} · {}", self.profile_choice.label())
         }
     }
 
@@ -925,8 +926,8 @@ impl ChatScreen {
     fn set_selection(&mut self, selection: &str) {
         let selection = parse_selection(selection);
         if selection != self.selection {
-            if self.profile_choice != ProfileChoice::Auto {
-                self.choose_profile(ProfileChoice::Auto);
+            if self.profile_choice != ProfileChoice::default() {
+                self.choose_profile(ProfileChoice::default());
             }
             self.meters.context_tokens = None;
             self.meters.context_window = None;
@@ -1233,7 +1234,7 @@ impl ChatScreen {
                         .is_some()
                         && (self.settings_menu.navigated
                             || text == "/"
-                            || matches!(text.as_str(), "/profile " | "/task ")
+                            || matches!(text.as_str(), "/profile " | "/task " | "/function ")
                             || matches!(command::parse(&text), ParsedCommand::Unknown { .. })) =>
                 {
                     // Preserve the draft and active turn, just like typed
@@ -2215,15 +2216,33 @@ impl ChatScreen {
             ParsedCommand::Profile(Some(name)) | ParsedCommand::Task(Some(name))
                 if name == "@auto" =>
             {
-                self.choose_profile(ProfileChoice::Auto);
+                self.choose_profile(ProfileChoice::default());
+                Ok(ScreenAction::Continue)
+            }
+            ParsedCommand::Function(None) => {
+                self.open_functions();
+                Ok(ScreenAction::Continue)
+            }
+            ParsedCommand::Function(Some(name)) => {
+                self.choose_profile(ProfileChoice {
+                    function: (name != "@auto").then_some(name),
+                    ..self.profile_choice.clone()
+                });
                 Ok(ScreenAction::Continue)
             }
             ParsedCommand::Profile(Some(name)) => {
-                self.choose_profile(ProfileChoice::Named(name));
+                self.choose_profile(ProfileChoice {
+                    profile: Some(name),
+                    ..self.profile_choice.clone()
+                });
                 Ok(ScreenAction::Continue)
             }
             ParsedCommand::Task(Some(task)) => {
-                self.choose_profile(ProfileChoice::Task(task));
+                self.choose_profile(ProfileChoice {
+                    task: Some(task),
+                    profile: self.profile_choice.profile.clone(),
+                    function: None,
+                });
                 Ok(ScreenAction::Continue)
             }
             ParsedCommand::ShowThinking => {
@@ -3279,7 +3298,7 @@ mod tests {
             request: ChatRequest,
             choice: &ProfileChoice,
         ) -> Receiver<ResponseEvent> {
-            assert_eq!(choice, &ProfileChoice::Auto);
+            assert_eq!(choice, &ProfileChoice::default());
             self.submit(request)
         }
     }
@@ -3306,7 +3325,7 @@ mod tests {
             request: ChatRequest,
             choice: &ProfileChoice,
         ) -> Receiver<ResponseEvent> {
-            assert_eq!(choice, &ProfileChoice::Auto);
+            assert_eq!(choice, &ProfileChoice::default());
             self.submit(request)
         }
     }
@@ -3628,7 +3647,10 @@ mod tests {
         for command in ["/profile quick", "/profile missing", "/task missing"] {
             screen.set_input_text(command);
             screen.submit_input(&mut backend).unwrap();
-            assert_eq!(screen.profile_choice, ProfileChoice::Named("quick".into()));
+            assert_eq!(
+                screen.profile_choice,
+                ProfileChoice::from_args(None, Some("quick"), None)
+            );
         }
         fs::remove_file(config).unwrap();
         screen.set_input_text("keep this draft");
@@ -3636,7 +3658,7 @@ mod tests {
         assert_eq!(screen.input_text(), "keep this draft");
         assert!(backend.requests.is_empty());
         screen.choose_model("other/model", &mut backend);
-        assert_eq!(screen.profile_choice, ProfileChoice::Auto);
+        assert_eq!(screen.profile_choice, ProfileChoice::default());
         let _ = fs::remove_dir_all(state);
     }
 
@@ -3647,15 +3669,20 @@ mod tests {
         let dirs = Directories::single_root(&state);
         let (mut backend, provider) = local_chat(
             &state,
-            vec![text_stream("one"), text_stream("two"), text_stream("three")],
+            vec![
+                text_stream("one"),
+                text_stream("two"),
+                text_stream("three"),
+                text_stream("four"),
+            ],
             true,
             None,
         );
         fs::write(state.join("profiles.json"), json!({
-            "version":1,
+            "version":2, "tasks":{"audit":{"functions":["trace"]}},"functions":{"trace":{"guidance":"Walk the tree."}},
             "profiles":{"quick":{"model":"Short answers"},"review":{"task":"Review the changes"}},
             "bindings":[
-                {"gateway":"fixture","model":"gpt-4.1","origin":"tui","task":"audit","profile":"review"},
+
                 {"gateway":"fixture","model":"gpt-5","origin":"tui","task":"other","profile":"quick"}
             ]
         }).to_string()).unwrap();
@@ -3664,15 +3691,31 @@ mod tests {
         let mode = screen.modes.selected.clone();
         let thinking = screen.thinking;
         for (command, expected) in [
-            ("/profile", ProfileChoice::Named("review".into())),
-            ("/task", ProfileChoice::Task("audit".into())),
-            ("/profile @auto", ProfileChoice::Auto),
+            (
+                "/profile",
+                ProfileChoice::from_args(None, Some("review"), None),
+            ),
+            (
+                "/task",
+                ProfileChoice::from_args(Some("audit"), Some("review"), None),
+            ),
+            (
+                "/function",
+                ProfileChoice::from_args(Some("audit"), Some("review"), Some("trace")),
+            ),
+            ("/profile @auto", ProfileChoice::default()),
         ] {
             screen.set_input_text(command);
             press(&mut screen, &mut backend, KeyCode::Enter);
             if command == "/profile" {
                 assert_eq!(screen.input_text(), "/profile ");
                 press(&mut screen, &mut backend, KeyCode::Down);
+                press(&mut screen, &mut backend, KeyCode::Enter);
+            } else if command == "/function" {
+                assert_eq!(
+                    screen.settings_menu.profiles,
+                    ["/function trace", "/function @auto"]
+                );
                 press(&mut screen, &mut backend, KeyCode::Enter);
             } else if command == "/task" {
                 assert_eq!(
@@ -3700,12 +3743,13 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(results.len(), 3);
+        assert_eq!(results.len(), 4);
+        assert_eq!(results[2]["requested_function"], "trace");
         assert_eq!(results[0]["requested_profile"], "review");
         assert_eq!(results[1]["requested_task"], "audit");
-        assert!(results[1].get("requested_profile").is_none());
-        assert!(results[2].get("requested_task").is_none());
-        assert!(results[2].get("requested_profile").is_none());
+        assert_eq!(results[1]["requested_profile"], "review");
+        assert!(results[3].get("requested_task").is_none());
+        assert!(results[3].get("requested_profile").is_none());
         drop(backend);
         let _ = fs::remove_dir_all(state);
     }

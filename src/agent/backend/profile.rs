@@ -9,20 +9,37 @@ use serde::{Deserialize, Serialize};
 use crate::error::{Error, Result};
 use crate::harness::Protocol;
 
+mod v2;
+pub(crate) use v2::{exec_profile, resource_names, selected_profile, task_functions};
+
 const LIMIT: u64 = 64 * 1024;
 
-#[derive(Default, Deserialize)]
+#[derive(Default, Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Profile {
+pub(crate) struct Profile {
+    pub(crate) thinking: Option<String>,
+    pub(crate) thinking_budget: Option<u32>,
+    #[serde(skip)]
+    pub(crate) chosen: Option<String>,
+    #[serde(skip)]
+    pub(crate) matched: usize,
+    #[serde(skip)]
+    pub(crate) skills: Vec<String>,
+    #[serde(skip)]
+    pub(crate) reads: Vec<String>,
+    #[serde(skip)]
+    pub(crate) script: Option<Vec<String>>,
     harness: Option<String>,
     model: Option<String>,
     task: Option<String>,
-    pub(super) sampling: Option<Sampling>,
+    pub(crate) sampling: Option<Sampling>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Default, Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Sampling {
+pub(crate) struct Sampling {
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    thinking_budget: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     temperature: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -48,6 +65,12 @@ struct Config {
     version: u32,
     profiles: BTreeMap<String, Profile>,
     #[serde(default)]
+    tasks: BTreeMap<String, v2::Preset>,
+    #[serde(default)]
+    functions: BTreeMap<String, v2::Preset>,
+    #[serde(default)]
+    optimizations: Vec<v2::Optimization>,
+    #[serde(default)]
     bindings: Vec<Binding>,
 }
 
@@ -59,29 +82,7 @@ pub(crate) fn valid_task(label: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'))
 }
 
-pub(crate) fn check_tui_profile(
-    config: &Path,
-    selection: &Selection,
-    mode: &str,
-    task: Option<&str>,
-    profile: Option<&str>,
-) -> Result<()> {
-    Profile::load(config, selection, Origin::Tui, mode, task, profile).map(|_| ())
-}
-
-pub(crate) fn check_exec(
-    config: &Path,
-    selection: &Selection,
-    protocol: Protocol,
-    task: Option<&str>,
-    profile: Option<&str>,
-) -> Result<()> {
-    let mode = crate::tool_policy::ExecutionMode::default();
-    let profile = Profile::load(config, selection, Origin::Exec, mode.label(), task, profile)?;
-    check_sampling(profile.sampling.as_ref(), protocol)
-}
-
-pub(super) fn check_sampling(sampling: Option<&Sampling>, protocol: Protocol) -> Result<()> {
+pub(crate) fn check_sampling(sampling: Option<&Sampling>, protocol: Protocol) -> Result<()> {
     if sampling.is_some() && protocol != Protocol::OpenAiCompletions {
         return Err(Error::protocol(
             "profile sampling requires Chat Completions",
@@ -91,9 +92,12 @@ pub(super) fn check_sampling(sampling: Option<&Sampling>, protocol: Protocol) ->
 }
 
 pub(crate) fn tui_tasks(config: &Path, selection: &Selection, mode: &str) -> Result<Vec<String>> {
-    let tasks = Config::read(config)?
+    let Some(config) = Config::read(config)? else {
+        return Ok(Vec::new());
+    };
+    let tasks = config
+        .bindings
         .into_iter()
-        .flat_map(|config| config.bindings)
         .filter(|b| {
             b.origin == Origin::Tui
                 && b.gateway == selection.gateway
@@ -101,6 +105,7 @@ pub(crate) fn tui_tasks(config: &Path, selection: &Selection, mode: &str) -> Res
                 && b.mode.as_deref().is_none_or(|label| label == mode)
         })
         .filter_map(|b| b.task)
+        .chain(config.tasks.into_keys())
         .collect::<BTreeSet<_>>();
     Ok(tasks.into_iter().collect())
 }
@@ -141,9 +146,10 @@ impl Config {
                 e.column()
             ))
         })?;
-        if config.version != 1 {
+        if !matches!(config.version, 1 | 2) {
             return Err(Error::new("unsupported profiles.json version"));
         }
+        config.validate_v2()?;
         for profile in config.profiles.values() {
             if let Some(s) = &profile.sampling {
                 if s.temperature.is_some_and(|v| !(0.0..=2.0).contains(&v))
@@ -179,16 +185,22 @@ impl Config {
         task: Option<&str>,
         profile: Option<&str>,
     ) -> Result<Profile> {
-        if let Some(name) = profile {
-            if task.is_some() || !valid_task(name) || !matches!(origin, Origin::Exec | Origin::Tui)
-            {
+        let explicit = if let Some(name) = profile {
+            if !valid_task(name) || !matches!(origin, Origin::Exec | Origin::Tui) {
                 return Err(Error::new("invalid explicit profile selection"));
             }
-            return self
+            let mut base = self
                 .profiles
                 .remove(name)
-                .ok_or_else(|| Error::new("unknown profile in profiles.json"));
-        }
+                .ok_or_else(|| Error::new("unknown profile in profiles.json"))?;
+            base.chosen = Some(name.into());
+            if task.is_none() {
+                return Ok(base);
+            }
+            Some(base)
+        } else {
+            None
+        };
         let mut fallback = None;
         let mut exact = None;
         for b in &self.bindings {
@@ -208,13 +220,36 @@ impl Config {
         if task.is_some() && matched.is_none() {
             return Err(Error::new("no matching task binding in profiles.json"));
         }
-        Ok(matched
-            .and_then(|name| self.profiles.remove(name))
-            .unwrap_or_default())
+        let bound = matched.and_then(|key| self.profiles.remove(key));
+        if let Some(mut base) = explicit {
+            if let Some(extra) = bound {
+                base.append_guidance(extra);
+            }
+            return Ok(base);
+        }
+        let mut result = bound.unwrap_or_default();
+        result.chosen = matched.cloned();
+        Ok(result)
     }
 }
 
 impl Profile {
+    fn append_guidance(&mut self, extra: Self) {
+        for (layer, addition) in [
+            (&mut self.harness, extra.harness),
+            (&mut self.model, extra.model),
+            (&mut self.task, extra.task),
+        ] {
+            if let Some(text) = addition.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+                let current = layer.get_or_insert_with(String::new);
+                if !current.is_empty() {
+                    current.push('\n');
+                }
+                current.push_str(text);
+            }
+        }
+    }
+
     pub(super) fn load(
         config: &Path,
         selection: &Selection,
@@ -281,6 +316,36 @@ mod tests {
     }
 
     #[test]
+    fn combined_selection_matches_mode_and_applies_each_profile_once() {
+        let mut config = fixture();
+        for binding in config["bindings"].as_array_mut().unwrap() {
+            binding["task"] = json!("audit");
+        }
+        let resolve = |mode, name| {
+            Config::parse(&serde_json::to_vec(&config).unwrap())
+                .unwrap()
+                .resolve(
+                    &ahi_agent::parse_selection("lab/org/model"),
+                    Origin::Exec,
+                    mode,
+                    Some("audit"),
+                    Some(name),
+                )
+        };
+        let combined = resolve("Plan", "general").unwrap();
+        assert_eq!(
+            combined.guidance(),
+            "\n\nModel guidance\nbe concise\n\nTask guidance\ncheck units"
+        );
+        assert!(combined.sampling.is_none());
+        assert_eq!(
+            resolve("Policy", "general").unwrap().guidance(),
+            "\n\nModel guidance\nbe concise"
+        );
+        assert!(resolve("Plan", "missing").is_err());
+    }
+
+    #[test]
     fn named_profiles_are_explicit_and_do_not_need_bindings() {
         let dir = tempfile::tempdir().unwrap();
         let selection = ahi_agent::parse_selection("lab/org/model");
@@ -310,14 +375,9 @@ mod tests {
             json!(load(Origin::Tui, None, "investigate").unwrap().sampling),
             json!({"temperature":0.7})
         );
-        assert!(check_exec(
-            dir.path(),
-            &selection,
-            Protocol::AnthropicMessages,
-            None,
-            Some("investigate")
-        )
-        .is_err());
+        let profile =
+            exec_profile(dir.path(), &selection, None, None, Some("investigate")).unwrap();
+        assert!(check_sampling(profile.sampling.as_ref(), Protocol::AnthropicMessages).is_err());
     }
 
     #[test]
@@ -401,7 +461,7 @@ mod tests {
     #[test]
     fn invalid_bindings_and_unsafe_fields_are_rejected_without_echoing_values() {
         for (pointer, value) in [
-            ("/version", json!(2)),
+            ("/version", json!(3)),
             ("/bindings/0/profile", json!("missing")),
             ("/bindings/0/mode", serde_json::Value::Null),
             ("/profiles/general", json!({"tools":"private-marker"})),

@@ -48,7 +48,7 @@ pub(super) fn cancelled(cancel: &AtomicBool) -> Result<()> {
 
 impl Turn<'_> {
     pub fn run(
-        self,
+        mut self,
         selection: &super::Selection,
         destination: &str,
         skills: Vec<String>,
@@ -72,14 +72,17 @@ impl Turn<'_> {
         let deadline = self.context.deadline;
         let mode = self.context.mode.clone();
         let cancel = Arc::clone(&self.context.cancel);
-        let profile = super::profile::Profile::load(
-            &self.state.config,
-            selection,
-            self.context.caller.origin,
-            mode.label(),
-            self.context.task.as_deref(),
-            self.context.profile.as_deref(),
-        )?;
+        let profile = match self.context.resolved.take() {
+            Some(p) => p,
+            None => super::profile::Profile::load(
+                &self.state.config,
+                selection,
+                self.context.caller.origin,
+                mode.label(),
+                self.context.task.as_deref(),
+                self.context.profile.as_deref(),
+            )?,
+        };
         let preload_reads = !self.context.reads.is_empty();
         let mut tools = ToolRuntime::load(
             &paths,
@@ -103,6 +106,13 @@ impl Turn<'_> {
                 .as_mut()
                 .ok_or_else(|| Error::policy("explicit reads require an active tool policy"))?
                 .load_reads(view.preload(), sender)?;
+        }
+        if let Some(argv) = &profile.script {
+            cancelled(&cancel)?;
+            tools
+                .as_mut()
+                .ok_or_else(|| Error::policy("function scripts require an active tool policy"))?
+                .load_script(argv, view.preload(), sender)?;
         }
         let (schemas, policy_details) = tools.as_ref().map(ToolRuntime::model_capabilities).unzip();
         let names: Vec<_> = schemas.iter().flatten().map(|schema| schema.name).collect();

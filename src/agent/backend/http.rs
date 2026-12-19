@@ -49,6 +49,7 @@ pub(crate) struct HttpBackend {
     reads: Vec<String>,
     task: Option<String>,
     profile: Option<String>,
+    resolved: Option<crate::agent::backend::Profile>,
     actions: Option<PathBuf>,
     /// Named in every audit line a tool round appends.
     caller: Caller,
@@ -78,6 +79,7 @@ impl HttpBackend {
             reads: Vec::new(),
             task: None,
             profile: None,
+            resolved: None,
             actions: None,
             caller: Caller::default(),
             deadline: None,
@@ -104,11 +106,13 @@ impl HttpBackend {
         mut self,
         task: Option<String>,
         profile: Option<String>,
+        resolved: Option<crate::agent::backend::Profile>,
         reads: Vec<String>,
     ) -> Self {
         self.reads = reads;
         self.task = task;
         self.profile = profile;
+        self.resolved = resolved;
         self
     }
 
@@ -221,6 +225,7 @@ impl CompletionBackend for HttpBackend {
         let reads = self.reads.clone();
         let task = self.task.clone();
         let profile = self.profile.clone();
+        let resolved = self.resolved.clone();
         let caller = self.caller.clone();
         let deadline = self.deadline;
         let frozen = self.frozen.clone();
@@ -238,6 +243,7 @@ impl CompletionBackend for HttpBackend {
                     reads,
                     task,
                     profile,
+                    resolved,
                     caller,
                     scratch,
                     local_delegator,

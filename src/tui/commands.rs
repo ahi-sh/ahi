@@ -109,6 +109,14 @@ const COMMANDS: &[CommandDefinition] = &[
         contexts: CHAT_CONTEXTS,
     },
     CommandDefinition {
+        command: "/function",
+        label: "Task function",
+        description: "Choose a function for the current task",
+        aliases: &[],
+        action: None,
+        contexts: CHAT_CONTEXTS,
+    },
+    CommandDefinition {
         command: "/workers",
         label: "Worker tasks",
         description: "List delegated worker sessions and statuses",
@@ -287,7 +295,9 @@ impl CommandMenu {
 
     pub(crate) fn matching(&self, input: &str, context: CommandContext) -> Vec<(&str, &str)> {
         if context == CommandContext::Chat
-            && (input.starts_with("/profile ") || input.starts_with("/task "))
+            && (input.starts_with("/profile ")
+                || input.starts_with("/task ")
+                || input.starts_with("/function "))
         {
             return self
                 .profiles
@@ -296,8 +306,12 @@ impl CommandMenu {
                 .map(|name| {
                     (
                         name.as_str(),
-                        if name.ends_with(" @auto") {
+                        if name == "/function @auto" {
+                            "Clear function"
+                        } else if name.ends_with(" @auto") {
                             "Use bindings"
+                        } else if name.starts_with("/function ") {
+                            "Use function"
                         } else if name.starts_with("/task ") {
                             "Use task"
                         } else {

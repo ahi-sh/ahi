@@ -41,6 +41,7 @@ pub(super) struct TurnContext {
     pub(super) reads: Vec<String>,
     pub(super) task: Option<String>,
     pub(super) profile: Option<String>,
+    pub(super) resolved: Option<crate::agent::backend::Profile>,
     pub(super) caller: Caller,
     /// The turn's deadline: no call starts past it and a command's own
     /// timeout is clamped to what remains. `None` is unbounded.
@@ -273,6 +274,37 @@ impl ToolRuntime {
             sender,
             "an explicit read failed before inference",
         )
+    }
+
+    pub(super) fn load_script(
+        &mut self,
+        argv: &[String],
+        messages: &mut Vec<ChatMessage>,
+        sender: &Sender<ResponseEvent>,
+    ) -> Result<()> {
+        let call = ToolCall {
+            id: format!("script_{}", crate::session::run_id()),
+            name: tools::RUN_COMMAND.into(),
+            arguments: serde_json::Map::from_iter([("argv".into(), serde_json::json!(argv))]),
+        };
+        self.preload(
+            vec![call],
+            messages,
+            sender,
+            "function script failed before inference",
+        )?;
+        match messages.last().and_then(|m| m.detail.as_ref()) {
+            Some(ahi_durable::ToolDetail::Command {
+                stdout,
+                stdout_cut: false,
+                stderr_cut: false,
+                exit_code: Some(0),
+                ..
+            }) if serde_json::from_str::<serde_json::Value>(stdout).is_ok() => Ok(()),
+            _ => Err(Error::policy(
+                "function script requires complete JSON stdout",
+            )),
+        }
     }
 
     fn preload(

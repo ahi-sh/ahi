@@ -1,36 +1,37 @@
 use super::*;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) enum ProfileChoice {
-    #[default]
-    Auto,
-    Named(String),
-    Task(String),
+pub(crate) struct ProfileChoice {
+    pub(super) task: Option<String>,
+    pub(super) profile: Option<String>,
+    pub(crate) function: Option<String>,
 }
 
 impl ProfileChoice {
-    pub(crate) fn from_args(task: Option<&str>, profile: Option<&str>) -> Result<Self> {
-        match (task, profile) {
-            (None, None) => Ok(Self::Auto),
-            (Some(task), None) => Ok(Self::Task(task.into())),
-            (None, Some(name)) => Ok(Self::Named(name.into())),
-            _ => Err(Error::new("Choose either a task or a profile")),
+    pub(crate) fn from_args(
+        task: Option<&str>,
+        profile: Option<&str>,
+        function: Option<&str>,
+    ) -> Self {
+        Self {
+            task: task.map(str::to_owned),
+            profile: profile.map(str::to_owned),
+            function: function.map(str::to_owned),
         }
     }
-
-    fn labels(&self) -> (Option<&str>, Option<&str>) {
-        match self {
-            Self::Auto => (None, None),
-            Self::Task(task) => (Some(task), None),
-            Self::Named(name) => (None, Some(name)),
-        }
-    }
-
     pub(super) fn label(&self) -> String {
-        match self {
-            Self::Auto => "automatic bindings".into(),
-            Self::Task(task) => format!("task {task}"),
-            Self::Named(name) => format!("profile {name}"),
+        let parts = [
+            ("profile", &self.profile),
+            ("task", &self.task),
+            ("function", &self.function),
+        ]
+        .into_iter()
+        .filter_map(|(label, name)| name.as_ref().map(|s| format!("{label} {s}")))
+        .collect::<Vec<_>>();
+        if parts.is_empty() {
+            "automatic bindings".into()
+        } else {
+            parts.join(", ")
         }
     }
 }
@@ -49,24 +50,29 @@ impl ChatBackend for ChatSession {
         request: ChatRequest,
         choice: &ProfileChoice,
     ) -> Receiver<ResponseEvent> {
-        let (task, profile) = choice.labels();
-        self.submit_selected(request, task.map(str::to_owned), profile.map(str::to_owned))
+        self.submit_selected(
+            request,
+            choice.task.clone(),
+            choice.profile.clone(),
+            choice.function.clone(),
+        )
     }
 }
 
 impl ChatScreen {
     pub(super) fn check_choice(&self, choice: &ProfileChoice) -> Result<()> {
-        if *choice == ProfileChoice::Auto {
+        if *choice == ProfileChoice::default() {
             return Ok(());
         }
-        let (task, profile) = choice.labels();
-        backend::check_tui_profile(
+        backend::selected_profile(
             &self.state_dir.config,
             &self.selection,
-            self.modes.selected.label(),
-            task,
-            profile,
+            (crate::agent::Origin::Tui, self.modes.selected.label()),
+            choice.task.as_deref(),
+            choice.function.as_deref(),
+            choice.profile.as_deref(),
         )
+        .map(|_| ())
     }
 
     pub(super) fn choose_profile(&mut self, choice: ProfileChoice) {
@@ -91,6 +97,19 @@ impl ChatScreen {
         } else {
             ("/profile", backend::profile_names(&self.state_dir.config))
         };
+        self.open_selection(command, result);
+    }
+    pub(super) fn open_functions(&mut self) {
+        let Some(task) = &self.profile_choice.task else {
+            self.push_notice("Choose a task first with /task".into());
+            return;
+        };
+        self.open_selection(
+            "/function",
+            backend::task_functions(&self.state_dir.config, task),
+        );
+    }
+    fn open_selection(&mut self, command: &str, result: Result<Vec<String>>) {
         let names = match result {
             Ok(names) => names,
             Err(error) => {

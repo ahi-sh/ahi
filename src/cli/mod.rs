@@ -81,6 +81,21 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Discover locally configured gateways.
+    #[command(subcommand)]
+    Gateway(Discovery),
+    /// Discover curated gateway/model IDs.
+    #[command(subcommand)]
+    Model(Discovery),
+    /// Discover inference profiles.
+    #[command(subcommand)]
+    Profile(Discovery),
+    /// Discover task labels.
+    #[command(subcommand)]
+    Task(Discovery),
+    /// Discover task functions.
+    #[command(subcommand)]
+    Function(FunctionDiscovery),
     /// Show the installed version. Select a field for scripts.
     Version(VersionArgs),
     /// Control an external Rex or hc terminal host.
@@ -223,8 +238,12 @@ fn profile_label(value: &str) -> Result<String, &'static str> {
 
 #[derive(clap::Args, Default)]
 struct ProfileArgs {
+    /// Choose a function declared by the selected task.
+    #[arg(long, requires="task", value_parser=profile_label)]
+    function: Option<String>,
+
     /// Select an operator-defined task binding from profiles.json.
-    #[arg(long, value_name = "LABEL", conflicts_with = "profile", value_parser = profile_label)]
+    #[arg(long, value_name = "LABEL", value_parser = profile_label)]
     task: Option<String>,
     /// Select a named prompt and sampling profile from profiles.json.
     #[arg(long, value_name = "NAME", value_parser = profile_label)]
@@ -238,6 +257,9 @@ struct ExecArgs {
     model: String,
     #[command(flatten)]
     selection: ProfileArgs,
+    /// Print effective settings as JSON without starting a turn.
+    #[arg(long,conflicts_with_all=["prompt","prompt_file","headless","session","result_file"])]
+    explain_config: bool,
     /// Request a read_file first page before inference (repeatable, up to 16).
     #[arg(long = "read", value_name = "PATH")]
     reads: Vec<String>,
@@ -513,6 +535,15 @@ pub fn run() -> ExitCode {
             selection,
         ),
         Command::Session { command } => session(&cli, command),
+        Command::Gateway(d) | Command::Model(d) | Command::Profile(d) | Command::Task(d) => {
+            discover(&cli, &command, d, None)
+        }
+        Command::Function(FunctionDiscovery::List { json, task }) => discover(
+            &cli,
+            &command,
+            &Discovery::List { json: *json },
+            task.as_deref(),
+        ),
         Command::Exec(args) => exec(&cli, args),
         Command::Tools { command } => match command {
             ToolsCommand::Setup => {
@@ -753,8 +784,11 @@ fn tui(
         actions,
         resume,
         record,
-        selection.task.as_deref(),
-        selection.profile.as_deref(),
+        crate::chat::ProfileChoice::from_args(
+            selection.task.as_deref(),
+            selection.profile.as_deref(),
+            selection.function.as_deref(),
+        ),
     ) {
         Ok(output) => {
             if !output.text.is_empty() {
@@ -787,6 +821,74 @@ fn with_directories(cli: &Cli, body: impl FnOnce(Directories) -> crate::Result<u
     }
 }
 
+#[derive(Subcommand)]
+enum Discovery {
+    /// Print one identifier per line or a JSON array.
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum FunctionDiscovery {
+    /// List functions, optionally limited to one task.
+    List {
+        #[arg(long)]
+        json: bool,
+        #[arg(long,value_parser=profile_label)]
+        task: Option<String>,
+    },
+}
+
+fn discover(cli: &Cli, selected: &Command, command: &Discovery, task: Option<&str>) -> ExitCode {
+    let list = || -> crate::Result<Vec<String>> {
+        let state = directories(cli)?;
+        if let Some(label) = task {
+            return crate::agent::backend::task_functions(&state.config, label);
+        }
+        match selected {
+            Command::Gateway(_) => Ok(crate::harness::load_registry(&state)?
+                .providers
+                .into_iter()
+                .map(|p| p.id)
+                .collect()),
+            Command::Model(_) => Ok(crate::harness::load_registry(&state)?
+                .providers
+                .into_iter()
+                .flat_map(|p| {
+                    p.models
+                        .into_iter()
+                        .map(move |m| format!("{}/{}", p.id, m.id))
+                })
+                .collect()),
+            Command::Profile(_) => crate::agent::backend::profile_names(&state.config),
+            _ => crate::agent::backend::resource_names(
+                &state.config,
+                matches!(selected, Command::Function(_)),
+            ),
+        }
+    };
+    match list() {
+        Ok(mut names) => {
+            names.sort();
+            names.dedup();
+            if matches!(command, Discovery::List { json: true }) {
+                println!("{}", serde_json::json!(names));
+            } else {
+                for name in names {
+                    println!("{name}");
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::from(3)
+        }
+    }
+}
+
 fn exec(cli: &Cli, args: &ExecArgs) -> ExitCode {
     let state = match directories(cli) {
         Ok(dirs) => dirs,
@@ -799,6 +901,8 @@ fn exec(cli: &Cli, args: &ExecArgs) -> ExitCode {
         model: args.model.clone(),
         task: args.selection.task.clone(),
         profile: args.selection.profile.clone(),
+        function: args.selection.function.clone(),
+        explain_config: args.explain_config,
         reads: args.reads.clone(),
         prompt: args.prompt.clone(),
         prompt_file: args.prompt_file.clone(),
@@ -893,7 +997,7 @@ mod cli_tests {
     const ID: &str = "01a1db77-ba18-74c2-b4cd-f05cf247eb76";
 
     #[test]
-    fn tui_selects_one_profile_or_task() {
+    fn tui_selects_profile_and_task() {
         for option in ["--task", "--profile"] {
             let cli = Cli::try_parse_from(["ahi", "tui", option, "quick"]).unwrap();
             let Some(Command::Tui { selection, .. }) = cli.command else {
@@ -910,7 +1014,7 @@ mod cli_tests {
             assert!(Cli::try_parse_from(["ahi", "tui", option, "invalid label"]).is_err());
         }
         assert!(
-            Cli::try_parse_from(["ahi", "tui", "--profile", "quick", "--task", "lookup"]).is_err()
+            Cli::try_parse_from(["ahi", "tui", "--profile", "quick", "--task", "lookup"]).is_ok()
         );
     }
 
