@@ -59,6 +59,7 @@ pub(super) struct ToolRuntime {
     state_dir: PathBuf,
     turn: TurnContext,
     advertised: Vec<String>,
+    fallback: bool,
     previous_read_ends: HashMap<String, usize>,
     /// Every skill both roots hold, for `load_skill`; names the policy does
     /// not approve are refused by the rule, not by their absence here.
@@ -153,6 +154,7 @@ impl ToolRuntime {
             turn,
             policy,
             advertised,
+            fallback: false,
             previous_read_ends: HashMap::new(),
             catalog,
             skills,
@@ -276,12 +278,29 @@ impl ToolRuntime {
         )
     }
 
+    pub(super) fn restrict_fallback(&mut self) {
+        self.fallback = true;
+        self.advertised.retain(|name| name != tools::RUN_COMMAND);
+    }
+
     pub(super) fn load_script(
         &mut self,
         argv: &[String],
         messages: &mut Vec<ChatMessage>,
         sender: &Sender<ResponseEvent>,
     ) -> Result<()> {
+        self.script_output(argv, messages, sender)?
+            .filter(|s| serde_json::from_str::<serde_json::Value>(s).is_ok())
+            .map(|_| ())
+            .ok_or_else(|| Error::policy("function script requires complete JSON stdout"))
+    }
+
+    pub(super) fn script_output(
+        &mut self,
+        argv: &[String],
+        messages: &mut Vec<ChatMessage>,
+        sender: &Sender<ResponseEvent>,
+    ) -> Result<Option<String>> {
         let call = ToolCall {
             id: format!("script_{}", crate::session::run_id()),
             name: tools::RUN_COMMAND.into(),
@@ -300,10 +319,8 @@ impl ToolRuntime {
                 stderr_cut: false,
                 exit_code: Some(0),
                 ..
-            }) if serde_json::from_str::<serde_json::Value>(stdout).is_ok() => Ok(()),
-            _ => Err(Error::policy(
-                "function script requires complete JSON stdout",
-            )),
+            }) => Ok(Some(stdout.clone())),
+            _ => Ok(None),
         }
     }
 
@@ -465,7 +482,9 @@ impl ToolRuntime {
     }
 
     fn plan(&self, mut prepared: PreparedCall) -> Plan {
-        if prepared.tool == tools::READ_FILES {
+        if prepared.tool == tools::READ_FILES
+            || (self.fallback && prepared.tool == tools::RUN_COMMAND)
+        {
             return Plan::Done(Box::new(denied(&prepared, "tool unavailable")));
         }
         if let Arguments::Read {

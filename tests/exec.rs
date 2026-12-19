@@ -1648,3 +1648,86 @@ fn v2_explicit_thinking_and_profile_override_specialized_defaults() {
     assert_eq!(explicit["thinking_source"], "command_line");
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[cfg(unix)]
+#[test]
+fn direct_functions_validate_fallback_and_record_retries() {
+    use std::os::unix::fs::PermissionsExt;
+    let (url, gateway) = loopback(vec![stream(STREAM); 4]);
+    let dir = fixture(&url);
+    let script = dir.join("work/report");
+    let source = r#"#!/bin/sh
+case "$1" in
+good) printf '{"nonce":"%s","result":["valid"]}' "$2";;
+stale) echo '{"nonce":"stale","result":["invalid-marker"]}';;
+bad) echo 'invalid-marker';;
+esac
+"#;
+    fs::write(&script, source).unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+    use sha2::Digest;
+    let digest = sha2::Sha256::digest(source.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    let configure = |arg: &str, hash: &str| {
+        fs::write(dir.join("state/profiles.json"),serde_json::json!({
+            "version":2,"profiles":{},"tasks":{"audit":{"functions":["run"]}},
+            "functions":{"run":{"script":"report","args":[arg],"output":"json","evidence":"preload",
+                "direct":{"sha256":hash,"prompt":"compute","items":1}}}
+        }).to_string()).unwrap();
+    };
+    let flags = [
+        "--task",
+        "audit",
+        "--function",
+        "run",
+        "--format",
+        "json",
+        "--run-id",
+        "first",
+    ];
+    configure("good", &digest);
+    assert_ne!(
+        code(&exec(&dir, &[&flags[..], &["-p", "compute"]].concat())),
+        0
+    );
+    fs::write(dir.join("work/ahi.tools.yaml"),"version: 1\nrules:\n  - {id: report, action: command, match: {argv: [./report]}, effect: approve}\n").unwrap();
+    let run = |args: &[&str]| {
+        let output = exec(&dir, &[&flags[..], args].concat());
+        assert_eq!(code(&output), 0, "{} {}", out(&output), err(&output));
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    };
+    let valid = run(&["-p", "compute"]);
+    assert_eq!(valid["function_execution"], "direct");
+    assert_eq!(valid["text"], r#"["valid"]"#);
+    assert!(valid.get("input_cache").is_none());
+    assert_eq!(valid["effects"], "some");
+    assert_eq!(
+        run(&["-p", "different"])["function_execution"],
+        "model_fallback"
+    );
+    for arg in ["bad", "stale"] {
+        configure(arg, &digest);
+        assert_eq!(
+            run(&["-p", "compute"])["function_execution"],
+            "model_fallback"
+        );
+    }
+    configure("good", &"0".repeat(64));
+    let unpinned = run(&["-p", "compute"]);
+    assert_eq!(unpinned["function_execution"], "model_fallback");
+    assert_eq!(unpinned["effects"], "none");
+    let replay = run(&[
+        "-p",
+        "compute",
+        "--session",
+        valid["session"].as_str().unwrap(),
+    ]);
+    assert_eq!(replay["text"], valid["text"]);
+    for request in gateway.join().unwrap() {
+        assert!(!request.contains("invalid-marker"));
+        assert!(!request.contains("run_command"));
+    }
+    fs::remove_dir_all(dir).unwrap();
+}

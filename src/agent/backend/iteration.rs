@@ -83,6 +83,11 @@ impl Turn<'_> {
                 self.context.profile.as_deref(),
             )?,
         };
+        let eligible = profile.direct.as_ref().is_some_and(|direct| {
+            view.preload()
+                .last()
+                .is_some_and(|m| m.role == TranscriptRole::Operator && direct.prompt == m.text)
+        });
         let preload_reads = !self.context.reads.is_empty();
         let mut tools = ToolRuntime::load(
             &paths,
@@ -107,7 +112,32 @@ impl Turn<'_> {
                 .ok_or_else(|| Error::policy("explicit reads require an active tool policy"))?
                 .load_reads(view.preload(), sender)?;
         }
-        if let Some(argv) = &profile.script {
+        if let (Some(direct), Some(argv)) = (&profile.direct, &profile.script) {
+            if eligible && direct.matches_script(&directory, &argv[0]) {
+                cancelled(&cancel)?;
+                let mut command = argv.clone();
+                let nonce = crate::session::run_id();
+                command.push(nonce.clone());
+                let messages = view.preload();
+                let before = messages.len();
+                let output = tools
+                    .as_mut()
+                    .ok_or_else(|| Error::policy("function scripts require an active tool policy"))?
+                    .script_output(&command, messages, sender)?;
+                cancelled(&cancel)?;
+                if let Some(answer) = output
+                    .and_then(|s| direct.validate(&s, &nonce))
+                    .filter(|_| direct.matches_script(&directory, &argv[0]))
+                {
+                    return protocol::emit(sender, ResponseEvent::TextDelta(answer));
+                }
+                // Preserve the durable tool record, but exclude rejected output from inference.
+                messages.truncate(before);
+            }
+            if let Some(runtime) = tools.as_mut() {
+                runtime.restrict_fallback();
+            }
+        } else if let Some(argv) = &profile.script {
             cancelled(&cancel)?;
             tools
                 .as_mut()

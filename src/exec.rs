@@ -320,6 +320,7 @@ fn execute(state: &Directories, options: &Options) -> Outcome<Exit> {
                 "thinking": thinking,
                 "thinking_source":thinking_source,
                 "chat_reasoning_effort":effort,
+                "direct":resolved.direct.is_some(),
                 "profile_explicit":options.profile.is_some(),
                 "thinking_budget":resolved.thinking_budget,
                 "sampling":sampling,

@@ -190,6 +190,19 @@ impl Turn {
                 "message": message,
             });
         }
+        if status == Status::Ok
+            && self
+                .request
+                .resolved
+                .as_ref()
+                .is_some_and(|p| p.direct.is_some())
+        {
+            doc["function_execution"] = json!(if usage.attempts == 0 {
+                "direct"
+            } else {
+                "model_fallback"
+            });
+        }
         usage.write(&mut doc);
         if let Some(window) = context_window {
             doc["context_window"] = json!(window);

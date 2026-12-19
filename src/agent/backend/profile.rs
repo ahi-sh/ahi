@@ -29,6 +29,8 @@ pub(crate) struct Profile {
     pub(crate) reads: Vec<String>,
     #[serde(skip)]
     pub(crate) script: Option<Vec<String>>,
+    #[serde(skip)]
+    pub(crate) direct: Option<v2::Direct>,
     harness: Option<String>,
     model: Option<String>,
     task: Option<String>,

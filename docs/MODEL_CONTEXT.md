@@ -152,6 +152,29 @@ Use `guidance` for inline instructions. Use `instructions` for a UTF-8 file unde
 
 The function requests `run_command` with argv `["./scripts/capacity", "--json"]` before inference. Use only trusted workspaces and reviewed executables. The active execution mode and command rules determine approval. No shell interprets arguments. A denial, nonzero exit, truncated stream or invalid JSON stdout stops inference. Command execution can have effects even if output validation fails. The result is evidence for the model. It grants no new permissions.
 
+#### Validated direct results
+
+For a fixed request with a trusted local implementation, add a `direct` object to the function. Keep `script`, `args`, `evidence: preload` and `output: json`. Set the following fields.
+
+| Field | Meaning |
+|---|---|
+| `prompt` | Exact operator message for this function, including whitespace |
+| `sha256` | SHA-256 digest of the reviewed executable, as 64 hexadecimal digits |
+| `items` | Required number of result strings, from 1 to 256 |
+| `inputs` | Optional map of workspace-relative dependency paths to SHA-256 digests, up to 32 files |
+
+Ahi checks the prompt, executable and pinned inputs before execution. Use reviewed workspaces and pin every relevant dependency. Each pinned file must resolve inside the workspace and fit within 1 MiB. Files are checked again after execution. These checks do not isolate the process or prevent a concurrent file replacement. Use an appropriate execution environment.
+
+Ahi appends a fresh invocation ID to the configured arguments. The executable must print one JSON object with `nonce` set to that last argument and `result` set to an array of nonblank strings. Each string must fit within 1024 bytes and contain no control characters. No extra keys are accepted. For a two-field function a Python executable can finish with the following statement.
+
+```python
+print(json.dumps({"nonce": sys.argv[-1], "result": [circuit_id, utilization]}))
+```
+
+Ahi returns the array as JSON and records `function_execution` as `direct`. The configured model remains required for fallback. No inference request is sent on a direct success. The executable is responsible for semantic correctness. A matching invocation ID and valid shape cannot establish the truth of the result.
+
+A prompt or file mismatch skips execution. An invalid envelope or changed dependency after execution also selects model fallback. The current fallback request excludes the rejected script exchange and disables `run_command`. Configure ordinary reads for any evidence the model needs. The local audit and session still record the command. Inspect `function_execution` for `model_fallback`. Policy denial, launch failure, nonzero exit and cancellation stop the turn. Repeating a recorded run ID returns the recorded result.
+
 ## Mode and policy remain the authority
 
 Allowed commands come from the effective policy. There is no second command allowlist in the prompt.

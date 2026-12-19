@@ -15,6 +15,7 @@ pub(super) struct Preset {
     #[serde(default)]
     functions: Vec<String>,
     script: Option<String>,
+    direct: Option<Direct>,
     #[serde(default)]
     args: Vec<String>,
     evidence: Option<String>,
@@ -113,6 +114,20 @@ impl Config {
             .chain(self.optimizations.iter().map(|o| &o.preset))
         {
             validate(p.thinking.as_deref(), p.thinking_budget)?;
+            if let Some(d) = &p.direct {
+                if p.script.is_none()
+                    || p.args.len() > 62
+                    || d.prompt.trim().is_empty()
+                    || !(1..=256).contains(&d.items)
+                    || !valid_hash(&d.sha256)
+                    || d.inputs.len() > 32
+                    || d.inputs
+                        .iter()
+                        .any(|(key, value)| !relative(key) || !valid_hash(value))
+                {
+                    return Err(Error::new("invalid direct function contract"));
+                }
+            }
             match (&p.script, p.evidence.as_deref(), p.output.as_deref()) {
                 (None, None, None) if p.args.is_empty() => {}
                 (Some(path), Some("preload"), Some("json"))
@@ -228,6 +243,7 @@ impl Config {
                 let mut argv = vec![format!("./{script}")];
                 argv.extend(layer.args.iter().cloned());
                 result.script = Some(argv);
+                result.direct = layer.direct.clone();
             }
             result.append_guidance(Profile {
                 task: Some(text),
@@ -312,4 +328,101 @@ pub(crate) fn resource_names(root: &Path, functions: bool) -> Result<Vec<String>
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect())
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Direct {
+    pub(crate) prompt: String,
+    sha256: String,
+    items: usize,
+    #[serde(default)]
+    inputs: BTreeMap<String, String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Report {
+    nonce: String,
+    result: Vec<String>,
+}
+
+fn valid_hash(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+impl Direct {
+    pub(crate) fn matches_script(&self, root: &Path, path: &str) -> bool {
+        Self::matches_file(root, path, &self.sha256)
+            && self
+                .inputs
+                .iter()
+                .all(|(name, hash)| Self::matches_file(root, name, hash))
+    }
+
+    fn matches_file(root: &Path, path: &str, hash: &str) -> bool {
+        let Ok(script) = root.join(path).canonicalize() else {
+            return false;
+        };
+        if !script.starts_with(root) || !script.is_file() {
+            return false;
+        }
+        let mut bytes = Vec::new();
+        const MAX: u64 = 1024 * 1024;
+        File::open(script)
+            .and_then(|f| f.take(MAX + 1).read_to_end(&mut bytes))
+            .is_ok()
+            && bytes.len() <= MAX as usize
+            && crate::session::sha256_hex(&bytes).eq_ignore_ascii_case(hash)
+    }
+
+    pub(crate) fn validate(&self, text: &str, nonce: &str) -> Option<String> {
+        let report: Report = serde_json::from_str(text).ok()?;
+        if report.nonce != nonce
+            || report.result.len() != self.items
+            || report
+                .result
+                .iter()
+                .any(|s| s.trim().is_empty() || s.len() > 1024 || s.chars().any(char::is_control))
+        {
+            return None;
+        }
+        serde_json::to_string(&report.result).ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn direct_requires_pinned_inputs_and_an_exact_result_shape() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        std::fs::write(root.join("report"), "script").unwrap();
+        std::fs::write(root.join("data"), "input").unwrap();
+        let d = Direct {
+            prompt: "run".into(),
+            items: 1,
+            sha256: crate::session::sha256_hex(b"script"),
+            inputs: BTreeMap::from([("data".into(), crate::session::sha256_hex(b"input"))]),
+        };
+        assert!(d.matches_script(&root, "./report"));
+        std::fs::write(root.join("data"), "changed").unwrap();
+        assert!(!d.matches_script(&root, "./report"));
+        for text in [
+            r#"{"nonce":"old","result":["ok"]}"#,
+            r#"{"nonce":"n","result":[]}"#,
+            r#"{"nonce":"n","result":[" "]}"#,
+            r#"{"nonce":"n","result":[3]}"#,
+            r#"{"nonce":"n","result":["ok"],"extra":true}"#,
+        ] {
+            assert!(d.validate(text, "n").is_none());
+        }
+        assert_eq!(
+            d.validate(r#"{"nonce":"n","result":["ok"]}"#, "n")
+                .as_deref(),
+            Some(r#"["ok"]"#)
+        );
+    }
 }
