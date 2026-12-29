@@ -34,7 +34,7 @@ static NEXT_BATCH: AtomicU64 = AtomicU64::new(1);
 /// long the turn may take, and the flag that stops it.
 pub(super) struct TurnContext {
     pub(super) recorded: bool,
-    pub(super) frozen: Option<ActionPolicy>,
+    pub(super) frozen: Option<crate::tool_policy::ResolvedPolicy>,
     pub(super) scratch: crate::tools::Scratch,
     pub(super) local_delegator: Option<Arc<dyn crate::tools::delegate::LocalDelegator>>,
     pub(super) mode: crate::tool_policy::ExecutionMode,
@@ -53,6 +53,7 @@ pub(super) struct TurnContext {
 
 pub(super) struct ToolRuntime {
     policy: ActionPolicy,
+    projected_tools: Vec<crate::tool_policy::ProjectedCliTool>,
     workspace: Workspace,
     ssh_targets: tools::ssh_target::Targets,
     /// Where `audit.log` lives; every write appends a line there.
@@ -104,14 +105,17 @@ impl ToolRuntime {
         policy_file: Option<&Path>,
         turn: TurnContext,
     ) -> Result<Option<Self>> {
-        let policy = match turn.frozen.clone() {
-            Some(policy) => policy,
-            None => crate::tool_policy::resolve_policy_with_config_dir(
-                paths.directory,
-                Some(&state.config),
-                policy_file,
-                &turn.mode,
-            )?,
+        let (policy, mut projected_tools) = match turn.frozen.clone() {
+            Some(bundle) => (bundle.policy, bundle.projected_tools),
+            None => {
+                let bundle = crate::tool_policy::resolve_policy_bundle_with_config_dir(
+                    paths.directory,
+                    Some(&state.config),
+                    policy_file,
+                    &turn.mode,
+                )?;
+                (bundle.policy, bundle.projected_tools)
+            }
         };
         if policy.rules.is_empty() {
             return Ok(None);
@@ -149,14 +153,21 @@ impl ToolRuntime {
         let ssh_targets = if advertised.iter().any(|tool| tool == tools::RUN_COMMAND) {
             tools::ssh_target::load(&state.config, &policy.ssh_targets())?
         } else {
+            projected_tools.clear();
             Default::default()
         };
+        projected_tools.retain(|tool| {
+            tool.ssh_target
+                .as_deref()
+                .is_none_or(|target| ssh_targets.contains_key(target))
+        });
         Ok(Some(Self {
             ssh_targets,
             workspace,
             state_dir: state.state.clone(),
             turn,
             policy,
+            projected_tools,
             advertised,
             previous_read_ends: HashMap::new(),
             catalog,
@@ -205,21 +216,36 @@ impl ToolRuntime {
         } else {
             None
         };
-        let schemas = tools::schemas(
+        let mut schemas = tools::schemas(
             &enabled,
             &skills,
             &commands,
             cli_summary.as_deref(),
             self.turn.mode.host_paths(),
         );
-        let advertised: Vec<_> = schemas.iter().map(|schema| schema.name).collect();
+        schemas.extend(tools::projected_schemas(&self.projected_tools));
+        let advertised: Vec<_> = schemas.iter().map(|schema| schema.name.as_ref()).collect();
         let visible_skills: Vec<_> = skills.iter().map(|skill| skill.id()).collect();
-        let details = self.policy.capability_details(
+        let mut details = self.policy.capability_details(
             &self.turn.mode,
             &advertised,
             &visible_skills,
             &commands,
         );
+        let snippets: Vec<String> = self
+            .projected_tools
+            .iter()
+            .filter_map(|tool| {
+                tool.spec
+                    .prompt_snippet
+                    .as_deref()
+                    .map(|snippet| format!("- {}: {snippet}", tool.spec.name))
+            })
+            .collect();
+        if !snippets.is_empty() {
+            details.push_str("\nProjected CLI tool guidance:\n");
+            details.push_str(&snippets.join("\n"));
+        }
         (schemas, details)
     }
 
@@ -362,10 +388,11 @@ impl ToolRuntime {
         let mut plans: Vec<Plan> = calls
             .iter()
             .map(|call| {
-                match tools::prepare_with_targets(
+                match tools::prepare_with_projected(
                     call,
                     self.turn.mode.host_paths(),
                     &self.ssh_targets,
+                    &self.projected_tools,
                 ) {
                     Err(message) => Plan::Done(Box::new(error(&call.name, None, message))),
                     Ok(prepared) => self.plan(prepared),
@@ -522,6 +549,35 @@ impl ToolRuntime {
                 &prepared,
                 "manual-only skill requires an explicit selection this turn",
             )));
+        }
+        if let Arguments::Command {
+            projected_read_paths,
+            projected_write_paths,
+            ..
+        } = &prepared.arguments
+        {
+            for path in projected_read_paths {
+                if let Verdict::Deny {
+                    rule_id: Some(rule),
+                } = self.policy.evaluate(tools::READ_FILE, path, &[])
+                {
+                    return Plan::Done(Box::new(denied(
+                        &prepared,
+                        &format!("denied by rule {rule}"),
+                    )));
+                }
+            }
+            for path in projected_write_paths {
+                if let Verdict::Deny {
+                    rule_id: Some(rule),
+                } = self.policy.evaluate(tools::WRITE_FILE, path, &[])
+                {
+                    return Plan::Done(Box::new(denied(
+                        &prepared,
+                        &format!("denied by rule {rule}"),
+                    )));
+                }
+            }
         }
         let verdict = match &prepared.arguments {
             Arguments::Command {

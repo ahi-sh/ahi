@@ -256,6 +256,7 @@ pub(super) fn run(
             cwd: workspace.root(),
             timeout_secs: timeout,
             toolchain_env: &["SSH_AUTH_SOCK".to_owned()],
+            protocol_envelope: false,
         },
         cancel,
         update,

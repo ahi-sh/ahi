@@ -90,7 +90,7 @@ pub(super) fn schema(host_paths: bool) -> ToolSchema {
         "Workspace-relative file path."
     };
     ToolSchema {
-        name: EDIT_FILES,
+        name: EDIT_FILES.into(),
         description: "Transactionally edit, patch, or create up to 16 UTF-8 files in one call. All edits are validated and computed in memory before any byte is written (all succeed or zero files change), and an automatic in-session undo checkpoint is recorded before committing. Each entry uses exactly one mode: exact literal (`old` + `new`, optional `replace_all`), line-range `hunks` (`start_line`, optional `end_line`, `new`), or whole-file `content` (optional `overwrite`). Pass `dry_run: true` to validate and preview without writing.".into(),
         parameters: json!({
             "type": "object",

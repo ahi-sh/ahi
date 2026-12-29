@@ -146,7 +146,7 @@ struct RawArgs {
 
 pub(super) fn schema() -> ToolSchema {
     ToolSchema {
-        name: WORKSPACE_CHECKPOINT,
+        name: WORKSPACE_CHECKPOINT.into(),
         description: "Save, list, diff, or restore lightweight in-session workspace file checkpoints without modifying Git HEAD or history. `edit_files` also creates checkpoints automatically before applying edits. Use `save` (with explicit `paths` or defaulting to dirty Git files) before risky refactors, `diff` to inspect changes since a checkpoint, and `restore` for instant rollback. Governed by file_write policy; protected paths are never modified.".into(),
         parameters: json!({
             "type": "object",

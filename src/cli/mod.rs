@@ -426,6 +426,45 @@ enum ToolsCommand {
         #[command(subcommand)]
         command: Option<ExamplesCommand>,
     },
+    /// Inspect or install a loadable Tier 2 CLI pack from `<program> --ahi-manifest`.
+    Pack {
+        #[command(subcommand)]
+        command: PackCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum PackCommand {
+    /// Run `<program> --ahi-manifest`, validate the manifest, and print a summary.
+    Inspect {
+        /// Program name on PATH or path to the CLI binary.
+        #[arg(value_name = "PROGRAM")]
+        program: String,
+        /// Override the pack name when validating (defaults to the manifest's `name`).
+        #[arg(long, value_name = "NAME")]
+        name: Option<String>,
+    },
+    /// Probe `<program> --ahi-manifest` and install it under `<config>/clis/<name>.yaml` (writes only with --write).
+    Install {
+        /// Program name on PATH or path to the CLI binary.
+        #[arg(value_name = "PROGRAM")]
+        program: String,
+        /// Override the installed pack name (`operator/<name>`).
+        #[arg(long, value_name = "NAME")]
+        name: Option<String>,
+        /// Override the `program` command recorded in the manifest.
+        #[arg(long, value_name = "CMD")]
+        program_override: Option<String>,
+        /// Pin a workspace-relative executable's SHA-256 into `command_sha256`.
+        #[arg(long)]
+        pin: bool,
+        /// Write `<config>/clis/<name>.yaml`. Refuses to overwrite without --force.
+        #[arg(long)]
+        write: bool,
+        /// With --write, replace an existing pack manifest.
+        #[arg(long, requires = "write")]
+        force: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -561,6 +600,37 @@ pub fn run() -> ExitCode {
                     ExitCode::from(2)
                 }
             },
+            ToolsCommand::Pack {
+                command: PackCommand::Inspect { program, name },
+            } => crate::cli::tool_policy::pack_inspect(program, name.as_deref()),
+            ToolsCommand::Pack {
+                command:
+                    PackCommand::Install {
+                        program,
+                        name,
+                        program_override,
+                        pin,
+                        write,
+                        force,
+                    },
+            } => {
+                let dirs = match directories(&cli) {
+                    Ok(dirs) => dirs,
+                    Err(err) => {
+                        eprintln!("error: {err}");
+                        return ExitCode::from(1);
+                    }
+                };
+                crate::cli::tool_policy::pack_install(
+                    &dirs,
+                    program,
+                    name.as_deref(),
+                    program_override.as_deref(),
+                    *pin,
+                    *write,
+                    *force,
+                )
+            }
         },
         Command::Login => login(&cli),
         Command::Dev(args) => dev(&cli, args),

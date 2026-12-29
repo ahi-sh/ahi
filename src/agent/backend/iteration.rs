@@ -133,7 +133,11 @@ impl Turn<'_> {
             tools = None;
         }
         let (schemas, policy_details) = tools.as_ref().map(ToolRuntime::model_capabilities).unzip();
-        let names: Vec<_> = schemas.iter().flatten().map(|schema| schema.name).collect();
+        let names: Vec<_> = schemas
+            .iter()
+            .flatten()
+            .map(|schema| schema.name.as_ref())
+            .collect();
         let mut instructions =
             instruction_files.for_turn(mode.label(), &directory, &names, &profile.guidance());
         let policy_start = instructions.len();

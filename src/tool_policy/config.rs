@@ -1,6 +1,6 @@
 //! Parse and load operator-authored tool policy.
 
-use super::cli_packs::CliPackCatalog;
+use super::cli_packs::{CliPackCatalog, ProjectedCliTool};
 use super::{
     normalize_relative_path, ActionKind, ActionPolicy, Effect, ToolRule, COMMAND_TOOL,
     DELEGATE_TOOL, FILE_NAME, RETIRED_FILE_NAME, SKILL_TOOL, WRITE_TOOLS,
@@ -8,7 +8,15 @@ use super::{
 use crate::error::{Error, Result};
 use crate::yaml_safe::check_config_yaml;
 use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::{fs, path::Path};
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct CompiledPolicy {
+    pub(crate) policy: ActionPolicy,
+    pub(crate) projected_default: Vec<ProjectedCliTool>,
+    pub(crate) projected_named: BTreeMap<String, Vec<ProjectedCliTool>>,
+}
 
 /// Load `ahi.tools.yaml` from `root`. `Ok(None)` when the file is absent. The
 /// retired `ahi.tools.yaml` is an error so a renamed allowlist is never
@@ -22,6 +30,14 @@ pub(crate) fn load_with_config_dir(
     config_dir: Option<&Path>,
     builtin_tools: &[&str],
 ) -> Result<Option<ActionPolicy>> {
+    Ok(load_compiled_with_config_dir(root, config_dir, builtin_tools)?.map(|c| c.policy))
+}
+
+pub(crate) fn load_compiled_with_config_dir(
+    root: &Path,
+    config_dir: Option<&Path>,
+    builtin_tools: &[&str],
+) -> Result<Option<CompiledPolicy>> {
     let retired = root.join(RETIRED_FILE_NAME);
     if retired.is_file() {
         return Err(Error::new(format!(
@@ -44,7 +60,8 @@ pub(crate) fn load_with_config_dir(
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
         _ => {
             let packs = CliPackCatalog::discover(root, config_dir);
-            read_with_packs(&path, &path.display().to_string(), builtin_tools, &packs).map(Some)
+            read_compiled_with_packs(&path, &path.display().to_string(), builtin_tools, &packs)
+                .map(Some)
         }
     }
 }
@@ -57,24 +74,32 @@ pub(crate) fn load_file_with_config_dir(
     config_dir: Option<&Path>,
     builtin_tools: &[&str],
 ) -> Result<ActionPolicy> {
+    Ok(load_compiled_file_with_config_dir(path, config_dir, builtin_tools)?.policy)
+}
+
+pub(crate) fn load_compiled_file_with_config_dir(
+    path: &Path,
+    config_dir: Option<&Path>,
+    builtin_tools: &[&str],
+) -> Result<CompiledPolicy> {
     let base = path.parent().unwrap_or_else(|| Path::new("."));
     let packs = CliPackCatalog::discover(base, config_dir);
-    read_with_packs(path, &path.display().to_string(), builtin_tools, &packs)
+    read_compiled_with_packs(path, &path.display().to_string(), builtin_tools, &packs)
 }
 
 pub(crate) fn load_file(path: &Path, builtin_tools: &[&str]) -> Result<ActionPolicy> {
     load_file_with_config_dir(path, None, builtin_tools)
 }
 
-fn read_with_packs(
+fn read_compiled_with_packs(
     path: &Path,
     origin: &str,
     builtin_tools: &[&str],
     packs: &CliPackCatalog,
-) -> Result<ActionPolicy> {
+) -> Result<CompiledPolicy> {
     let text = fs::read_to_string(path)
         .map_err(|err| Error::new(format!("failed to read {origin}: {err}")))?;
-    parse_with_packs(&text, origin, builtin_tools, packs)
+    parse_compiled_with_packs(&text, origin, builtin_tools, packs)
 }
 
 #[derive(Deserialize)]
@@ -145,12 +170,22 @@ pub(crate) fn parse(src: &str, origin: &str, builtin_tools: &[&str]) -> Result<A
     parse_with_packs(src, origin, builtin_tools, &CliPackCatalog::default())
 }
 
+#[cfg(test)]
 pub(crate) fn parse_with_packs(
     src: &str,
     origin: &str,
     builtin_tools: &[&str],
     packs: &CliPackCatalog,
 ) -> Result<ActionPolicy> {
+    Ok(parse_compiled_with_packs(src, origin, builtin_tools, packs)?.policy)
+}
+
+pub(crate) fn parse_compiled_with_packs(
+    src: &str,
+    origin: &str,
+    builtin_tools: &[&str],
+    packs: &CliPackCatalog,
+) -> Result<CompiledPolicy> {
     check_config_yaml(src, origin)?;
     #[derive(Deserialize)]
     struct Version {
@@ -162,7 +197,12 @@ pub(crate) fn parse_with_packs(
         return file.compile(origin, builtin_tools, packs);
     }
     let raw: RawPolicy = crate::yaml_safe::typed(src, origin)?;
-    compile_rules(raw, origin, builtin_tools)
+    let policy = compile_rules(raw, origin, builtin_tools)?;
+    Ok(CompiledPolicy {
+        policy,
+        projected_default: Vec::new(),
+        projected_named: BTreeMap::new(),
+    })
 }
 
 mod compact;

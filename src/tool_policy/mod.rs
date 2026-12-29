@@ -10,7 +10,7 @@ mod config;
 pub(crate) mod examples;
 
 pub(crate) use cli_catalog::{cli_catalog_summary, doctor_cli_summary};
-pub(crate) use cli_packs::CliPackCatalog;
+pub(crate) use cli_packs::{CliPackCatalog, ProjectedCliTool};
 
 pub(crate) use ahi_policy::{
     grants, normalize_host_path, normalize_relative_path, path_within, ActionKind, ActionPolicy,
@@ -19,9 +19,12 @@ pub(crate) use ahi_policy::{
     SKILL_TOOL, WRITE_TOOLS,
 };
 
-pub(crate) use config::{load, load_file, load_file_with_config_dir, load_with_config_dir};
+pub(crate) use config::{
+    load, load_compiled_file_with_config_dir, load_compiled_with_config_dir, load_file,
+    load_file_with_config_dir,
+};
 #[cfg(test)]
-pub(crate) use config::{parse, parse_with_packs};
+pub(crate) use config::{parse, parse_compiled_with_packs, parse_with_packs};
 
 use std::path::Path;
 
@@ -35,6 +38,12 @@ pub(crate) fn workspace_file(root: &Path) -> std::path::PathBuf {
     } else {
         primary
     }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ResolvedPolicy {
+    pub(crate) policy: ActionPolicy,
+    pub(crate) projected_tools: Vec<ProjectedCliTool>,
 }
 
 pub(crate) fn resolve_policy(
@@ -51,11 +60,38 @@ pub(crate) fn resolve_policy_with_config_dir(
     explicit: Option<&Path>,
     mode: &ExecutionMode,
 ) -> crate::error::Result<ActionPolicy> {
-    let installed = match explicit {
-        Some(path) => Some(load_file_with_config_dir(path, config_dir, &BUILTIN)?),
-        None => load_with_config_dir(directory, config_dir, &BUILTIN)?,
+    Ok(resolve_policy_bundle_with_config_dir(directory, config_dir, explicit, mode)?.policy)
+}
+
+pub(crate) fn resolve_policy_bundle_with_config_dir(
+    directory: &Path,
+    config_dir: Option<&Path>,
+    explicit: Option<&Path>,
+    mode: &ExecutionMode,
+) -> crate::error::Result<ResolvedPolicy> {
+    let compiled = match explicit {
+        Some(path) => Some(load_compiled_file_with_config_dir(
+            path, config_dir, &BUILTIN,
+        )?),
+        None => load_compiled_with_config_dir(directory, config_dir, &BUILTIN)?,
     };
-    from_installed_policy(installed, mode)
+    let mut projected_tools = match (&compiled, mode) {
+        (Some(compiled), ExecutionMode::Policy) => compiled.projected_default.clone(),
+        (Some(compiled), ExecutionMode::Named(name)) => compiled
+            .projected_named
+            .get(name)
+            .cloned()
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    let policy = from_installed_policy(compiled.map(|c| c.policy), mode)?;
+    if !mode.allows(COMMAND_TOOL) {
+        projected_tools.clear();
+    }
+    Ok(ResolvedPolicy {
+        policy,
+        projected_tools,
+    })
 }
 
 pub(crate) fn from_installed_policy(
@@ -1020,5 +1056,161 @@ mod delegate_tests {
                 "expected failure for {bad}"
             );
         }
+    }
+
+    #[test]
+    fn cli_pack_v2_projection_respects_expose_read_only_and_deny() {
+        let dir = tempfile::tempdir().unwrap();
+        let clis = dir.path().join("clis");
+        std::fs::create_dir_all(&clis).unwrap();
+        std::fs::write(
+            clis.join("ahi-pdf.yaml"),
+            r#"version: 2
+name: ahi-pdf
+program: ahi-pdf
+summary: PDF inspection and text extraction
+output_protocol: envelope_v1
+read_only:
+  - inspect
+  - read
+  - search
+ask:
+  - stamp
+tools:
+  - name: pdf_inspect
+    label: Inspect PDF
+    description: Inspect page count and metadata of a PDF.
+    prompt_snippet: Use pdf_inspect first before pdf_read.
+    effect: read_only
+    parameters:
+      type: object
+      additionalProperties: false
+      required: [path]
+      properties:
+        path:
+          type: string
+          format: workspace_path
+    argv: [inspect, "{path}"]
+  - name: pdf_search
+    description: Search a PDF for a pattern.
+    effect: read_only
+    parameters:
+      type: object
+      additionalProperties: false
+      required: [path, pattern]
+      properties:
+        path:
+          type: string
+          format: workspace_path
+        pattern:
+          type: string
+    argv: [search, "{path}", "{pattern}"]
+  - name: pdf_stamp
+    description: Stamp a PDF file.
+    effect: mutate
+    parameters:
+      type: object
+      additionalProperties: false
+      required: [path]
+      properties:
+        path:
+          type: string
+          format: workspace_write_path
+    argv: [stamp, "{path}"]
+"#,
+        )
+        .unwrap();
+        let catalog = CliPackCatalog::discover(dir.path(), Some(dir.path()));
+
+        // Default exposure is `command`: zero projected tools.
+        let cmd_only = parse_compiled_with_packs(
+            "version: 2\ndefault_mode: m\nmodes:\n  m:\n    cli_packs: [operator/ahi-pdf]\n",
+            "modes.yaml",
+            &BUILTIN,
+            &catalog,
+        )
+        .unwrap();
+        assert!(cmd_only.projected_default.is_empty());
+
+        // `expose: tools` projects all non-denied tools.
+        let all_tools = parse_compiled_with_packs(
+            "version: 2\ndefault_mode: m\nmodes:\n  m:\n    cli_packs:\n      - id: operator/ahi-pdf\n        expose: tools\n",
+            "modes.yaml",
+            &BUILTIN,
+            &catalog,
+        )
+        .unwrap();
+        let names: Vec<&str> = all_tools
+            .projected_default
+            .iter()
+            .map(|t| t.spec.name.as_str())
+            .collect();
+        assert_eq!(names, ["pdf_inspect", "pdf_search", "pdf_stamp"]);
+        assert_eq!(
+            all_tools.projected_default[0].output_protocol,
+            cli_packs::OutputProtocol::EnvelopeV1
+        );
+
+        // `read_only_only: true` + `extra_deny: [search]` strips both mutate and denied subcommands.
+        let narrowed = parse_compiled_with_packs(
+            "version: 2\ndefault_mode: m\nmodes:\n  m:\n    cli_packs:\n      - id: operator/ahi-pdf\n        read_only_only: true\n        extra_deny: [search]\n        expose: tools\n",
+            "modes.yaml",
+            &BUILTIN,
+            &catalog,
+        )
+        .unwrap();
+        let narrowed_names: Vec<&str> = narrowed
+            .projected_default
+            .iter()
+            .map(|t| t.spec.name.as_str())
+            .collect();
+        assert_eq!(narrowed_names, ["pdf_inspect"]);
+
+        // Explicit subset selection works and rejects unknown names.
+        let subset = parse_compiled_with_packs(
+            "version: 2\ndefault_mode: m\nmodes:\n  m:\n    cli_packs:\n      - id: operator/ahi-pdf\n        expose: [pdf_inspect]\n",
+            "modes.yaml",
+            &BUILTIN,
+            &catalog,
+        )
+        .unwrap();
+        assert_eq!(subset.projected_default.len(), 1);
+        assert_eq!(subset.projected_default[0].spec.name, "pdf_inspect");
+
+        assert!(parse_compiled_with_packs(
+            "version: 2\ndefault_mode: m\nmodes:\n  m:\n    cli_packs:\n      - id: operator/ahi-pdf\n        expose: [pdf_missing]\n",
+            "modes.yaml",
+            &BUILTIN,
+            &catalog,
+        )
+        .is_err());
+
+        // Duplicate projected tool names across two packs fail closed.
+        std::fs::write(
+            clis.join("other-pdf.yaml"),
+            r#"version: 2
+name: other-pdf
+program: other-pdf
+summary: Conflicting tool name
+read_only: [inspect]
+tools:
+  - name: pdf_inspect
+    description: Duplicate tool name.
+    parameters:
+      type: object
+      additionalProperties: false
+      properties: {}
+    argv: [inspect]
+"#,
+        )
+        .unwrap();
+        let dup_catalog = CliPackCatalog::discover(dir.path(), Some(dir.path()));
+        assert!(parse_compiled_with_packs(
+            "version: 2\ndefault_mode: m\nmodes:\n  m:\n    cli_packs:\n      - id: operator/ahi-pdf\n        expose: [pdf_inspect]\n      - id: operator/other-pdf\n        expose: [pdf_inspect]\n",
+            "modes.yaml",
+            &BUILTIN,
+            &dup_catalog,
+        )
+        .is_err());
     }
 }

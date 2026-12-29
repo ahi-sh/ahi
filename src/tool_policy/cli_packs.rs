@@ -14,9 +14,10 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
+use serde_json::Value;
 
 use super::config::{parse_cli_summary, validate_command_sha256};
-use super::{normalize_relative_path, path_within};
+use super::{normalize_relative_path, path_within, BUILTIN};
 use crate::error::{Error, Result};
 use crate::yaml_safe::check_config_yaml;
 
@@ -40,6 +41,65 @@ impl CliPackScope {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum OutputProtocol {
+    #[default]
+    Plain,
+    EnvelopeV1,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ToolEffectHint {
+    #[default]
+    ReadOnly,
+    Mutate,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum ArgvTemplateItem {
+    Literal(String),
+    Flag { flag: String, from: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ProjectedToolSpec {
+    pub(crate) name: String,
+    pub(crate) label: Option<String>,
+    pub(crate) description: String,
+    pub(crate) prompt_snippet: Option<String>,
+    pub(crate) effect: ToolEffectHint,
+    pub(crate) parameters: Value,
+    pub(crate) argv: Vec<ArgvTemplateItem>,
+}
+
+impl ProjectedToolSpec {
+    /// Leading literal tokens before the first parameter placeholder or flag
+    /// binding, used to check whether policy permits this tool's subcommand.
+    pub(crate) fn leading_literals(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for item in &self.argv {
+            match item {
+                ArgvTemplateItem::Literal(tok) if !is_placeholder(tok) => out.push(tok.clone()),
+                _ => break,
+            }
+        }
+        out
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ProjectedCliTool {
+    pub(crate) pack_id: String,
+    pub(crate) program: String,
+    pub(crate) working_dir: String,
+    pub(crate) ssh_target: Option<String>,
+    pub(crate) output_protocol: OutputProtocol,
+    pub(crate) spec: ProjectedToolSpec,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CliPack {
     pub(crate) scope: CliPackScope,
@@ -47,12 +107,14 @@ pub(crate) struct CliPack {
     pub(crate) program: String,
     pub(crate) summary: Option<String>,
     pub(crate) introspect: bool,
+    pub(crate) output_protocol: OutputProtocol,
     pub(crate) read_only: Vec<Vec<String>>,
     pub(crate) ask: Vec<Vec<String>>,
     pub(crate) deny: Vec<Vec<String>>,
     pub(crate) working_dirs: Vec<String>,
     pub(crate) toolchain_env: Vec<String>,
     pub(crate) command_sha256: Option<String>,
+    pub(crate) tools: Vec<ProjectedToolSpec>,
 }
 
 impl CliPack {
@@ -278,6 +340,21 @@ impl SubcommandPrefix {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct RawProjectedTool {
+    name: String,
+    #[serde(default)]
+    label: Option<String>,
+    description: String,
+    #[serde(default)]
+    prompt_snippet: Option<String>,
+    #[serde(default)]
+    effect: ToolEffectHint,
+    parameters: Value,
+    argv: Vec<ArgvTemplateItem>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawCliPack {
     version: u32,
     name: String,
@@ -286,6 +363,8 @@ struct RawCliPack {
     summary: Option<String>,
     #[serde(default = "default_true")]
     introspect: bool,
+    #[serde(default)]
+    output_protocol: OutputProtocol,
     #[serde(default)]
     read_only: Vec<SubcommandPrefix>,
     #[serde(default)]
@@ -298,6 +377,8 @@ struct RawCliPack {
     toolchain_env: Vec<String>,
     #[serde(default)]
     command_sha256: Option<String>,
+    #[serde(default)]
+    tools: Vec<RawProjectedTool>,
 }
 
 /// Validate a scoped CLI pack ID (`operator/<name>` or `repo/<name>`).
@@ -317,10 +398,15 @@ pub(crate) fn parse_manifest(
 ) -> Result<CliPack> {
     check_config_yaml(src, origin)?;
     let raw: RawCliPack = crate::yaml_safe::typed(src, origin)?;
-    if raw.version != 1 {
+    if !matches!(raw.version, 1 | 2) {
         return Err(Error::new(format!(
-            "{origin}: CLI pack version {} is not supported (expected 1)",
+            "{origin}: CLI pack version {} is not supported (expected 1 or 2)",
             raw.version
+        )));
+    }
+    if raw.version == 1 && (!raw.tools.is_empty() || raw.output_protocol != OutputProtocol::Plain) {
+        return Err(Error::new(format!(
+            "{origin}: `tools` and `output_protocol` require CLI pack `version: 2`"
         )));
     }
     if !crate::util::rule_id::valid_rule_id(&raw.name) {
@@ -399,19 +485,230 @@ pub(crate) fn parse_manifest(
         &format!("CLI pack `{}`: toolchain_env", raw.name),
     )?;
 
+    let tools = parse_projected_tools(raw.tools, origin, &raw.name)?;
+
     Ok(CliPack {
         scope,
         name: raw.name,
         program: raw.program,
         summary,
         introspect: raw.introspect,
+        output_protocol: raw.output_protocol,
         read_only,
         ask,
         deny,
         working_dirs: raw.working_dirs,
         toolchain_env,
         command_sha256,
+        tools,
     })
+}
+
+pub(crate) fn is_placeholder(token: &str) -> bool {
+    token.starts_with('{') && token.ends_with('}') && token.len() > 2
+}
+
+pub(crate) fn placeholder_name(token: &str) -> Option<&str> {
+    is_placeholder(token).then(|| &token[1..token.len() - 1])
+}
+
+fn parse_projected_tools(
+    raw_tools: Vec<RawProjectedTool>,
+    origin: &str,
+    pack_name: &str,
+) -> Result<Vec<ProjectedToolSpec>> {
+    if raw_tools.len() > 32 {
+        return Err(Error::new(format!(
+            "{origin}: CLI pack `{pack_name}` declares more than 32 projected tools"
+        )));
+    }
+    let mut out = Vec::with_capacity(raw_tools.len());
+    let mut seen = std::collections::BTreeSet::new();
+    for raw in raw_tools {
+        if !crate::util::rule_id::valid_rule_id(&raw.name) {
+            return Err(Error::new(format!(
+                "{origin}: projected tool name `{}` must be 1-64 ASCII letters, digits, '-', '_', or '.'",
+                raw.name
+            )));
+        }
+        if BUILTIN.contains(&raw.name.as_str()) {
+            return Err(Error::new(format!(
+                "{origin}: projected tool `{}` cannot shadow builtin tool",
+                raw.name
+            )));
+        }
+        if !seen.insert(raw.name.clone()) {
+            return Err(Error::new(format!(
+                "{origin}: duplicate projected tool `{}` in CLI pack `{pack_name}`",
+                raw.name
+            )));
+        }
+        let description = parse_cli_summary(
+            Some(raw.description),
+            origin,
+            &format!("tool `{}` description", raw.name),
+        )?
+        .unwrap_or_default();
+        let label = parse_cli_summary(raw.label, origin, &format!("tool `{}` label", raw.name))?;
+        let prompt_snippet = parse_cli_summary(
+            raw.prompt_snippet,
+            origin,
+            &format!("tool `{}` prompt_snippet", raw.name),
+        )?;
+        let declared_props = validate_parameters_schema(&raw.parameters, origin, &raw.name)?;
+        if raw.argv.is_empty() || raw.argv.len() > 64 {
+            return Err(Error::new(format!(
+                "{origin}: projected tool `{}` argv template must contain 1-64 items",
+                raw.name
+            )));
+        }
+        for item in &raw.argv {
+            match item {
+                ArgvTemplateItem::Literal(tok) => {
+                    if tok.is_empty() || tok.contains('\0') {
+                        return Err(Error::new(format!(
+                            "{origin}: projected tool `{}` argv token must be non-empty without NUL",
+                            raw.name
+                        )));
+                    }
+                    if let Some(param) = placeholder_name(tok) {
+                        if !declared_props.contains(param) {
+                            return Err(Error::new(format!(
+                                "{origin}: projected tool `{}` argv placeholder `{{{param}}}` references undeclared parameter",
+                                raw.name
+                            )));
+                        }
+                    }
+                }
+                ArgvTemplateItem::Flag { flag, from } => {
+                    if flag.is_empty() || flag.chars().any(|c| c.is_whitespace() || c.is_control())
+                    {
+                        return Err(Error::new(format!(
+                            "{origin}: projected tool `{}` argv flag `{flag}` must be a single non-empty token",
+                            raw.name
+                        )));
+                    }
+                    if !declared_props.contains(from.as_str()) {
+                        return Err(Error::new(format!(
+                            "{origin}: projected tool `{}` argv flag `{flag}` references undeclared parameter `{from}`",
+                            raw.name
+                        )));
+                    }
+                }
+            }
+        }
+        out.push(ProjectedToolSpec {
+            name: raw.name,
+            label,
+            description,
+            prompt_snippet,
+            effect: raw.effect,
+            parameters: raw.parameters,
+            argv: raw.argv,
+        });
+    }
+    Ok(out)
+}
+
+fn validate_parameters_schema(
+    schema: &Value,
+    origin: &str,
+    tool_name: &str,
+) -> Result<std::collections::BTreeSet<String>> {
+    let obj = schema.as_object().ok_or_else(|| {
+        Error::new(format!(
+            "{origin}: projected tool `{tool_name}` parameters must be a JSON Schema object"
+        ))
+    })?;
+    if obj.get("type").and_then(Value::as_str) != Some("object") {
+        return Err(Error::new(format!(
+            "{origin}: projected tool `{tool_name}` parameters.type must be `object`"
+        )));
+    }
+    if obj.get("additionalProperties").and_then(Value::as_bool) != Some(false) {
+        return Err(Error::new(format!(
+            "{origin}: projected tool `{tool_name}` parameters must set `additionalProperties: false`"
+        )));
+    }
+    let props = obj
+        .get("properties")
+        .and_then(Value::as_object)
+        .ok_or_else(|| {
+            Error::new(format!(
+                "{origin}: projected tool `{tool_name}` parameters.properties must be an object"
+            ))
+        })?;
+    let mut names = std::collections::BTreeSet::new();
+    for (prop_name, prop_schema) in props {
+        if !crate::util::rule_id::valid_rule_id(prop_name) {
+            return Err(Error::new(format!(
+                "{origin}: projected tool `{tool_name}` has invalid parameter name `{prop_name}`"
+            )));
+        }
+        let prop_obj = prop_schema.as_object().ok_or_else(|| {
+            Error::new(format!(
+                "{origin}: projected tool `{tool_name}` parameter `{prop_name}` must be an object"
+            ))
+        })?;
+        let ty = prop_obj
+            .get("type")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                Error::new(format!(
+                "{origin}: projected tool `{tool_name}` parameter `{prop_name}` requires `type`"
+            ))
+            })?;
+        match ty {
+            "string" => {
+                if let Some(fmt) = prop_obj.get("format").and_then(Value::as_str) {
+                    if !matches!(fmt, "workspace_path" | "workspace_write_path") {
+                        return Err(Error::new(format!(
+                            "{origin}: projected tool `{tool_name}` parameter `{prop_name}` uses unsupported format `{fmt}` (expected workspace_path or workspace_write_path)"
+                        )));
+                    }
+                }
+            }
+            "integer" | "number" | "boolean" => {}
+            "array" => {
+                let item_ty = prop_obj
+                    .get("items")
+                    .and_then(Value::as_object)
+                    .and_then(|i| i.get("type"))
+                    .and_then(Value::as_str);
+                if !matches!(item_ty, Some("string" | "integer" | "number" | "boolean")) {
+                    return Err(Error::new(format!(
+                        "{origin}: projected tool `{tool_name}` array parameter `{prop_name}` requires scalar items.type"
+                    )));
+                }
+            }
+            other => {
+                return Err(Error::new(format!(
+                    "{origin}: projected tool `{tool_name}` parameter `{prop_name}` uses unsupported type `{other}`"
+                )));
+            }
+        }
+        names.insert(prop_name.clone());
+    }
+    if let Some(required) = obj.get("required") {
+        let arr = required.as_array().ok_or_else(|| {
+            Error::new(format!(
+                "{origin}: projected tool `{tool_name}` parameters.required must be an array"
+            ))
+        })?;
+        for item in arr {
+            let Some(name) = item.as_str() else {
+                return Err(Error::new(format!(
+                    "{origin}: projected tool `{tool_name}` parameters.required entries must be strings"
+                )));
+            };
+            if !names.contains(name) {
+                return Err(Error::new(format!(
+                    "{origin}: projected tool `{tool_name}` parameters.required names undeclared `{name}`"
+                )));
+            }
+        }
+    }
+    Ok(names)
 }
 
 #[cfg(test)]

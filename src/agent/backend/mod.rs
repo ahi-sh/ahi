@@ -15,7 +15,7 @@ use std::time::Instant;
 
 use crate::directories::Directories;
 use crate::error::{Error, Result};
-use crate::tool_policy::ActionPolicy;
+use crate::tool_policy::{ActionPolicy, ProjectedCliTool, ResolvedPolicy};
 
 pub(crate) use ahi_agent::{
     parse_selection, ApprovalReply, ApprovalRequest, Caller, ChatRequest, CompletionBackend,
@@ -35,6 +35,7 @@ pub(crate) struct BackendConfig {
     pub(crate) grants: crate::tool_policy::grants::SessionGrants,
     pub(crate) workdir: PathBuf,
     pub(crate) policy: ActionPolicy,
+    pub(crate) projected_tools: Vec<ProjectedCliTool>,
     pub(crate) scratch: crate::tools::Scratch,
     pub(crate) caller: Caller,
     pub(crate) reads: Vec<String>,
@@ -50,7 +51,10 @@ pub(crate) fn completion_backend(config: BackendConfig) -> Box<dyn CompletionBac
     let mut backend = HttpBackend::new(config.state, config.recorded)
         .with_grants(config.grants)
         .in_workspace(config.workdir)
-        .with_frozen_policy(config.policy)
+        .with_frozen_policy(ResolvedPolicy {
+            policy: config.policy,
+            projected_tools: config.projected_tools,
+        })
         .with_scratch(config.scratch)
         .with_caller(config.caller)
         .with_selection(config.task, config.profile, config.resolved, config.reads)
