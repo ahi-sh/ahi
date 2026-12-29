@@ -19,7 +19,29 @@ struct Mode {
     ask: Permissions,
     deny: Permissions,
     cli_tools: Vec<CliTool>,
+    cli_packs: Vec<CliPackUse>,
     rules: Vec<RawRule>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum CliPackUse {
+    Id(String),
+    Configured(CliPackRef),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CliPackRef {
+    id: String,
+    #[serde(default)]
+    read_only_only: bool,
+    #[serde(default)]
+    working_dirs: Option<Vec<String>>,
+    #[serde(default)]
+    extra_deny: Vec<SubcommandPrefix>,
+    #[serde(default)]
+    ssh_target: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -62,6 +84,8 @@ struct CliTool {
     toolchain_env: Vec<String>,
     #[serde(default)]
     ssh_target: Option<String>,
+    #[serde(default)]
+    command_sha256: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -120,7 +144,12 @@ fn workspace_root() -> Vec<String> {
 }
 
 impl Modes {
-    pub(super) fn compile(self, origin: &str, builtin: &[&str]) -> Result<ActionPolicy> {
+    pub(super) fn compile(
+        self,
+        origin: &str,
+        builtin: &[&str],
+        packs: &CliPackCatalog,
+    ) -> Result<ActionPolicy> {
         let mut named = BTreeMap::new();
         for (name, mode) in self.modes {
             if !crate::util::rule_id::valid_rule_id(&name)
@@ -150,6 +179,7 @@ impl Modes {
                         sandbox: None,
                         toolchain_env: env,
                         summary: None,
+                        command_sha256: None,
                     });
                 };
                 for tool in grants.tools {
@@ -299,6 +329,9 @@ impl Modes {
             for cli in mode.cli_tools {
                 compile_cli_tool(cli, origin, &mut rules)?;
             }
+            for pack_use in mode.cli_packs {
+                compile_cli_pack(pack_use, packs, origin, &mut rules)?;
+            }
             let policy = compile_rules(
                 RawPolicy {
                     version: 1,
@@ -443,8 +476,101 @@ fn compile_cli_tool(cli: CliTool, origin: &str, rules: &mut Vec<RawRule>) -> Res
                 summary: (effect == Effect::Approve)
                     .then(|| summary.clone())
                     .flatten(),
+                command_sha256: (effect == Effect::Approve)
+                    .then(|| cli.command_sha256.clone())
+                    .flatten(),
             });
         }
     }
     Ok(())
+}
+
+fn compile_cli_pack(
+    pack_use: CliPackUse,
+    packs: &CliPackCatalog,
+    origin: &str,
+    rules: &mut Vec<RawRule>,
+) -> Result<()> {
+    let config = match pack_use {
+        CliPackUse::Id(id) => CliPackRef {
+            id,
+            read_only_only: false,
+            working_dirs: None,
+            extra_deny: Vec::new(),
+            ssh_target: None,
+        },
+        CliPackUse::Configured(cfg) => cfg,
+    };
+    if !super::super::cli_packs::valid_scoped_pack_id(&config.id) {
+        return Err(Error::new(format!(
+            "{origin}: cli_packs id `{}` must be a scoped pack ID (`operator/<name>` or `repo/<name>`)",
+            config.id
+        )));
+    }
+    let pack = packs.get(&config.id).ok_or_else(|| {
+        Error::new(format!(
+            "{origin}: cli_packs references unknown or invalid pack `{}` (expected a valid manifest under operator `<config>/clis/` or repo `.ahi/clis/`)",
+            config.id
+        ))
+    })?;
+    if config.ssh_target.is_some() && pack.command_sha256.is_some() {
+        return Err(Error::new(format!(
+            "{origin}: cli_packs `{}` cannot bind ssh_target when manifest pins command_sha256",
+            config.id
+        )));
+    }
+    let working_dirs = match config.working_dirs {
+        None => pack.working_dirs.clone(),
+        Some(requested) => {
+            if requested.is_empty()
+                || requested
+                    .iter()
+                    .any(|dir| dir.trim().is_empty() || !pack.allows_working_dir(dir))
+            {
+                return Err(Error::new(format!(
+                    "{origin}: cli_packs `{}` working_dirs may only narrow the manifest's allowed directories",
+                    config.id
+                )));
+            }
+            requested
+        }
+    };
+    let mut deny: Vec<SubcommandPrefix> = pack
+        .deny
+        .iter()
+        .cloned()
+        .map(SubcommandPrefix::Tokens)
+        .collect();
+    deny.extend(config.extra_deny);
+    let ask = if config.read_only_only {
+        Vec::new()
+    } else {
+        pack.ask
+            .iter()
+            .cloned()
+            .map(SubcommandPrefix::Tokens)
+            .collect()
+    };
+    let cli = CliTool {
+        program: pack.program.clone(),
+        summary: pack.summary.clone(),
+        introspect: pack.introspect,
+        read_only: pack
+            .read_only
+            .iter()
+            .cloned()
+            .map(SubcommandPrefix::Tokens)
+            .collect(),
+        ask,
+        deny,
+        working_dirs,
+        toolchain_env: if config.ssh_target.is_some() {
+            Vec::new()
+        } else {
+            pack.toolchain_env.clone()
+        },
+        ssh_target: config.ssh_target,
+        command_sha256: pack.command_sha256.clone(),
+    };
+    compile_cli_tool(cli, origin, rules)
 }

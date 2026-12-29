@@ -12,12 +12,18 @@ review). Move procedural flags, input validation, `--dry-run` previews, and
 structured output shaping into self-describing CLIs invoked via `run_command`
 under `tool_policy`:
 
-- Use `cli_tools` in `ahi.modes.yaml` (see
-  [examples/modes/cli-tools.yaml](../examples/modes/cli-tools.yaml)) to approve
+- Use `cli_tools` or loadable `cli_packs` in `ahi.modes.yaml` (see
+  [examples/modes/cli-tools.yaml](../examples/modes/cli-tools.yaml),
+  [examples/modes/cli-inspect.yaml](../examples/modes/cli-inspect.yaml), and
+  [examples/clis/README.md](../examples/clis/README.md)) to approve
   exact-argv `--help` / `--version` introspection and read-only subcommands
   while keeping mutating subcommands behind `ask` and destructive ones behind
-  `deny`. Add an optional single-line `summary:` to each CLI entry so the model
-  knows when to reach for custom CLIs without a wrapper skill.
+  `deny`. Loadable CLI pack manifests live under `<config>/clis/<name>.yaml`
+  (`operator/<name>`) and `<workspace>/.ahi/clis/<name>.yaml` (`repo/<name>`),
+  never grant permissions until referenced in a mode's `cli_packs:`, and may
+  only be narrowed (`read_only_only`, `working_dirs`, `extra_deny`). Add an
+  optional single-line `summary:` to each CLI entry so the model knows when to
+  reach for custom CLIs without a wrapper skill.
 - `run_command`'s tool description automatically surfaces a concise,
   policy-derived catalog of approved local and active SSH CLIs (with their
   summaries and allowed/ask subcommand prefixes), so the model does not need a

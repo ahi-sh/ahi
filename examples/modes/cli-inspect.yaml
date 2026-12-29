@@ -1,0 +1,32 @@
+# Example: read-only workspace inspection combining core in-process file tools
+# with loadable Tier 2 CLI packs (zero file_write, zero ask mutations).
+# Install desired packs into ~/.config/ahi/clis/<name>.yaml from examples/clis/.
+version: 2
+default_mode: cli-inspect
+modes:
+  cli-inspect:
+    allow:
+      tools:
+        - read_file
+        - list_dir
+        - find_files
+        - search_files
+        - git_inspect
+    cli_packs:
+      - id: operator/ahi-signal
+        read_only_only: true
+      - id: operator/ahi-hdl
+        read_only_only: true
+      - id: operator/ahi-pdf
+        read_only_only: true
+      - id: operator/ahi-ip
+        read_only_only: true
+      - id: operator/ast-grep
+        read_only_only: true
+    deny:
+      files:
+        - tools:
+            - read_file
+            - search_files
+          paths:
+            - .env

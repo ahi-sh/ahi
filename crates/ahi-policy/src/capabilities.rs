@@ -152,6 +152,10 @@ impl ActionPolicy {
             );
         }
         let preamble_length = details.len();
+        let mut lines: Vec<String> = Vec::new();
+        let mut cmd_groups: BTreeMap<(Option<String>, Option<String>, String), CommandRuleGroup> =
+            BTreeMap::new();
+        let mut cmd_order: Vec<(Option<String>, Option<String>, String)> = Vec::new();
         for rule in &self.rules {
             let tools: Vec<_> = rule
                 .tools
@@ -165,7 +169,51 @@ impl ActionPolicy {
             {
                 continue;
             }
-            let line = describe_rule(rule, &tools).to_string();
+            if matches!(rule.action, ActionKind::Command | ActionKind::SshCommand) {
+                if let Some(argv) = rule.argv.as_deref() {
+                    if let Some(program) = argv.first() {
+                        let key = (rule.ssh_target.clone(), rule.path.clone(), program.clone());
+                        if !cmd_groups.contains_key(&key) {
+                            cmd_order.push(key.clone());
+                        }
+                        let group = cmd_groups.entry(key).or_default();
+                        let suffix = if argv.len() == 1 {
+                            "*".to_string()
+                        } else {
+                            argv[1..].join(" ")
+                        };
+                        let bucket = match (rule.effect, rule.ask, rule.exact_argv) {
+                            (Effect::Deny, _, true) => &mut group.deny_exact,
+                            (Effect::Deny, _, false) => &mut group.deny_prefix,
+                            (Effect::Approve, true, true) => &mut group.ask_exact,
+                            (Effect::Approve, true, false) => &mut group.ask_prefix,
+                            (Effect::Approve, false, true) => &mut group.approve_exact,
+                            (Effect::Approve, false, false) => &mut group.approve_prefix,
+                        };
+                        if !bucket.contains(&suffix) {
+                            bucket.push(suffix);
+                        }
+                        continue;
+                    }
+                }
+            }
+            lines.push(describe_rule(rule, &tools).to_string());
+        }
+        for key in cmd_order {
+            if let Some(group) = cmd_groups.remove(&key) {
+                let (ssh_target, path, program) = key;
+                lines.push(
+                    describe_command_group(
+                        ssh_target.as_deref(),
+                        path.as_deref(),
+                        &program,
+                        &group,
+                    )
+                    .to_string(),
+                );
+            }
+        }
+        for line in lines {
             if details.len() + line.len() + 1 > MAX_SUMMARY_BYTES {
                 details.truncate(preamble_length);
                 details.push_str("\nRule details exceed the summary limit.");
@@ -176,6 +224,54 @@ impl ActionPolicy {
         }
         details
     }
+}
+
+#[derive(Default)]
+struct CommandRuleGroup {
+    approve_prefix: Vec<String>,
+    approve_exact: Vec<String>,
+    ask_prefix: Vec<String>,
+    ask_exact: Vec<String>,
+    deny_prefix: Vec<String>,
+    deny_exact: Vec<String>,
+}
+
+fn describe_command_group(
+    ssh_target: Option<&str>,
+    working_dir: Option<&str>,
+    program: &str,
+    group: &CommandRuleGroup,
+) -> Value {
+    let mut description = json!({
+        "action": "command",
+        "tools": [COMMAND_TOOL],
+        "program": program,
+    });
+    if let Some(target) = ssh_target {
+        description["ssh_target"] = json!(target);
+    }
+    if let Some(prefix) = working_dir {
+        description["working_directory_prefix"] = json!(prefix);
+    }
+    if !group.approve_prefix.is_empty() {
+        description["approve_prefix"] = json!(group.approve_prefix);
+    }
+    if !group.approve_exact.is_empty() {
+        description["approve_exact"] = json!(group.approve_exact);
+    }
+    if !group.ask_prefix.is_empty() {
+        description["ask_prefix"] = json!(group.ask_prefix);
+    }
+    if !group.ask_exact.is_empty() {
+        description["ask_exact"] = json!(group.ask_exact);
+    }
+    if !group.deny_prefix.is_empty() {
+        description["deny_prefix"] = json!(group.deny_prefix);
+    }
+    if !group.deny_exact.is_empty() {
+        description["deny_exact"] = json!(group.deny_exact);
+    }
+    description
 }
 
 fn rule_visible(rule: &ToolRule, visible_skills: &[String], commands: &CommandCatalog) -> bool {
@@ -290,6 +386,7 @@ mod tests {
             argv: None,
             exact_argv: false,
             summary: None,
+            command_sha256: None,
             ssh_target: None,
             skill_script: None,
             toolchain_env: Vec::new(),
@@ -658,8 +755,65 @@ mod tests {
         };
         let details =
             policy.capability_details(&ExecutionMode::Policy, &[COMMAND_TOOL], &[], &catalog);
-        assert!(details.contains("\"argv_exact\":[\"cargo\",\"--help\"]"));
-        assert!(!details.contains("\"argv_exact\":[\"cargo\",\"-h\"]"));
-        assert!(details.contains("\"argv_exact\":[\"cargo\",\"-V\"]"));
+        assert!(details.contains("\"program\":\"cargo\""));
+        assert!(details.contains("\"approve_exact\":[\"--help\",\"-V\"]"));
+        assert!(!details.contains("\"-h\""));
+    }
+
+    #[test]
+    fn capability_details_compacts_many_command_rules_per_program() {
+        let mut rules = Vec::new();
+        for sub in ["stats", "fft-peaks", "pcap-summary", "decode-frame"] {
+            let mut r = rule(
+                &format!("sig-{sub}"),
+                ActionKind::Command,
+                &[COMMAND_TOOL],
+                Effect::Approve,
+                false,
+            );
+            r.argv = Some(vec!["ahi-signal".into(), sub.into()]);
+            rules.push(r);
+        }
+        let mut help = rule(
+            "sig-help",
+            ActionKind::Command,
+            &[COMMAND_TOOL],
+            Effect::Approve,
+            false,
+        );
+        help.argv = Some(vec!["ahi-signal".into(), "--help".into()]);
+        help.exact_argv = true;
+        rules.push(help);
+        let mut deny = rule(
+            "sig-deny",
+            ActionKind::Command,
+            &[COMMAND_TOOL],
+            Effect::Deny,
+            false,
+        );
+        deny.argv = Some(vec!["ahi-signal".into(), "export".into()]);
+        rules.push(deny);
+
+        let policy = ActionPolicy {
+            rules,
+            ..Default::default()
+        };
+        let catalog = CommandCatalog {
+            argv: true,
+            ssh_targets: Vec::new(),
+            scripts: BTreeMap::new(),
+        };
+        let details =
+            policy.capability_details(&ExecutionMode::Policy, &[COMMAND_TOOL], &[], &catalog);
+        let program_lines: Vec<_> = details
+            .lines()
+            .filter(|line| line.contains("\"program\":\"ahi-signal\""))
+            .collect();
+        assert_eq!(program_lines.len(), 1, "{details}");
+        assert!(program_lines[0].contains(
+            "\"approve_prefix\":[\"stats\",\"fft-peaks\",\"pcap-summary\",\"decode-frame\"]"
+        ));
+        assert!(program_lines[0].contains("\"approve_exact\":[\"--help\"]"));
+        assert!(program_lines[0].contains("\"deny_prefix\":[\"export\"]"));
     }
 }

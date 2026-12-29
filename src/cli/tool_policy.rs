@@ -214,6 +214,8 @@ pub struct Summary {
     pub skills: Vec<String>,
     /// Concise summary of approved local/SSH CLI programs, when narrow rules exist.
     pub cli_tools: Option<String>,
+    /// Discovered operator/repo CLI pack manifests, when any exist.
+    pub cli_packs: Option<String>,
 }
 
 /// Read `root/ahi.tools.yaml`. `Ok(None)` when it is absent; an error when
@@ -229,6 +231,7 @@ pub fn summary(root: &Path) -> Result<Option<Summary>> {
         advertised: policy.advertised_tools(),
         skills: policy.approved_skills(),
         cli_tools: tool_policy::doctor_cli_summary(&policy),
+        cli_packs: tool_policy::CliPackCatalog::discover(root, None).doctor_summary(),
     };
     for rule in &policy.rules {
         match (rule.effect, rule.ask) {
@@ -275,12 +278,23 @@ fn policy_lines(root: &Path) -> Vec<String> {
             if let Some(cli_tools) = summary.cli_tools {
                 lines.push(format!("cli tools: {cli_tools}"));
             }
+            if let Some(cli_packs) = summary.cli_packs {
+                lines.push(format!("cli packs: {cli_packs}"));
+            }
             lines
         }
-        Ok(None) => vec![
-            "tools policy: absent (tools off; `ahi tools init --write` creates a read-only one)"
-                .to_string(),
-        ],
+        Ok(None) => {
+            let mut lines = vec![
+                "tools policy: absent (tools off; `ahi tools init --write` creates a read-only one)"
+                    .to_string(),
+            ];
+            if let Some(cli_packs) =
+                tool_policy::CliPackCatalog::discover(root, None).doctor_summary()
+            {
+                lines.push(format!("cli packs: {cli_packs}"));
+            }
+            lines
+        }
         Err(err) => vec![format!("tools policy: {err}")],
     }
 }

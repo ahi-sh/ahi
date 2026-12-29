@@ -338,7 +338,7 @@ impl Runtime {
                 )
             })?;
         if let Some(tools) = &request.tools {
-            crate::agent::check_actions_file(tools)
+            crate::agent::check_actions_file(tools, Some(&self.inner.state.config))
                 .map_err(|err| RuntimeError::new("policy", err.to_string()))?;
             if tools
                 .canonicalize()
@@ -387,8 +387,9 @@ impl Runtime {
             .unwrap_or_else(crate::session::run_id);
         let policy = match policy_override {
             Some(policy) => policy,
-            None => crate::tool_policy::resolve_policy(
+            None => crate::tool_policy::resolve_policy_with_config_dir(
                 &workdir,
+                Some(&self.inner.state.config),
                 request.tools.as_deref(),
                 &request.mode,
             )

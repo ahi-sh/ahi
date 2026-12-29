@@ -108,7 +108,6 @@ fn fuzz_corpus_durable_presentation_never_panics() {
     }
 }
 
-#[cfg(any(feature = "tools-signal", feature = "tools-hdl", feature = "ip"))]
 fn domain_adversarial_inputs() -> Vec<Vec<u8>> {
     let mut inputs = adversarial_bytes();
     for path in corpus_files("domain_parsers") {
@@ -133,7 +132,6 @@ fn domain_adversarial_inputs() -> Vec<Vec<u8>> {
     inputs
 }
 
-#[cfg(feature = "tools-signal")]
 #[test]
 fn fuzz_corpus_signal_parsers_never_panic() {
     use ahi_tools_signal::{
@@ -160,7 +158,6 @@ fn fuzz_corpus_signal_parsers_never_panic() {
     }
 }
 
-#[cfg(feature = "tools-hdl")]
 #[test]
 fn fuzz_corpus_hdl_parsers_never_panic() {
     use ahi_tools_hdl::{
@@ -185,7 +182,6 @@ fn fuzz_corpus_hdl_parsers_never_panic() {
     }
 }
 
-#[cfg(feature = "ip")]
 #[test]
 fn fuzz_corpus_ip_manifest_and_lockfile_parsers_never_panic() {
     for bytes in domain_adversarial_inputs() {

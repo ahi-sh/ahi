@@ -1,19 +1,15 @@
 //! Golden real-world-shaped artifact verification for `ahi-tools-signal`,
 //! `ahi-tools-hdl`, and `ahi-ip`.
 
-#[cfg(any(feature = "tools-hdl", feature = "tools-signal"))]
 use std::fs;
-#[cfg(any(feature = "tools-hdl", feature = "tools-signal"))]
 use std::path::Path;
 
-#[cfg(any(feature = "tools-hdl", feature = "tools-signal"))]
 fn fixture_path(name: &str) -> std::path::PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/domain")
         .join(name)
 }
 
-#[cfg(feature = "tools-hdl")]
 #[test]
 fn golden_vcd_formats_256bit_axi_bus_in_hex_and_detects_x_propagation() {
     let vcd = fs::read_to_string(fixture_path("axi256.vcd")).expect("read axi256.vcd");
@@ -42,7 +38,6 @@ fn golden_vcd_formats_256bit_axi_bus_in_hex_and_detects_x_propagation() {
     assert_eq!(xhits.hits[0].time, 15);
 }
 
-#[cfg(feature = "tools-hdl")]
 #[test]
 fn golden_yosys_cdc_distinguishes_synchronizer_from_raw_crossing() {
     let json = fs::read_to_string(fixture_path("cdc_netlist.json")).expect("read cdc_netlist.json");
@@ -68,7 +63,6 @@ fn golden_yosys_cdc_distinguishes_synchronizer_from_raw_crossing() {
     assert!(synced.looks_like_synchronizer);
 }
 
-#[cfg(feature = "tools-hdl")]
 #[test]
 fn golden_svd_resolves_derived_from_peripheral_inheritance() {
     let svd = fs::read_to_string(fixture_path("stm_like.svd")).expect("read stm_like.svd");
@@ -91,7 +85,6 @@ fn golden_svd_resolves_derived_from_peripheral_inheritance() {
     assert_eq!(decoded.fields[1].differs_from_reset, Some(true));
 }
 
-#[cfg(feature = "tools-hdl")]
 #[test]
 fn golden_vivado_report_extracts_timing_utilization_and_critical_warnings() {
     let text =
@@ -109,7 +102,6 @@ fn golden_vivado_report_extracts_timing_utilization_and_critical_warnings() {
     assert_eq!(summary.warnings.len(), 2);
 }
 
-#[cfg(feature = "tools-signal")]
 #[test]
 fn golden_hex_q15_and_pcapng_binary_round_trip() {
     let hex_bytes = fs::read(fixture_path("sample_q15.hex")).expect("read sample_q15.hex");

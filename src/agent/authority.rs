@@ -44,6 +44,7 @@ pub(crate) fn default_workspace_mode(
 
 /// Validate an explicit `--tools` policy file before any screen or turn starts,
 /// so a typo fails at startup instead of on every turn.
-pub(crate) fn check_actions_file(path: &Path) -> Result<()> {
-    crate::tool_policy::load_file(path, &crate::tool_policy::BUILTIN).map(drop)
+pub(crate) fn check_actions_file(path: &Path, config_dir: Option<&Path>) -> Result<()> {
+    crate::tool_policy::load_file_with_config_dir(path, config_dir, &crate::tool_policy::BUILTIN)
+        .map(drop)
 }

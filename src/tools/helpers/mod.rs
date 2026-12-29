@@ -1,7 +1,5 @@
 //! Shared implementations used by the named builtin tool modules.
 
-pub(super) mod analysis;
-
 pub(super) mod glob;
 mod ignore;
 pub(super) mod walk;

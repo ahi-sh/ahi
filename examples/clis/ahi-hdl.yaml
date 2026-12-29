@@ -1,0 +1,24 @@
+version: 1
+name: ahi-hdl
+program: ahi-hdl
+summary: Inspect VCD waveforms, Yosys/Verilator netlists & CDC, SVD/YAML register maps, synthesis reports, SV units, and IP graphs
+introspect: true
+read_only:
+  - waveform-signals
+  - waveform-sample
+  - waveform-find
+  - waveform-diff
+  - netlist-trace
+  - clock-domains
+  - param-matrix
+  - regmap-lookup
+  - regmap-decode
+  - parse-report
+  - sv-units
+  - ip-graph
+  - ip-check
+  - ip-emit-preview
+ask: []
+deny: []
+working_dirs:
+  - .

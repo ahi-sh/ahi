@@ -1,0 +1,28 @@
+# Shipped Loadable Tier 2 CLI Pack Manifests
+
+Copy any manifest you want into your operator pack directory
+(`~/.config/ahi/clis/<name>.yaml`, loaded as `operator/<name>`) or into a
+repository's `.ahi/clis/<name>.yaml` (loaded as `repo/<name>`).
+
+Discovery never grants permissions: an `ahi.modes.yaml` mode must explicitly
+reference a pack under `cli_packs:` by scoped ID (`operator/<name>` or
+`repo/<name>`), and may only narrow its rules (`read_only_only`,
+`working_dirs`, `extra_deny`).
+
+## First-Party Standalone Binaries (in this workspace)
+
+Build and install from this repository (`cargo install --path crates/ahi-cli-<name> --locked`):
+
+- `ahi-signal.yaml` — `ahi-signal`: DSP captures, FFT peaks, fixed-point checks, PCAP/bit frames
+- `ahi-hdl.yaml` — `ahi-hdl`: VCD waveforms, netlists/CDC, SVD/YAML register maps, synthesis reports, SV units, read-only IP inspection
+- `ahi-ip.yaml` — `ahi-ip`: Verilog/SystemVerilog IP core manager (`init`, `check`, `tree`, `lock`, `emit`)
+- `ahi-pdf.yaml` — `ahi-pdf`: pure-Rust PDF viewer (`inspect`, `read`, `search`)
+
+## Third-Party Toolchains & Analyzers
+
+- `ast-grep.yaml` — structural code search (`run`, `scan`)
+- `rust-analyzer.yaml` — Rust LSIF / diagnostics
+- `ty.yaml` — Python type checking
+- `cargo.yaml` — Rust build, check, test, metadata, fmt
+- `git.yaml` — Git inspection (`status`, `diff`, `log`, `show`) with destructive subcommands denied
+- `verilator.yaml` — SystemVerilog/Verilog lint and JSON AST dump

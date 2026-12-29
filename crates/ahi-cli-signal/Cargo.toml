@@ -1,0 +1,25 @@
+[package]
+name = "ahi-cli-signal"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+license = "MIT"
+repository = "https://github.com/ahi-sh/ahi"
+description = "Agent-friendly standalone CLI for DSP captures, FFT peaks, fixed-point checks, and PCAP/bit-frame inspection"
+readme = "README.md"
+
+[[bin]]
+name = "ahi-signal"
+path = "src/main.rs"
+
+[dependencies]
+ahi-tools-signal = { path = "../ahi-tools-signal", version = "=0.1.1" }
+clap = { version = "=4.6.10", features = ["derive"] }
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = { version = "=1.0.157", features = ["preserve_order"] }
+
+[dev-dependencies]
+tempfile = "=3.27.0"
+
+[lints]
+workspace = true

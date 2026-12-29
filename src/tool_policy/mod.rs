@@ -5,10 +5,12 @@
 //! `AuthorizedCall` capability tokens live in the `ahi-policy` workspace crate.
 
 mod cli_catalog;
+pub(crate) mod cli_packs;
 mod config;
 pub(crate) mod examples;
 
 pub(crate) use cli_catalog::{cli_catalog_summary, doctor_cli_summary};
+pub(crate) use cli_packs::CliPackCatalog;
 
 pub(crate) use ahi_policy::{
     grants, normalize_host_path, normalize_relative_path, path_within, ActionKind, ActionPolicy,
@@ -17,9 +19,9 @@ pub(crate) use ahi_policy::{
     SKILL_TOOL, WRITE_TOOLS,
 };
 
+pub(crate) use config::{load, load_file, load_file_with_config_dir, load_with_config_dir};
 #[cfg(test)]
-pub(crate) use config::parse;
-pub(crate) use config::{load, load_file};
+pub(crate) use config::{parse, parse_with_packs};
 
 use std::path::Path;
 
@@ -40,9 +42,18 @@ pub(crate) fn resolve_policy(
     explicit: Option<&Path>,
     mode: &ExecutionMode,
 ) -> crate::error::Result<ActionPolicy> {
+    resolve_policy_with_config_dir(directory, None, explicit, mode)
+}
+
+pub(crate) fn resolve_policy_with_config_dir(
+    directory: &Path,
+    config_dir: Option<&Path>,
+    explicit: Option<&Path>,
+    mode: &ExecutionMode,
+) -> crate::error::Result<ActionPolicy> {
     let installed = match explicit {
-        Some(path) => Some(load_file(path, &BUILTIN)?),
-        None => load(directory, &BUILTIN)?,
+        Some(path) => Some(load_file_with_config_dir(path, config_dir, &BUILTIN)?),
+        None => load_with_config_dir(directory, config_dir, &BUILTIN)?,
     };
     from_installed_policy(installed, mode)
 }
@@ -261,7 +272,6 @@ mod tests {
                 "edit_files",
                 "edit_lines",
                 "workspace_checkpoint",
-                "apply_replacement",
             ],
             "all write tools advertised, in first-seen order"
         );
@@ -273,7 +283,6 @@ mod tests {
                 "edit_lines",
                 "write_file",
                 "workspace_checkpoint",
-                "apply_replacement",
             ],
             "a rule naming no tool governs every write tool"
         );
@@ -921,5 +930,95 @@ mod delegate_tests {
         assert!(doctor_cli_summary(&remote)
             .expect("doctor summary")
             .contains("ssh: build-arm: opsctl — Manage remote build host"));
+    }
+
+    #[test]
+    fn cli_packs_load_by_scoped_id_and_only_allow_narrowing() {
+        let argv =
+            |tokens: &[&str]| -> Vec<String> { tokens.iter().map(|t| (*t).to_string()).collect() };
+        let mut catalog = CliPackCatalog::default();
+        let pack = cli_packs::parse_manifest(
+            "version: 1\nname: ahi-signal\nprogram: ahi-signal\nsummary: DSP capture analyzer\nread_only: [stats, fft-peaks]\nask: [export]\ndeny: [purge]\nworking_dirs: [captures]\n",
+            "ahi-signal.yaml",
+            cli_packs::CliPackScope::Operator,
+            "ahi-signal",
+        )
+        .unwrap();
+        catalog.insert_for_test(pack);
+
+        let full = parse_with_packs(
+            "version: 2\ndefault_mode: dsp\nmodes:\n  dsp:\n    cli_packs:\n      - operator/ahi-signal\n",
+            "modes.yaml",
+            &BUILTIN,
+            &catalog,
+        )
+        .unwrap();
+        assert!(matches!(
+            full.evaluate("run_command", "captures", &argv(&["ahi-signal", "--help"])),
+            Verdict::Approve { .. }
+        ));
+        assert!(matches!(
+            full.evaluate(
+                "run_command",
+                "captures/run1",
+                &argv(&["ahi-signal", "stats", "a.csv"])
+            ),
+            Verdict::Approve { .. }
+        ));
+        assert!(matches!(
+            full.evaluate("run_command", "captures", &argv(&["ahi-signal", "export"])),
+            Verdict::Ask { .. }
+        ));
+        assert!(matches!(
+            full.evaluate("run_command", "captures", &argv(&["ahi-signal", "purge"])),
+            Verdict::Deny { .. }
+        ));
+
+        let narrowed = parse_with_packs(
+            "version: 2\ndefault_mode: dsp-ro\nmodes:\n  dsp-ro:\n    cli_packs:\n      - id: operator/ahi-signal\n        read_only_only: true\n        working_dirs: [captures/lab]\n        extra_deny: [fft-peaks]\n",
+            "modes.yaml",
+            &BUILTIN,
+            &catalog,
+        )
+        .unwrap();
+        assert!(matches!(
+            narrowed.evaluate(
+                "run_command",
+                "captures/lab",
+                &argv(&["ahi-signal", "stats", "a.csv"])
+            ),
+            Verdict::Approve { .. }
+        ));
+        assert!(matches!(
+            narrowed.evaluate("run_command", "captures", &argv(&["ahi-signal", "stats"])),
+            Verdict::Deny { .. }
+        ));
+        assert!(matches!(
+            narrowed.evaluate(
+                "run_command",
+                "captures/lab",
+                &argv(&["ahi-signal", "export"])
+            ),
+            Verdict::Deny { .. }
+        ));
+        assert!(matches!(
+            narrowed.evaluate(
+                "run_command",
+                "captures/lab",
+                &argv(&["ahi-signal", "fft-peaks", "a.csv"])
+            ),
+            Verdict::Deny { .. }
+        ));
+
+        for bad in [
+            "version: 2\ndefault_mode: m\nmodes:\n  m:\n    cli_packs: [ahi-signal]\n",
+            "version: 2\ndefault_mode: m\nmodes:\n  m:\n    cli_packs: [repo/ahi-signal]\n",
+            "version: 2\ndefault_mode: m\nmodes:\n  m:\n    cli_packs:\n      - id: operator/ahi-signal\n        working_dirs: [.]\n",
+        ] {
+            assert!(
+                parse_with_packs(bad, "bad.yaml", &BUILTIN, &catalog).is_err(),
+                "expected failure for {bad}"
+            );
+        }
     }
 }

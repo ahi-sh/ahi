@@ -24,14 +24,11 @@ members = [
     "crates/ahi-tools-hdl",
     "crates/ahi-ip",
     "crates/ahi-tools-ip",
+    "crates/ahi-cli-signal",
+    "crates/ahi-cli-hdl",
+    "crates/ahi-cli-ip",
+    "crates/ahi-cli-pdf",
 ]
-
-[features]
-default = ["tools-hdl", "tools-signal", "ip", "tools-ip"]
-tools-hdl = ["dep:ahi-tools-hdl"]
-tools-signal = ["dep:ahi-tools-signal"]
-ip = ["dep:ahi-ip", "tools-hdl"]
-tools-ip = ["dep:ahi-tools-ip", "ip"]
 
 [lib]
 name = "ahi"
@@ -48,10 +45,6 @@ tempfile = "=3.27.0"
 ahi-durable = { path = "crates/ahi-durable", version = "=0.4.0" }
 ahi-policy = { path = "crates/ahi-policy", version = "=0.4.0" }
 ahi-agent = { path = "crates/ahi-agent", version = "=0.7.0" }
-ahi-tools-signal = { path = "crates/ahi-tools-signal", version = "=0.1.1", optional = true }
-ahi-tools-hdl = { path = "crates/ahi-tools-hdl", version = "=0.1.1", optional = true }
-ahi-ip = { path = "crates/ahi-ip", version = "=0.1.1", optional = true }
-ahi-tools-ip = { path = "crates/ahi-tools-ip", version = "=0.1.1", optional = true }
 clap = { version = "=4.6.10", features = ["derive"] }
 crossterm = "=0.29.0"
 flate2 = "=1.1.11"
@@ -67,7 +60,6 @@ ratatui-crossterm = { version = "=0.1.2", default-features = false, features = [
 ahi-widgets = { path = "crates/ahi-widgets", version = "=0.1.1" }
 # In-repo POSIX signal and process-group calls; stubs on other platforms.
 ahi-unix = { path = "crates/ahi-unix", version = "=0.4.1" }
-proc-macro2 = { version = "=1.0.107", default-features = false, features = ["span-locations"] }
 memchr = "=2.8.3"
 regex = "=1.13.2"
 rustls = { version = "=0.23.48", default-features = false, features = ["std"] }
@@ -75,7 +67,6 @@ serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = { version = "=1.0.157", features = ["preserve_order"] }
 sha2 = "=0.11.3"
 shlex = "=2.0.1"
-syn = { version = "=3.0.10", default-features = false, features = ["full", "parsing", "printing", "clone-impls"] }
 tar = { version = "=0.4.46", default-features = false }
 toml = "=1.2.3"
 unicode-segmentation = "=1.13.3"
@@ -92,7 +83,13 @@ ahi-win32 = { path = "crates/ahi-win32", version = "=0.1.1" }
 
 
 [dev-dependencies]
+ahi-cli-pdf = { path = "crates/ahi-cli-pdf", version = "=0.1.0" }
+ahi-ip = { path = "crates/ahi-ip", version = "=0.1.1" }
+ahi-tools-hdl = { path = "crates/ahi-tools-hdl", version = "=0.1.1" }
+ahi-tools-signal = { path = "crates/ahi-tools-signal", version = "=0.1.1" }
+proc-macro2 = { version = "=1.0.107", default-features = false, features = ["span-locations"] }
 proptest = "=1.12.0"
+syn = { version = "=3.0.10", default-features = false, features = ["full", "parsing", "printing", "clone-impls"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
