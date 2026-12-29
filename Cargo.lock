@@ -13,11 +13,11 @@ name = "ahi"
 version = "0.48.0"
 dependencies = [
  "ahi-agent",
+ "ahi-cli-pdf",
  "ahi-durable",
  "ahi-ip",
  "ahi-policy",
  "ahi-tools-hdl",
- "ahi-tools-ip",
  "ahi-tools-signal",
  "ahi-unix",
  "ahi-widgets",
@@ -59,6 +59,51 @@ dependencies = [
  "ahi-policy",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "ahi-cli-hdl"
+version = "0.1.0"
+dependencies = [
+ "ahi-ip",
+ "ahi-tools-hdl",
+ "ahi-tools-ip",
+ "clap",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "ahi-cli-ip"
+version = "0.1.0"
+dependencies = [
+ "ahi-ip",
+ "clap",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "ahi-cli-pdf"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "flate2",
+ "regex",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "ahi-cli-signal"
+version = "0.1.0"
+dependencies = [
+ "ahi-tools-signal",
+ "clap",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

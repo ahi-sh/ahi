@@ -265,7 +265,7 @@ fn is_discovery(call: &ToolCall) -> bool {
 
 fn call_read_path(call: &ToolCall) -> Option<String> {
     match call.name.as_str() {
-        "read_file" | "read_pdf" => call
+        "read_file" => call
             .arguments
             .get("path")
             .and_then(|v| v.as_str())
@@ -313,20 +313,6 @@ fn repeat_key<'a>(
 
 fn operation_key(call: &ToolCall) -> Option<String> {
     match call.name.as_str() {
-        "read_pdf" => {
-            let path = call.arguments.get("path")?.as_str()?;
-            let op = call
-                .arguments
-                .get("operation")
-                .and_then(|v| v.as_str())
-                .unwrap_or("read");
-            let pages = call
-                .arguments
-                .get("pages")
-                .and_then(|v| v.as_str())
-                .unwrap_or("1-3");
-            Some(format!("read_pdf:{path}:{op}:{pages}"))
-        }
         "run_command" => {
             let argv = call.arguments.get("argv")?;
             let path = call
@@ -335,14 +321,6 @@ fn operation_key(call: &ToolCall) -> Option<String> {
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
             Some(format!("run_command:{path}:{argv}"))
-        }
-        "inspect_repo" => {
-            let path = call
-                .arguments
-                .get("path")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            Some(format!("inspect_repo:{path}"))
         }
         "git_inspect" => {
             let op = call.arguments.get("operation")?.as_str()?;
@@ -375,9 +353,6 @@ fn collect_mutated_paths(call: &ToolCall, mutated: &mut HashSet<String>, global:
                     }
                 }
             }
-        }
-        "apply_replacement" => {
-            *global = true;
         }
         "workspace_checkpoint"
             if call.arguments.get("operation").and_then(|v| v.as_str()) == Some("restore") =>

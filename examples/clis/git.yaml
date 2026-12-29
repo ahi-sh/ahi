@@ -1,0 +1,17 @@
+version: 1
+name: git
+program: git
+summary: Inspect repository status, diffs, and history
+introspect: true
+read_only:
+  - status
+  - diff
+  - log
+  - show
+ask: []
+deny:
+  - push
+  - reset
+  - clean
+working_dirs:
+  - .

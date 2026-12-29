@@ -1,0 +1,15 @@
+version: 1
+name: ahi-ip
+program: ahi-ip
+summary: Manage Verilog/SystemVerilog IP cores (ahi.ip.toml, ahi.ip.lock, filelists, TCL)
+introspect: true
+read_only:
+  - check
+  - tree
+ask:
+  - init
+  - lock
+  - emit
+deny: []
+working_dirs:
+  - .

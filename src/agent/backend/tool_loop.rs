@@ -106,7 +106,12 @@ impl ToolRuntime {
     ) -> Result<Option<Self>> {
         let policy = match turn.frozen.clone() {
             Some(policy) => policy,
-            None => crate::tool_policy::resolve_policy(paths.directory, policy_file, &turn.mode)?,
+            None => crate::tool_policy::resolve_policy_with_config_dir(
+                paths.directory,
+                Some(&state.config),
+                policy_file,
+                &turn.mode,
+            )?,
         };
         if policy.rules.is_empty() {
             return Ok(None);
@@ -131,7 +136,7 @@ impl ToolRuntime {
             .cloned()
             .collect();
         let mut advertised = policy.advertised_tools();
-        advertised.retain(|tool| tool != tools::READ_FILES && turn.mode.allows(tool));
+        advertised.retain(|tool| turn.mode.allows(tool));
         if turn.local_delegator.is_none() {
             advertised.retain(|tool| tool != tools::DELEGATE);
         }
@@ -474,9 +479,6 @@ impl ToolRuntime {
     }
 
     fn plan(&self, mut prepared: PreparedCall) -> Plan {
-        if prepared.tool == tools::READ_FILES {
-            return Plan::Done(Box::new(denied(&prepared, "tool unavailable")));
-        }
         if let Arguments::Read {
             offset: Some(first),
             slices: None,
@@ -571,6 +573,12 @@ impl ToolRuntime {
             .rule(rule_id)
             .map(|rule| rule.toolchain_env.clone())
             .unwrap_or_default()
+    }
+
+    fn command_sha256(&self, rule_id: &str) -> Option<String> {
+        self.policy
+            .rule(rule_id)
+            .and_then(|rule| rule.command_sha256.clone())
     }
 
     fn granted(&self, prepared: &PreparedCall) -> bool {
@@ -724,6 +732,7 @@ impl ToolRuntime {
             return denied(prepared, "turn cancelled before this call started");
         }
         let toolchain_env = self.toolchain_env(auth.rule_id());
+        let command_sha256 = self.command_sha256(auth.rule_id());
         let started = Instant::now();
         // The turn's deadline bounds every call: nothing starts past it, and a
         // program gets at most the time that remains, so a timeout means what
@@ -761,6 +770,7 @@ impl ToolRuntime {
             &self.workspace,
             &self.catalog,
             &toolchain_env,
+            command_sha256.as_deref(),
             &self.turn.cancel,
             command_update,
         );
@@ -1150,25 +1160,14 @@ fn preview(content: &str, detail: Option<&ToolDetail>) -> String {
 }
 
 fn is_parallel_read_tool(tool: &str) -> bool {
-    match tool {
+    matches!(
+        tool,
         tools::READ_FILE
-        | tools::READ_FILES
-        | tools::READ_PDF
-        | tools::LIST_DIR
-        | tools::FIND_FILES
-        | tools::SEARCH_FILES
-        | tools::SEARCH_CODE
-        | tools::LOOKUP_SYMBOL
-        | tools::PREVIEW_REPLACEMENT
-        | tools::INSPECT_REPO
-        | tools::INSPECT_SOURCE
-        | tools::GIT_INSPECT => true,
-        #[cfg(feature = "tools-signal")]
-        tools::INSPECT_SIGNAL => true,
-        #[cfg(feature = "tools-hdl")]
-        tools::INSPECT_HARDWARE => true,
-        _ => false,
-    }
+            | tools::LIST_DIR
+            | tools::FIND_FILES
+            | tools::SEARCH_FILES
+            | tools::GIT_INSPECT
+    )
 }
 
 fn emit(sender: &Sender<ResponseEvent>, event: ResponseEvent) -> Result<()> {

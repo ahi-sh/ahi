@@ -1,0 +1,20 @@
+version: 1
+name: cargo
+program: cargo
+summary: Rust build, check, test, metadata, and tree toolchain
+introspect: true
+read_only:
+  - check
+  - test
+  - metadata
+  - tree
+ask:
+  - fmt
+  - [clippy, --fix]
+deny:
+  - publish
+  - install
+working_dirs:
+  - .
+toolchain_env:
+  - CARGO_TARGET_DIR

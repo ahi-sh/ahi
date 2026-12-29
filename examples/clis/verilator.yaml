@@ -1,0 +1,12 @@
+version: 1
+name: verilator
+program: verilator
+summary: Verilog/SystemVerilog linter and JSON AST dump
+introspect: true
+read_only:
+  - --lint-only
+  - --json-only
+ask: []
+deny: []
+working_dirs:
+  - .

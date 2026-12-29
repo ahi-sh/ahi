@@ -29,14 +29,10 @@ test:
 check-arch:
     cargo test --locked --test architecture
 
-# verify optional feature combinations and fail-closed schema behavior
+# verify core + standalone CLI builds and schema completeness
 check-features:
-    cargo check --no-default-features --locked
-    cargo check --no-default-features --features tools-signal --locked
-    cargo check --no-default-features --features tools-hdl --locked
-    cargo check --no-default-features --features ip --locked
-    cargo check --no-default-features --features tools-ip --locked
-    cargo test --no-default-features --locked --lib tools::tests::every_builtin_tool_has_explicit_schema_or_feature_fail_closed
+    cargo check --workspace --locked
+    cargo test --locked --lib tools::tests::every_builtin_tool_has_explicit_schema_or_feature_fail_closed
 
 # run mutation testing on the pure ahi-policy crate (requires cargo-mutants)
 mutants *args:
@@ -65,9 +61,9 @@ eval-domain:
     cargo build --locked --bin ahi
     python3 scripts/eval-domain-tools.py --candidate target/debug/ahi
 
-# run deterministic offline eval comparing skill-heavy vs. cli_tools workflows and boundaries
+# run deterministic offline eval comparing skill-heavy vs. cli_tools and loadable cli_packs workflows
 eval-cli-tools:
-    cargo build --locked --bin ahi
+    cargo build --workspace --bins --locked
     python3 scripts/eval-cli-tools.py --candidate target/debug/ahi
 
 # check documentation with rustdoc warnings denied

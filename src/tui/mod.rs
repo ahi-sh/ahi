@@ -53,7 +53,7 @@ pub fn run(
     let actions =
         match actions {
             Some(path) => {
-                crate::agent::check_actions_file(path)?;
+                crate::agent::check_actions_file(path, Some(&state.config))?;
                 Some(path.canonicalize().map_err(|err| {
                     Error::new(format!("cannot resolve {}: {err}", path.display()))
                 })?)

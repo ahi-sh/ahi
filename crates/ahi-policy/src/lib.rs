@@ -32,13 +32,12 @@ pub const RETIRED_FILE_NAME: &str = "ahi.actions.yaml";
 
 /// Builtin tools that change files. They are governed by `action: file_write`
 /// rules, never by `tool_call`, so the filename states the trust boundary.
-pub const WRITE_TOOLS: [&str; 6] = [
+pub const WRITE_TOOLS: [&str; 5] = [
     "edit_file",
     "edit_files",
     "edit_lines",
     "write_file",
     "workspace_checkpoint",
-    "apply_replacement",
 ];
 /// The builtin tool that runs a program. Governed by `action: command`
 /// rules, matched on an argv prefix and a working directory.
@@ -91,6 +90,9 @@ pub struct ToolRule {
     /// Optional operator-authored one-line description for CLI catalog display.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
+    /// Optional 64-hex SHA-256 digest pin for a workspace-relative executable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssh_target: Option<String>,
     /// Skill identity and script selectors for a skill-relative command.

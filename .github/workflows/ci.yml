@@ -48,15 +48,11 @@ jobs:
       - name: Run clippy
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
-      - name: Check optional feature matrix
+      - name: Check workspace and schema completeness
         shell: bash
         run: |
-          cargo check --no-default-features --locked
-          cargo check --no-default-features --features tools-signal --locked
-          cargo check --no-default-features --features tools-hdl --locked
-          cargo check --no-default-features --features ip --locked
-          cargo check --no-default-features --features tools-ip --locked
-          cargo test --no-default-features --locked --lib tools::tests::every_builtin_tool_has_explicit_schema_or_feature_fail_closed
+          cargo check --workspace --locked
+          cargo test --locked --lib tools::tests::every_builtin_tool_has_explicit_schema_or_feature_fail_closed
 
       - name: Run tests
         run: cargo test --workspace --all-features --locked
@@ -74,12 +70,12 @@ jobs:
         run: cargo package --workspace
 
       - name: Build project
-        run: cargo build --release --locked
+        run: cargo build --workspace --bins --release --locked
 
-      - name: Offline domain-tool workflow evals
+      - name: Offline CLI tools and loadable pack workflow evals
         if: runner.os == 'Linux'
         shell: bash
-        run: python3 scripts/eval-domain-tools.py --candidate target/release/ahi
+        run: python3 scripts/eval-cli-tools.py --candidate target/release/ahi
 
       - name: Check documentation links
         if: runner.os == 'Linux'

@@ -1,0 +1,13 @@
+version: 1
+name: ahi-pdf
+program: ahi-pdf
+summary: Inspect, read, and search local PDF datasheets, manuals, and reports by 1-based physical pages
+introspect: true
+read_only:
+  - inspect
+  - read
+  - search
+ask: []
+deny: []
+working_dirs:
+  - .

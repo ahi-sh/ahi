@@ -210,7 +210,7 @@ impl ActionPolicy {
         Verdict::Deny { rule_id: None }
     }
 
-    /// Evaluate a multi-path tool call (such as `read_files` or multi-path
+    /// Evaluate a multi-path tool call (such as `edit_files` or multi-path
     /// `git_inspect`). Every path is evaluated independently and combined with
     /// strict security precedence: any `Deny` dominates `Ask`, which dominates
     /// `Approve`. A batch is approved only when every path is approved.
@@ -258,6 +258,7 @@ mod tests {
             argv: None,
             exact_argv: false,
             summary: None,
+            command_sha256: None,
             ssh_target: None,
             skill_script: None,
             toolchain_env: Vec::new(),
@@ -622,7 +623,7 @@ mod tests {
         let mut ok_src = rule(
             "ok-src",
             ActionKind::ToolCall,
-            &["read_files"],
+            &["git_inspect"],
             Effect::Approve,
             false,
         );
@@ -630,7 +631,7 @@ mod tests {
         let mut ask_docs = rule(
             "ask-docs",
             ActionKind::ToolCall,
-            &["read_files"],
+            &["git_inspect"],
             Effect::Approve,
             true,
         );
@@ -638,7 +639,7 @@ mod tests {
         let mut deny_secret = rule(
             "deny-secret",
             ActionKind::ToolCall,
-            &["read_files"],
+            &["git_inspect"],
             Effect::Deny,
             false,
         );
@@ -651,20 +652,20 @@ mod tests {
         };
 
         assert_eq!(
-            policy.evaluate_paths("read_files", &["src/a.rs", "src/b.rs"], &[]),
+            policy.evaluate_paths("git_inspect", &["src/a.rs", "src/b.rs"], &[]),
             Verdict::Approve {
                 rule_id: "ok-src".into()
             }
         );
         assert_eq!(
-            policy.evaluate_paths("read_files", &["src/a.rs", "docs/spec.md"], &[]),
+            policy.evaluate_paths("git_inspect", &["src/a.rs", "docs/spec.md"], &[]),
             Verdict::Ask {
                 rule_id: "ask-docs".into()
             }
         );
         assert_eq!(
             policy.evaluate_paths(
-                "read_files",
+                "git_inspect",
                 &["src/a.rs", "docs/spec.md", "src/SECRETS/key.pem"],
                 &[]
             ),

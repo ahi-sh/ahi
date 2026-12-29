@@ -1,0 +1,13 @@
+version: 1
+name: rust-analyzer
+program: rust-analyzer
+summary: Rust semantic diagnostics and LSIF symbol indexing
+introspect: true
+read_only:
+  - diagnostics
+  - lsif
+  - symbols
+ask: []
+deny: []
+working_dirs:
+  - .

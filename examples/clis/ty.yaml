@@ -1,0 +1,11 @@
+version: 1
+name: ty
+program: ty
+summary: Fast Python static type checker and diagnostics
+introspect: true
+read_only:
+  - check
+ask: []
+deny: []
+working_dirs:
+  - .

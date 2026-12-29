@@ -113,6 +113,7 @@ fn random_policy(rng: &mut Rng) -> (ExecutionMode, ActionPolicy) {
                     argv: None,
                     exact_argv: false,
                     summary: None,
+                    command_sha256: None,
                     ssh_target: None,
                     skill_script: None,
                     toolchain_env: Vec::new(),
