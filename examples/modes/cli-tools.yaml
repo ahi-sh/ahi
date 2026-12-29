@@ -1,0 +1,48 @@
+# Example: agent-friendly CLIs as tools with low-friction read-only introspection.
+# Unlisted tools, binaries, and subcommands stay denied by default.
+version: 2
+default_mode: cli-dev
+modes:
+  cli-dev:
+    allow:
+      tools:
+        - read_file
+        - list_dir
+        - find_files
+        - search_files
+    cli_tools:
+      # introspect: true (default) approves --help/-h/--version/-V and `<ask-subcommand> --help/-h`
+      # without approving mutating subcommands.
+      - program: cargo
+        read_only:
+          - check
+          - test
+          - metadata
+          - tree
+        ask:
+          - fmt
+          - [clippy, --fix]
+        deny:
+          - publish
+          - install
+        working_dirs:
+          - .
+        toolchain_env:
+          - CARGO_TARGET_DIR
+      - program: git
+        read_only:
+          - status
+          - diff
+          - log
+          - show
+        deny:
+          - push
+          - reset
+          - clean
+    deny:
+      files:
+        - tools:
+            - read_file
+            - search_files
+          paths:
+            - .env

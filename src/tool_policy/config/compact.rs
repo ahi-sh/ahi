@@ -18,7 +18,48 @@ struct Mode {
     allow: Permissions,
     ask: Permissions,
     deny: Permissions,
+    cli_tools: Vec<CliTool>,
     rules: Vec<RawRule>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum SubcommandPrefix {
+    Single(String),
+    Tokens(Vec<String>),
+}
+
+impl SubcommandPrefix {
+    fn into_tokens(self) -> Vec<String> {
+        match self {
+            Self::Single(token) => vec![token],
+            Self::Tokens(tokens) => tokens,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CliTool {
+    program: String,
+    #[serde(default = "default_true")]
+    introspect: bool,
+    #[serde(default)]
+    read_only: Vec<SubcommandPrefix>,
+    #[serde(default)]
+    ask: Vec<SubcommandPrefix>,
+    #[serde(default)]
+    deny: Vec<SubcommandPrefix>,
+    #[serde(default = "workspace_root")]
+    working_dirs: Vec<String>,
+    #[serde(default)]
+    toolchain_env: Vec<String>,
+    #[serde(default)]
+    ssh_target: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -252,6 +293,9 @@ impl Modes {
                     }
                 }
             }
+            for cli in mode.cli_tools {
+                compile_cli_tool(cli, origin, &mut rules)?;
+            }
             let policy = compile_rules(
                 RawPolicy {
                     version: 1,
@@ -279,4 +323,114 @@ impl Modes {
             named,
         })
     }
+}
+
+fn compile_cli_tool(cli: CliTool, origin: &str, rules: &mut Vec<RawRule>) -> Result<()> {
+    if cli.program.is_empty()
+        || cli
+            .program
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(Error::new(format!(
+            "{origin}: cli_tools.program must be a single non-empty token"
+        )));
+    }
+    if cli.working_dirs.is_empty() || cli.working_dirs.iter().any(|dir| dir.trim().is_empty()) {
+        return Err(Error::new(format!(
+            "{origin}: cli_tools.working_dirs requires a nonempty list of directories"
+        )));
+    }
+    if !cli.introspect && cli.read_only.is_empty() && cli.ask.is_empty() && cli.deny.is_empty() {
+        return Err(Error::new(format!(
+            "{origin}: cli_tools entry for `{}` must enable introspect or list read_only, ask, or deny subcommands",
+            cli.program
+        )));
+    }
+
+    let parse_prefixes = |items: Vec<SubcommandPrefix>, field: &str| -> Result<Vec<Vec<String>>> {
+        let mut out = Vec::with_capacity(items.len());
+        for item in items {
+            let tokens = item.into_tokens();
+            if tokens.is_empty()
+                || tokens
+                    .iter()
+                    .any(|token| token.is_empty() || token.contains(char::from(0)))
+            {
+                return Err(Error::new(format!(
+                    "{origin}: cli_tools.{field} for `{}` requires non-empty tokens",
+                    cli.program
+                )));
+            }
+            let mut argv = Vec::with_capacity(tokens.len() + 1);
+            argv.push(cli.program.clone());
+            argv.extend(tokens);
+            out.push(argv);
+        }
+        Ok(out)
+    };
+
+    let read_only = parse_prefixes(cli.read_only, "read_only")?;
+    let ask = parse_prefixes(cli.ask, "ask")?;
+    let deny = parse_prefixes(cli.deny, "deny")?;
+
+    let mut expanded: Vec<(&'static str, Effect, bool, Vec<String>)> = Vec::new();
+    if cli.introspect {
+        for flag in ["--help", "-h", "--version", "-V"] {
+            expanded.push((
+                "cli-introspect",
+                Effect::Approve,
+                false,
+                vec![cli.program.clone(), flag.to_string()],
+            ));
+        }
+        for prefix in &ask {
+            for flag in ["--help", "-h"] {
+                let mut probe = prefix.clone();
+                probe.push(flag.to_string());
+                expanded.push(("cli-introspect", Effect::Approve, false, probe));
+            }
+        }
+    }
+    for prefix in read_only {
+        expanded.push(("cli-read", Effect::Approve, false, prefix));
+    }
+    for prefix in ask {
+        expanded.push(("cli-ask", Effect::Approve, true, prefix));
+    }
+    for prefix in deny {
+        expanded.push(("cli-deny", Effect::Deny, false, prefix));
+    }
+
+    if expanded.len().saturating_mul(cli.working_dirs.len()) > 1024 {
+        return Err(Error::new(format!(
+            "{origin}: cli_tools entry for `{}` exceeds 1024 expanded rules",
+            cli.program
+        )));
+    }
+    let env = if cli.ssh_target.is_some() && cli.toolchain_env.is_empty() {
+        None
+    } else {
+        Some(cli.toolchain_env)
+    };
+    for (label, effect, ask_flag, argv) in expanded {
+        for dir in &cli.working_dirs {
+            let id = format!("{label}-{}", rules.len() + 1);
+            rules.push(RawRule {
+                id,
+                action: "command".into(),
+                matcher: RawMatch {
+                    ssh_target: cli.ssh_target.clone(),
+                    argv: Some(argv.clone()),
+                    path: Some(dir.clone()),
+                    ..Default::default()
+                },
+                effect,
+                ask: ask_flag,
+                sandbox: None,
+                toolchain_env: env.clone(),
+            });
+        }
+    }
+    Ok(())
 }

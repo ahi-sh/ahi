@@ -14,7 +14,7 @@ pub const DEFAULT_EXAMPLE: &str = "read-all";
 /// Shipped policies, in the order `ahi tools examples` prints them. The
 /// deliberately invalid `invalid-version.yaml` stays in `examples/tools` for
 /// the fail-closed walkthrough and is not offered here.
-pub const EXAMPLES: [Example; 11] = [
+pub const EXAMPLES: [Example; 12] = [
     Example {
         name: "read-all",
         text: include_str!("../../examples/tools/read-all.yaml"),
@@ -49,6 +49,11 @@ pub const EXAMPLES: [Example; 11] = [
         name: "commands",
         text: include_str!("../../examples/tools/commands.yaml"),
         summary: "read the whole working directory; cargo check and test run; other cargo asks; publish and install denied",
+    },
+    Example {
+        name: "cli-tools",
+        text: include_str!("../../examples/tools/cli-tools.yaml"),
+        summary: "agent-friendly CLI policy (v2): read workspace; cargo --help/--version/check/test/metadata run; fmt asks; publish/install denied",
     },
     Example {
         name: "delegate",

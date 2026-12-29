@@ -195,7 +195,18 @@ impl ToolRuntime {
             })
             .cloned()
             .collect();
-        let schemas = tools::schemas(&enabled, &skills, &commands, self.turn.mode.host_paths());
+        let cli_summary = if commands.argv {
+            crate::tool_policy::cli_catalog_summary(&self.policy)
+        } else {
+            None
+        };
+        let schemas = tools::schemas(
+            &enabled,
+            &skills,
+            &commands,
+            cli_summary.as_deref(),
+            self.turn.mode.host_paths(),
+        );
         let advertised: Vec<_> = schemas.iter().map(|schema| schema.name).collect();
         let visible_skills: Vec<_> = skills.iter().map(|skill| skill.id()).collect();
         let details = self.policy.capability_details(

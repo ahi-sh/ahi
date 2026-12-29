@@ -1,0 +1,33 @@
+# Agent-friendly CLIs as tools: read workspace files, allow --help/--version
+# and read-only subcommands without prompts, ask before mutating subcommands,
+# and deny destructive or publishing subcommands.
+version: 2
+default_mode: cli-tools
+modes:
+  cli-tools:
+    allow:
+      tools:
+        - read_file
+        - list_dir
+        - find_files
+        - search_files
+    cli_tools:
+      - program: cargo
+        read_only:
+          - check
+          - test
+          - metadata
+        ask:
+          - fmt
+        deny:
+          - publish
+          - install
+        toolchain_env:
+          - CARGO_TARGET_DIR
+    deny:
+      files:
+        - tools:
+            - read_file
+            - search_files
+          paths:
+            - .env

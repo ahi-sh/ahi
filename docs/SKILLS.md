@@ -4,6 +4,29 @@ Skills are bounded instructions and supporting text, not permission grants.
 Chat and `ahi exec` (including `--headless`) use the same local runtime for
 discovery and loading.
 
+## Prefer agent-friendly CLIs over long procedural skills
+
+Keep skills short and focused on **judgment, routing, and human-authorization
+context** (when to reach for a workflow, tradeoffs, and what needs operator
+review). Move procedural flags, input validation, `--dry-run` previews, and
+structured output shaping into self-describing CLIs invoked via `run_command`
+under `tool_policy`:
+
+- Use `cli_tools` in `ahi.modes.yaml` (see
+  [examples/modes/cli-tools.yaml](../examples/modes/cli-tools.yaml)) to approve
+  `--help` / `--version` introspection and read-only subcommands while keeping
+  mutating subcommands behind `ask` and destructive ones behind `deny`.
+- `run_command`'s tool description automatically surfaces a concise,
+  policy-derived catalog of approved local CLIs and their allowed/ask
+  subcommand prefixes, so the model does not need a skill file just to learn
+  which CLIs exist.
+- For deterministic workflows that always start with a specific CLI invocation,
+  pair `cli_tools` with a task `command` in `profiles.json` (`direct`,
+  `single_shot`, or `agent` preloading `--help`).
+- See the [Agent-Friendly CLI Checklist](PACKAGE_AUTHORING_GUIDE.md#agent-friendly-cli-checklist)
+  for the contract (`--help`, `--dry-run`, no-TTY, bounded output, actionable
+  errors).
+
 ## Compare harness changes
 
 Use [hill-climb-harness](../.agents/skills/hill-climb-harness/SKILL.md) to

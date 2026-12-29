@@ -4,15 +4,26 @@ This guide defines **when** to add a new workspace crate or tool to `ahi`, the *
 
 ---
 
-## 1. Decision Rule: Crate vs. Engine+Wrapper Pair vs. Skill
+## 1. Decision Rule: Crate vs. Engine+Wrapper Pair vs. Agent-Friendly CLI vs. Skill
 
-Before creating a crate, classify the workflow using this three-way boundary:
+Before creating a crate or writing a long skill file, classify the workflow using this four-way boundary:
 
 | Pattern | When to Choose | Canonical Example |
 |---|---|---|
 | **Pure `crates/ahi-tools-<domain>` crate** | The domain requires non-trivial parsing, math, or static analysis over workspace artifacts with zero/minimal shared dependencies and zero network/UI/process IO. | `crates/ahi-tools-signal` (`inspect_signal`), `crates/ahi-tools-hdl` (`inspect_hardware`) |
 | **`crates/ahi-<engine>` + `crates/ahi-tools-<engine>` pair** | Humans also need a first-class mutating CLI/CI workflow (`init`, `lock`, `emit -o`) while agents need a strictly read-only, 64 KiB-bounded inspection layer over the same graph/engine. | `crates/ahi-ip` (`ahi ip`) + `crates/ahi-tools-ip` (`inspect_hardware` IP ops) |
-| **Repo skill + `run_command` (no Rust crate)** | The workflow primarily orchestrates external vendor binaries (`verilator`, `vivado`, `pytest`, `cargo`, `tshark`) rather than analyzing their output files. | `.agents/skills/*` |
+| **Agent-friendly CLI + `cli_tools` policy (no Rust crate)** | The workflow is procedural, wraps external binaries (`cargo`, `verilator`, `pytest`, custom ops scripts), or needs deterministic input validation, previews, and structured output without bloating `SKILL.md`. | `examples/modes/cli-tools.yaml`, `run_command` with `ahi.modes.yaml` `cli_tools` |
+| **Thin skill (`SKILL.md`, no crate)** | The workflow needs judgment, routing, repository-specific tradeoffs, or human-authorization reminders that a CLI cannot own. Point to a self-describing CLI instead of duplicating its manual. | `.agents/skills/*` |
+
+### Agent-Friendly CLI Checklist
+
+When packaging a workflow as a CLI invoked through `run_command` (or preloaded via `profiles.json` `command`):
+
+- **Offline, side-effect-free `--help` and `--version`:** Short top-level `--help` listing subcommands; per-subcommand `--help` owning flags and concrete examples. `--help` / `-h` / `--version` / `-V` must short-circuit with zero side effects even when followed by other tokens, because `tool_policy` matches `argv` prefixes.
+- **No TTY assumptions and direct `argv`:** Accept explicit flags and file paths for bulk inputs (`run_command` passes `argv` directly with no shell and `Stdio::null()`). Never hang on interactive prompts when stdin is closed.
+- **Truthful `--dry-run` previews:** Mutating subcommands expose a `--dry-run` preview and explicit targets so `ahi.modes.yaml` can `read_only`-approve read/preview subcommands and `ask`-gate mutations.
+- **Bounded, clean output:** Emit results on `stdout` and diagnostics on `stderr`, omit banners/spinners when piped, and provide `--json` when structured parsing helps (staying naturally within `run_command`'s 32 KiB/stream cap).
+- **Fail-fast actionable errors:** Exit non-zero on missing flags or invalid inputs with a concise corrective invocation on `stderr` rather than relying on defensive checklists in skill prose.
 
 ---
 

@@ -30,6 +30,7 @@ Rule paths and tool confinement are always relative to the directory where
 | `list-only.yaml` | Listing only. The model can see the tree but reads are denied. |
 | `edit-sources.yaml` | Reads anywhere; `edit_file` and `edit_lines` under `src` and `tests` ask first; `write_file` may create files under `tests` without asking; `Cargo.lock` is never written. |
 | `commands.yaml` | Reads anywhere except the root `.env`; `cargo check` and `cargo test` run without a prompt, other `cargo` subcommands ask, `cargo publish` and `cargo install` are denied, any `sh` command run from `scripts` asks. |
+| `cli-tools.yaml` | Version 2 `cli_tools` example: reads anywhere except `.env`; approves `cargo --help`, `--version`, `check`, `test`, and `metadata` without prompts; asks for `cargo fmt` (while still allowing `cargo fmt --help`); denies `cargo publish` and `cargo install`. |
 | `delegate.yaml` | Allows reads, listing and search. Requires approval to start a [local child](../../README.md#local-child-sessions) in the same workspace. |
 | `skills.yaml` | Reads anywhere; the skills `repo/rust-review` and `repo/release` (asks first) may be loaded, `repo/deploy` is denied. A skill is text under `.agents/skills/<name>/SKILL.md` or `~/.agents/skills/<name>/SKILL.md`, advice to the model and never authority; nothing is advertised without an approving rule. |
 | `operator-skills.yaml` | Explicit opt-in: load all current and future valid operator skills and bounded supporting text without prompts. No repo skills or commands. |

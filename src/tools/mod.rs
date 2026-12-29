@@ -496,6 +496,7 @@ pub(super) fn schemas(
     enabled: &[String],
     skills: &[&crate::skills::Skill],
     commands: &crate::tool_policy::CommandCatalog,
+    cli_summary: Option<&str>,
     host_paths: bool,
 ) -> Vec<ToolSchema> {
     let string = |description: &str| json!({"type": "string", "description": description});
@@ -733,6 +734,11 @@ pub(super) fn schemas(
                 if commands.argv || !commands.ssh_targets.is_empty() {
                     description.push_str(" For a direct command, supply argv without a shell.");
                     properties["argv"] = json!({"type":"array", "items":{"type":"string"}, "minItems":1, "description":"Program and arguments, one element each"});
+                }
+                if commands.argv {
+                    if let Some(summary) = cli_summary {
+                        description.push_str(summary);
+                    }
                 }
                 if !commands.ssh_targets.is_empty() {
                     description.push_str(" For SSH, supply a saved target and argv. Path is relative to its checkout. Include diagnostics:{} to report the remote child process outcome.");
@@ -1985,6 +1991,7 @@ mod tests {
                 &enabled.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
                 &[],
                 &Default::default(),
+                None,
                 false,
             )
             .into_iter()
@@ -3274,6 +3281,7 @@ mod tests {
                 &[READ_FILE.to_string(), LIST_DIR.to_string()],
                 &[],
                 &Default::default(),
+                None,
                 host_paths,
             )
             .into_iter()
@@ -4027,6 +4035,7 @@ mod tests {
                 ssh_targets: vec![],
                 scripts: std::collections::BTreeMap::new(),
             },
+            None,
             false,
         );
         for builtin in BuiltinTool::ALL {

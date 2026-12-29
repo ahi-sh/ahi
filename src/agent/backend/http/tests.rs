@@ -3800,3 +3800,55 @@ fn explicit_profile_overrides_the_tui_binding_and_clearing_restores_it() {
     assert!(received[1].contains("Full response.") && !received[1].contains("Short response."));
     assert_eq!(advertised_tools(&explicit), advertised_tools(&automatic));
 }
+
+#[test]
+fn cli_tools_catalog_reaches_run_command_schema_and_enforces_boundaries() {
+    let cli_policy = r#"
+version: 2
+default_mode: cli
+modes:
+  cli:
+    cli_tools:
+      - program: printf
+        read_only: [ok]
+        ask: [mutate]
+        deny: [blocked]
+"#;
+    let (url, server) = server_sequence(vec![
+        calls_stream(&[
+            ("c1", "run_command", json!({"argv": ["printf", "ok"]})),
+            ("c2", "run_command", json!({"argv": ["printf", "blocked"]})),
+            ("c3", "run_command", json!({"argv": ["printf", "unlisted"]})),
+        ]),
+        text_stream("done"),
+    ]);
+    let fixture = ToolFixture::new(&url, cli_policy, json!({"id": "vendor/model"}));
+    let mut backend = fixture.backend();
+    let events = collect(&mut backend, request());
+    let outcomes = results(&events);
+    assert_eq!(outcomes.len(), 3);
+    assert_eq!(outcomes[0].1, 0, "approved read_only CLI runs");
+    assert_eq!(outcomes[1].1, 126, "denied subcommand is blocked");
+    assert_eq!(outcomes[2].1, 126, "unlisted subcommand is blocked");
+
+    let received = server.join().unwrap();
+    let first = request_body(&received[0]);
+    let run_cmd_desc = first["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["function"]["name"] == "run_command")
+        .unwrap()["function"]["description"]
+        .as_str()
+        .unwrap();
+    assert!(
+        run_cmd_desc.contains("Local CLIs from policy"),
+        "{run_cmd_desc}"
+    );
+    assert!(
+        run_cmd_desc.contains("printf [allow: --help, --version, mutate --help, ok; ask: mutate]"),
+        "{run_cmd_desc}"
+    );
+    assert!(!run_cmd_desc.contains("blocked"), "{run_cmd_desc}");
+    assert!(!advertised_tools(&first).contains(&"load_skill".to_string()));
+}
