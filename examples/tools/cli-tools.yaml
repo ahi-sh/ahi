@@ -13,6 +13,7 @@ modes:
         - search_files
     cli_tools:
       - program: cargo
+        summary: Rust build, check, and test toolchain
         read_only:
           - check
           - test

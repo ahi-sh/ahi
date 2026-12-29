@@ -84,6 +84,13 @@ pub struct ToolRule {
     /// token by token, exactly. For `delegate`, the one worker label the rule
     /// names; for `skill`, the one skill name.
     pub argv: Option<Vec<String>>,
+    /// When `true` on a command rule, `argv` matches only the exact token
+    /// sequence rather than any command starting with that prefix.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub exact_argv: bool,
+    /// Optional operator-authored one-line description for CLI catalog display.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssh_target: Option<String>,
     /// Skill identity and script selectors for a skill-relative command.
@@ -109,6 +116,10 @@ pub enum Verdict {
     Approve { rule_id: String },
     Ask { rule_id: String },
     Deny { rule_id: Option<String> },
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// Valid identifier grammar shared across `ahi.hooks.yaml`, `ahi.modes.yaml`,

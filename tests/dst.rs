@@ -111,6 +111,8 @@ fn random_policy(rng: &mut Rng) -> (ExecutionMode, ActionPolicy) {
                     tools: vec![tool.as_str().to_string()],
                     path,
                     argv: None,
+                    exact_argv: false,
+                    summary: None,
                     ssh_target: None,
                     skill_script: None,
                     toolchain_env: Vec::new(),

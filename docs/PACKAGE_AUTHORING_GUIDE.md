@@ -19,7 +19,7 @@ Before creating a crate or writing a long skill file, classify the workflow usin
 
 When packaging a workflow as a CLI invoked through `run_command` (or preloaded via `profiles.json` `command`):
 
-- **Offline, side-effect-free `--help` and `--version`:** Short top-level `--help` listing subcommands; per-subcommand `--help` owning flags and concrete examples. `--help` / `-h` / `--version` / `-V` must short-circuit with zero side effects even when followed by other tokens, because `tool_policy` matches `argv` prefixes.
+- **Offline, side-effect-free `--help` and `--version`:** Short top-level `--help` listing subcommands; per-subcommand `--help` owning flags and concrete examples. `cli_tools` introspection probes (`--help`, `-h`, `--version`, `-V`, and `<ask-subcommand> --help`/`-h`) are enforced with `exact_argv: true` so trailing arguments cannot piggyback on help flags (for example, `mysql -h prod ...` is rejected fail-closed).
 - **No TTY assumptions and direct `argv`:** Accept explicit flags and file paths for bulk inputs (`run_command` passes `argv` directly with no shell and `Stdio::null()`). Never hang on interactive prompts when stdin is closed.
 - **Truthful `--dry-run` previews:** Mutating subcommands expose a `--dry-run` preview and explicit targets so `ahi.modes.yaml` can `read_only`-approve read/preview subcommands and `ask`-gate mutations.
 - **Bounded, clean output:** Emit results on `stdout` and diagnostics on `stderr`, omit banners/spinners when piped, and provide `--json` when structured parsing helps (staying naturally within `run_command`'s 32 KiB/stream cap).

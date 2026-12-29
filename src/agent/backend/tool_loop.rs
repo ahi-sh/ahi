@@ -195,8 +195,8 @@ impl ToolRuntime {
             })
             .cloned()
             .collect();
-        let cli_summary = if commands.argv {
-            crate::tool_policy::cli_catalog_summary(&self.policy)
+        let cli_summary = if commands.argv || !commands.ssh_targets.is_empty() {
+            crate::tool_policy::cli_catalog_summary(&self.policy, &commands)
         } else {
             None
         };

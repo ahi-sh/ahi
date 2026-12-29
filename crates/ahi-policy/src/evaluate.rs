@@ -8,9 +8,13 @@ impl ToolRule {
     }
 
     fn argv_matches(&self, argv: &[String]) -> bool {
-        self.argv
-            .as_deref()
-            .is_none_or(|prefix| argv.len() >= prefix.len() && argv[..prefix.len()] == *prefix)
+        self.argv.as_deref().is_none_or(|prefix| {
+            if self.exact_argv {
+                argv == prefix
+            } else {
+                argv.len() >= prefix.len() && argv[..prefix.len()] == *prefix
+            }
+        })
     }
 
     pub fn selects_skill(&self, selector: &str, skill: &str) -> bool {
@@ -252,6 +256,8 @@ mod tests {
             tools: tools.iter().map(|s| (*s).into()).collect(),
             path: None,
             argv: None,
+            exact_argv: false,
+            summary: None,
             ssh_target: None,
             skill_script: None,
             toolchain_env: Vec::new(),
@@ -407,6 +413,74 @@ mod tests {
         );
         assert_eq!(
             policy.evaluate_ssh("staging", "", &["git".into(), "status".into()]),
+            Verdict::Deny { rule_id: None }
+        );
+    }
+
+    #[test]
+    fn exact_argv_matches_only_the_exact_token_sequence() {
+        let mut help_rule = rule(
+            "mysql-short-help",
+            ActionKind::Command,
+            &[COMMAND_TOOL],
+            Effect::Approve,
+            false,
+        );
+        help_rule.argv = Some(vec!["mysql".into(), "-h".into()]);
+        help_rule.exact_argv = true;
+
+        let mut ssh_help = rule(
+            "ssh-help",
+            ActionKind::SshCommand,
+            &[COMMAND_TOOL],
+            Effect::Approve,
+            false,
+        );
+        ssh_help.ssh_target = Some("prod".into());
+        ssh_help.argv = Some(vec!["opsctl".into(), "--help".into()]);
+        ssh_help.exact_argv = true;
+
+        let policy = ActionPolicy {
+            rules: vec![help_rule, ssh_help],
+            ..Default::default()
+        };
+
+        assert_eq!(
+            policy.evaluate(COMMAND_TOOL, "", &["mysql".into(), "-h".into()]),
+            Verdict::Approve {
+                rule_id: "mysql-short-help".into()
+            }
+        );
+        assert_eq!(
+            policy.evaluate(
+                COMMAND_TOOL,
+                "",
+                &[
+                    "mysql".into(),
+                    "-h".into(),
+                    "prod.db".into(),
+                    "-e".into(),
+                    "DROP TABLE users".into()
+                ]
+            ),
+            Verdict::Deny { rule_id: None }
+        );
+        assert_eq!(
+            policy.evaluate(COMMAND_TOOL, "", &["mysql".into()]),
+            Verdict::Deny { rule_id: None }
+        );
+        assert_eq!(
+            policy.evaluate_ssh("prod", "", &["opsctl".into(), "--help".into()]),
+            Verdict::Approve {
+                rule_id: "ssh-help".into()
+            }
+        );
+        assert_eq!(
+            policy.evaluate_ssh(
+                "prod",
+                "",
+                &["opsctl".into(), "--help".into(), "destroy".into()]
+            ),
             Verdict::Deny { rule_id: None }
         );
     }

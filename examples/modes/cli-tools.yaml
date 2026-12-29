@@ -11,9 +11,11 @@ modes:
         - find_files
         - search_files
     cli_tools:
-      # introspect: true (default) approves --help/-h/--version/-V and `<ask-subcommand> --help/-h`
+      # introspect: true (default) approves exact-argv --help/-h/--version/-V
+      # and `<ask-subcommand> --help/-h` probes (trailing tokens are denied)
       # without approving mutating subcommands.
       - program: cargo
+        summary: Rust build, check, and test toolchain
         read_only:
           - check
           - test
@@ -30,6 +32,7 @@ modes:
         toolchain_env:
           - CARGO_TARGET_DIR
       - program: git
+        summary: Inspect repository status, diffs, and history
         read_only:
           - status
           - diff

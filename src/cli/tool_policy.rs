@@ -212,6 +212,8 @@ pub struct Summary {
     pub advertised: Vec<String>,
     /// Skill names at least one rule could approve, in rule order.
     pub skills: Vec<String>,
+    /// Concise summary of approved local/SSH CLI programs, when narrow rules exist.
+    pub cli_tools: Option<String>,
 }
 
 /// Read `root/ahi.tools.yaml`. `Ok(None)` when it is absent; an error when
@@ -226,6 +228,7 @@ pub fn summary(root: &Path) -> Result<Option<Summary>> {
         deny: 0,
         advertised: policy.advertised_tools(),
         skills: policy.approved_skills(),
+        cli_tools: tool_policy::doctor_cli_summary(&policy),
     };
     for rule in &policy.rules {
         match (rule.effect, rule.ask) {
@@ -260,7 +263,7 @@ fn policy_lines(root: &Path) -> Vec<String> {
             } else {
                 summary.skills.join(", ")
             };
-            vec![
+            let mut lines = vec![
                 format!("tools policy: {}", path.display()),
                 format!(
                     "tool rules: {} approve, {} ask, {} deny",
@@ -268,7 +271,11 @@ fn policy_lines(root: &Path) -> Vec<String> {
                 ),
                 format!("tools advertised: {advertised}"),
                 format!("skills approved: {skills}"),
-            ]
+            ];
+            if let Some(cli_tools) = summary.cli_tools {
+                lines.push(format!("cli tools: {cli_tools}"));
+            }
+            lines
         }
         Ok(None) => vec![
             "tools policy: absent (tools off; `ahi tools init --write` creates a read-only one)"
@@ -538,6 +545,14 @@ mod tests {
         assert_eq!(
             doctor_lines(&dir)[3],
             "skills approved: repo/rust-review, repo/release"
+        );
+        fs::write(dir.join(FILE_NAME), example("cli-tools").unwrap().text).unwrap();
+        let cli_lines = doctor_lines(&dir);
+        assert!(
+            cli_lines
+                .iter()
+                .any(|line| line.starts_with("cli tools: cargo — ")),
+            "{cli_lines:?}"
         );
         fs::write(dir.join(FILE_NAME), example("deny-all").unwrap().text).unwrap();
         assert!(doctor_lines(&dir)[2].ends_with("none (no approve rule)"));
