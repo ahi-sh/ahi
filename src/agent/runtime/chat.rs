@@ -110,10 +110,9 @@ impl ChatSession {
         request: ChatRequest,
         task: Option<String>,
         profile: Option<String>,
-        function: Option<String>,
     ) -> Receiver<ResponseEvent> {
         let (sender, receiver) = mpsc::channel();
-        if let Err(error) = self.start(request, sender.clone(), task, profile, function) {
+        if let Err(error) = self.start(request, sender.clone(), task, profile) {
             let _ = sender.send(ResponseEvent::Failed {
                 kind: error_kind(error.kind),
                 message: error.message,
@@ -128,7 +127,6 @@ impl ChatSession {
         sender: mpsc::Sender<ResponseEvent>,
         task: Option<String>,
         profile: Option<String>,
-        function: Option<String>,
     ) -> RuntimeResult<()> {
         let prompt = request
             .messages
@@ -142,7 +140,6 @@ impl ChatSession {
             &request.selection,
             (crate::agent::Origin::Tui, request.mode.label()),
             task.as_deref(),
-            function.as_deref(),
             profile.as_deref(),
         )
         .map_err(|e| RuntimeError::new("config", e.to_string()))?;
@@ -174,7 +171,6 @@ impl ChatSession {
             reads: resolved.reads.clone(),
             task,
             profile,
-            function,
             resolved: Some(resolved),
             skills,
             prompt,
@@ -200,7 +196,7 @@ impl CompletionBackend for ChatSession {
         self.session.as_deref().filter(|_| self.recorded)
     }
     fn submit(&mut self, request: ChatRequest) -> Receiver<ResponseEvent> {
-        self.submit_selected(request, None, None, None)
+        self.submit_selected(request, None, None)
     }
     fn switch_model(
         &mut self,

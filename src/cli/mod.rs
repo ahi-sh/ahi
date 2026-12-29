@@ -90,12 +90,9 @@ enum Command {
     /// Discover inference profiles.
     #[command(subcommand)]
     Profile(Discovery),
-    /// Discover task labels.
+    /// Discover configured tasks.
     #[command(subcommand)]
     Task(Discovery),
-    /// Discover task functions.
-    #[command(subcommand)]
-    Function(FunctionDiscovery),
     /// Show the installed version. Select a field for scripts.
     Version(VersionArgs),
     /// Control an external Rex or hc terminal host.
@@ -238,11 +235,7 @@ fn profile_label(value: &str) -> Result<String, &'static str> {
 
 #[derive(clap::Args, Default)]
 struct ProfileArgs {
-    /// Choose a function declared by the selected task.
-    #[arg(long, requires="task", value_parser=profile_label)]
-    function: Option<String>,
-
-    /// Select an operator-defined task binding from profiles.json.
+    /// Select a configured task from profiles.json.
     #[arg(long, value_name = "LABEL", value_parser = profile_label)]
     task: Option<String>,
     /// Select a named prompt and sampling profile from profiles.json.
@@ -252,9 +245,9 @@ struct ProfileArgs {
 
 #[derive(clap::Args)]
 struct ExecArgs {
-    /// Gateway and model as gateway/model-id, curated in models.json.
+    /// Gateway and model as gateway/model-id (optional when --task defines a default model or direct execution).
     #[arg(long, value_name = "GATEWAY/MODEL")]
-    model: String,
+    model: Option<String>,
     #[command(flatten)]
     selection: ProfileArgs,
     /// Print effective settings as JSON without starting a turn.
@@ -536,14 +529,8 @@ pub fn run() -> ExitCode {
         ),
         Command::Session { command } => session(&cli, command),
         Command::Gateway(d) | Command::Model(d) | Command::Profile(d) | Command::Task(d) => {
-            discover(&cli, &command, d, None)
+            discover(&cli, &command, d)
         }
-        Command::Function(FunctionDiscovery::List { json, task }) => discover(
-            &cli,
-            &command,
-            &Discovery::List { json: *json },
-            task.as_deref(),
-        ),
         Command::Exec(args) => exec(&cli, args),
         Command::Tools { command } => match command {
             ToolsCommand::Setup => {
@@ -787,7 +774,6 @@ fn tui(
         crate::chat::ProfileChoice::from_args(
             selection.task.as_deref(),
             selection.profile.as_deref(),
-            selection.function.as_deref(),
         ),
     ) {
         Ok(output) => {
@@ -830,23 +816,9 @@ enum Discovery {
     },
 }
 
-#[derive(Subcommand)]
-enum FunctionDiscovery {
-    /// List functions, optionally limited to one task.
-    List {
-        #[arg(long)]
-        json: bool,
-        #[arg(long,value_parser=profile_label)]
-        task: Option<String>,
-    },
-}
-
-fn discover(cli: &Cli, selected: &Command, command: &Discovery, task: Option<&str>) -> ExitCode {
+fn discover(cli: &Cli, selected: &Command, command: &Discovery) -> ExitCode {
     let list = || -> crate::Result<Vec<String>> {
         let state = directories(cli)?;
-        if let Some(label) = task {
-            return crate::agent::backend::task_functions(&state.config, label);
-        }
         match selected {
             Command::Gateway(_) => Ok(crate::harness::load_registry(&state)?
                 .providers
@@ -863,10 +835,7 @@ fn discover(cli: &Cli, selected: &Command, command: &Discovery, task: Option<&st
                 })
                 .collect()),
             Command::Profile(_) => crate::agent::backend::profile_names(&state.config),
-            _ => crate::agent::backend::resource_names(
-                &state.config,
-                matches!(selected, Command::Function(_)),
-            ),
+            _ => crate::agent::backend::task_names(&state.config),
         }
     };
     match list() {
@@ -901,7 +870,6 @@ fn exec(cli: &Cli, args: &ExecArgs) -> ExitCode {
         model: args.model.clone(),
         task: args.selection.task.clone(),
         profile: args.selection.profile.clone(),
-        function: args.selection.function.clone(),
         explain_config: args.explain_config,
         reads: args.reads.clone(),
         prompt: args.prompt.clone(),

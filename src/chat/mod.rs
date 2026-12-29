@@ -906,29 +906,28 @@ impl ChatScreen {
         }
     }
 
-    fn choose_model(&mut self, chosen: &str, backend: &mut dyn ChatBackend) {
+    fn choose_model(&mut self, chosen: &str, backend: &mut dyn ChatBackend) -> bool {
         let next = parse_selection(chosen);
         if next == self.selection {
             self.refresh_thinking_choices();
-            return;
+            return true;
         }
         if let Err(problem) = backend.switch_model(&self.selection, &next, self.thinking.as_str()) {
             self.push_alert(format!("Model switch not confirmed: {problem}"));
-            return;
+            return false;
         }
         let previous = self.thinking;
         self.set_selection(chosen);
         if self.thinking != previous {
             self.save_thinking(backend);
         }
+        true
     }
 
     fn set_selection(&mut self, selection: &str) {
         let selection = parse_selection(selection);
-        if selection != self.selection {
-            if self.profile_choice != ProfileChoice::default() {
-                self.choose_profile(ProfileChoice::default());
-            }
+        let changed = selection != self.selection;
+        if changed {
             self.meters.context_tokens = None;
             self.meters.context_window = None;
             self.push_message(ChatMessage::model_change(
@@ -956,6 +955,12 @@ impl ChatScreen {
         self.selection = selection;
         self.refresh_thinking_choices();
         self.load_thinking_preference();
+        if changed
+            && self.profile_choice != ProfileChoice::default()
+            && self.check_choice(&self.profile_choice).is_err()
+        {
+            self.choose_profile(ProfileChoice::default());
+        }
     }
 
     #[cfg(test)]
@@ -1234,7 +1239,7 @@ impl ChatScreen {
                         .is_some()
                         && (self.settings_menu.navigated
                             || text == "/"
-                            || matches!(text.as_str(), "/profile " | "/task " | "/function ")
+                            || matches!(text.as_str(), "/profile " | "/task ")
                             || matches!(command::parse(&text), ParsedCommand::Unknown { .. })) =>
                 {
                     // Preserve the draft and active turn, just like typed
@@ -1931,7 +1936,15 @@ impl ChatScreen {
     }
 
     fn admit_prompt(&mut self, backend: &dyn CompletionBackend) -> Result<bool> {
-        if let Err(error) = self.check_choice(&self.profile_choice) {
+        self.admit_prompt_with_choice(backend, &self.profile_choice.clone())
+    }
+
+    fn admit_prompt_with_choice(
+        &mut self,
+        backend: &dyn CompletionBackend,
+        choice: &ProfileChoice,
+    ) -> Result<bool> {
+        if let Err(error) = self.check_choice(choice) {
             self.push_alert(format!("{error}. Draft kept."));
             return Ok(false);
         }
@@ -2019,6 +2032,15 @@ impl ChatScreen {
     }
 
     fn send_transcript(&mut self, backend: &mut dyn ChatBackend) {
+        let choice = self.profile_choice.clone();
+        self.send_transcript_with_choice(backend, &choice);
+    }
+
+    fn send_transcript_with_choice(
+        &mut self,
+        backend: &mut dyn ChatBackend,
+        choice: &ProfileChoice,
+    ) {
         self.resend_available = false;
         self.refresh_location();
         self.modes.active = Some(self.modes.selected.clone());
@@ -2041,7 +2063,7 @@ impl ChatScreen {
         };
         self.meters.context_tokens = None;
         self.meters.context_window = None;
-        self.turn = TurnState::start(backend.submit_choice(request, &self.profile_choice));
+        self.turn = TurnState::start(backend.submit_choice(request, choice));
         self.report_status(crate::osc7501::State::Working, "");
     }
 
@@ -2219,17 +2241,6 @@ impl ChatScreen {
                 self.choose_profile(ProfileChoice::default());
                 Ok(ScreenAction::Continue)
             }
-            ParsedCommand::Function(None) => {
-                self.open_functions();
-                Ok(ScreenAction::Continue)
-            }
-            ParsedCommand::Function(Some(name)) => {
-                self.choose_profile(ProfileChoice {
-                    function: (name != "@auto").then_some(name),
-                    ..self.profile_choice.clone()
-                });
-                Ok(ScreenAction::Continue)
-            }
             ParsedCommand::Profile(Some(name)) => {
                 self.choose_profile(ProfileChoice {
                     profile: Some(name),
@@ -2238,11 +2249,22 @@ impl ChatScreen {
                 Ok(ScreenAction::Continue)
             }
             ParsedCommand::Task(Some(task)) => {
-                self.choose_profile(ProfileChoice {
-                    task: Some(task),
+                self.choose_task(task, backend);
+                Ok(ScreenAction::Continue)
+            }
+            ParsedCommand::RunTask { task, prompt } => {
+                let choice = ProfileChoice {
+                    task: Some(task.clone()),
                     profile: self.profile_choice.profile.clone(),
-                    function: None,
-                });
+                };
+                if !self.admit_prompt_with_choice(backend, &choice)? {
+                    self.input = InputEditor::from_text(&format!("/task {task} {prompt}"));
+                    return Ok(ScreenAction::Continue);
+                }
+                self.turn_skills.clear();
+                self.push_message(ChatMessage::new(TranscriptRole::Operator, prompt));
+                self.scroll_from_bottom = 0;
+                self.send_transcript_with_choice(backend, &choice);
                 Ok(ScreenAction::Continue)
             }
             ParsedCommand::ShowThinking => {
@@ -2871,7 +2893,9 @@ fn interact_screen(
                     screen.push_notice(registration.notice.clone());
                     let provider = registration.provider_id.clone();
                     match reopen_picker(PickerView::Catalog, &provider, Some(registration))? {
-                        PickerOutcome::Selected(next) => screen.choose_model(&next, backend),
+                        PickerOutcome::Selected(next) => {
+                            screen.choose_model(&next, backend);
+                        }
                         PickerOutcome::Back => {}
                         PickerOutcome::Exit => return Ok(screen.exit_output(backend)),
                     }
@@ -2885,7 +2909,9 @@ fn interact_screen(
                     _ => PickerView::Models,
                 };
                 match reopen_picker(view, &screen.selection.gateway, None)? {
-                    PickerOutcome::Selected(next) => screen.choose_model(&next, backend),
+                    PickerOutcome::Selected(next) => {
+                        screen.choose_model(&next, backend);
+                    }
                     PickerOutcome::Back => {}
                     PickerOutcome::Exit => return Ok(screen.exit_output(backend)),
                 }
@@ -3641,7 +3667,7 @@ mod tests {
         let config = state.join("profiles.json");
         fs::write(
             &config,
-            r#"{"version":1,"profiles":{"quick":{"model":"Be brief"}}}"#,
+            r#"{"version":2,"profiles":{"quick":{"model":"Be brief"}}}"#,
         )
         .unwrap();
         for command in ["/profile quick", "/profile missing", "/task missing"] {
@@ -3649,21 +3675,28 @@ mod tests {
             screen.submit_input(&mut backend).unwrap();
             assert_eq!(
                 screen.profile_choice,
-                ProfileChoice::from_args(None, Some("quick"), None)
+                ProfileChoice::from_args(None, Some("quick"))
             );
         }
+        // Switching models preserves a still-valid profile/task choice.
+        screen.choose_model("other/model", &mut backend);
+        assert_eq!(
+            screen.profile_choice,
+            ProfileChoice::from_args(None, Some("quick"))
+        );
+        // Once profiles.json disappears, submitting keeps the draft and a model switch resets to @auto.
         fs::remove_file(config).unwrap();
         screen.set_input_text("keep this draft");
         screen.submit_input(&mut backend).unwrap();
         assert_eq!(screen.input_text(), "keep this draft");
         assert!(backend.requests.is_empty());
-        screen.choose_model("other/model", &mut backend);
+        screen.choose_model("openai/gpt-4.1", &mut backend);
         assert_eq!(screen.profile_choice, ProfileChoice::default());
         let _ = fs::remove_dir_all(state);
     }
 
     #[test]
-    fn profile_picker_and_task_switch_only_change_next_turn_selection() {
+    fn profile_picker_task_switch_model_routing_and_one_shot_task_work() {
         use crossterm::event::KeyCode;
         let state = crate::fixture_directory::create_unique_fixture_directory("profile-picker");
         let dirs = Directories::single_root(&state);
@@ -3678,30 +3711,31 @@ mod tests {
             true,
             None,
         );
-        fs::write(state.join("profiles.json"), json!({
-            "version":2, "tasks":{"audit":{"functions":["trace"]}},"functions":{"trace":{"guidance":"Walk the tree."}},
-            "profiles":{"quick":{"model":"Short answers"},"review":{"task":"Review the changes"}},
-            "bindings":[
-
-                {"gateway":"fixture","model":"gpt-5","origin":"tui","task":"other","profile":"quick"}
-            ]
-        }).to_string()).unwrap();
+        fs::write(
+            state.join("profiles.json"),
+            json!({
+                "version": 2,
+                "profiles": {
+                    "quick": {"model": "Short answers"},
+                    "review": {"task": "Review the changes"}
+                },
+                "tasks": {
+                    "audit": {"guidance": "Walk the tree."},
+                    "fast_triage": {"model": "fixture/gpt-4.1", "guidance": "Summarize quickly."}
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
         let mut screen = ChatScreen::load(&dirs, "fixture/gpt-4.1");
         screen.workspace_root = state.clone();
         let mode = screen.modes.selected.clone();
         let thinking = screen.thinking;
         for (command, expected) in [
-            (
-                "/profile",
-                ProfileChoice::from_args(None, Some("review"), None),
-            ),
+            ("/profile", ProfileChoice::from_args(None, Some("review"))),
             (
                 "/task",
-                ProfileChoice::from_args(Some("audit"), Some("review"), None),
-            ),
-            (
-                "/function",
-                ProfileChoice::from_args(Some("audit"), Some("review"), Some("trace")),
+                ProfileChoice::from_args(Some("audit"), Some("review")),
             ),
             ("/profile @auto", ProfileChoice::default()),
         ] {
@@ -3711,16 +3745,10 @@ mod tests {
                 assert_eq!(screen.input_text(), "/profile ");
                 press(&mut screen, &mut backend, KeyCode::Down);
                 press(&mut screen, &mut backend, KeyCode::Enter);
-            } else if command == "/function" {
-                assert_eq!(
-                    screen.settings_menu.profiles,
-                    ["/function trace", "/function @auto"]
-                );
-                press(&mut screen, &mut backend, KeyCode::Enter);
             } else if command == "/task" {
                 assert_eq!(
                     screen.settings_menu.profiles,
-                    ["/task audit", "/task @auto"]
+                    ["/task audit", "/task fast_triage", "/task @auto"]
                 );
                 press(&mut screen, &mut backend, KeyCode::Enter);
             }
@@ -3731,6 +3759,12 @@ mod tests {
             press(&mut screen, &mut backend, KeyCode::Enter);
             poll_until(&mut screen, |s| !s.turn.is_active());
         }
+        // One-shot `/task <name> <prompt>` runs one turn without altering persistent selection.
+        screen.set_input_text("/task fast_triage check this");
+        press(&mut screen, &mut backend, KeyCode::Enter);
+        poll_until(&mut screen, |s| !s.turn.is_active());
+        assert_eq!(screen.profile_choice, ProfileChoice::default());
+
         provider.join().unwrap();
         let stored = session::open_store(&dirs)
             .open(backend.session_id().unwrap())
@@ -3744,13 +3778,44 @@ mod tests {
             })
             .collect();
         assert_eq!(results.len(), 4);
-        assert_eq!(results[2]["requested_function"], "trace");
         assert_eq!(results[0]["requested_profile"], "review");
         assert_eq!(results[1]["requested_task"], "audit");
         assert_eq!(results[1]["requested_profile"], "review");
-        assert!(results[3].get("requested_task").is_none());
+        assert_eq!(results[1]["execution"], "agent");
+        assert!(results[2].get("requested_task").is_none());
+        assert!(results[2].get("requested_profile").is_none());
+        assert_eq!(results[3]["requested_task"], "fast_triage");
         assert!(results[3].get("requested_profile").is_none());
         drop(backend);
+        let _ = fs::remove_dir_all(state);
+    }
+
+    #[test]
+    fn task_with_default_model_switches_active_model_and_keeps_task() {
+        let state = crate::fixture_directory::create_unique_fixture_directory("task-model-switch");
+        let mut screen = screen_in(&state);
+        let mut backend = RecordingBackend {
+            requests: Vec::new(),
+        };
+        fs::write(
+            state.join("profiles.json"),
+            json!({
+                "version": 2,
+                "tasks": {
+                    "triage": {"model": "lab/fast-model", "guidance": "Be brief."}
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        screen.set_input_text("/task triage");
+        screen.submit_input(&mut backend).unwrap();
+        assert_eq!(screen.selection.gateway, "lab");
+        assert_eq!(screen.selection.model, "fast-model");
+        assert_eq!(
+            screen.profile_choice,
+            ProfileChoice::from_args(Some("triage"), None)
+        );
         let _ = fs::remove_dir_all(state);
     }
 

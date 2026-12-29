@@ -82,11 +82,10 @@ pub enum Format {
 /// What the command line said.
 #[derive(Debug, Clone)]
 pub struct Options {
-    /// `gateway/model`.
-    pub model: String,
+    /// `gateway/model`, optional when `--task` defines a default model or direct execution.
+    pub model: Option<String>,
     pub task: Option<String>,
     pub profile: Option<String>,
-    pub function: Option<String>,
     pub explain_config: bool,
     pub reads: Vec<String>,
     pub prompt: Option<String>,
@@ -151,12 +150,31 @@ fn execute(state: &Directories, options: &Options) -> Outcome<Exit> {
             "--profile requires 1 to 64 ASCII letters, digits, dots, underscores or hyphens",
         ));
     }
-    let selection = crate::agent::backend::parse_selection(&options.model);
+    let (model_id, model_source) = match (&options.model, options.task.as_deref()) {
+        (Some(model), _) => (model.clone(), "command_line"),
+        (None, Some(task)) => {
+            let target = crate::agent::backend::task_target(&state.config, task)
+                .map_err(|e| (Exit::Config, e.to_string()))?;
+            if let Some(model) = target.model {
+                (model, "task")
+            } else if target.execution == crate::agent::backend::ExecutionKind::Direct {
+                ("local/direct".to_string(), "direct")
+            } else {
+                return Err(usage(
+                    "--model is required unless --task specifies a default model or direct execution",
+                ));
+            }
+        }
+        (None, None) => return Err(usage("--model takes gateway/model-id")),
+    };
+    let selection = crate::agent::backend::parse_selection(&model_id);
+    if selection.gateway.is_empty() || selection.model.is_empty() {
+        return Err(usage("--model takes gateway/model-id"));
+    }
     let resolved = crate::agent::backend::exec_profile(
         &state.config,
         &selection,
         options.task.as_deref(),
-        options.function.as_deref(),
         options.profile.as_deref(),
     )
     .map_err(|e| (Exit::Config, e.to_string()))?;
@@ -191,9 +209,6 @@ fn execute(state: &Directories, options: &Options) -> Outcome<Exit> {
         })
     {
         return Err(usage("--read accepts up to 16 workspace-relative paths of 1 to 4096 bytes without parent traversal"));
-    }
-    if selection.gateway.is_empty() || selection.model.is_empty() {
-        return Err(usage("--model takes gateway/model-id"));
     }
     if options.skills.len() > crate::skills::MAX_SKILLS {
         return Err(usage("too many explicit --skill requests"));
@@ -281,8 +296,11 @@ fn execute(state: &Directories, options: &Options) -> Outcome<Exit> {
     } else {
         options.thinking.clone()
     };
+    let direct = resolved.execution == crate::agent::backend::ExecutionKind::Direct;
     if options.check || options.explain_config {
-        let effort =
+        let effort = if direct {
+            None
+        } else {
             crate::harness::completion_connection(state, &selection.gateway, &selection.model)
                 .and_then(|connection| {
                     crate::agent::backend::check_sampling(
@@ -306,36 +324,37 @@ fn execute(state: &Directories, options: &Options) -> Outcome<Exit> {
                         },
                         err.to_string(),
                     )
-                })?;
+                })?
+        };
         if options.explain_config {
             let mut sampling = serde_json::json!(resolved.sampling);
             if let Some(map) = sampling.as_object_mut() {
                 map.remove("thinking_budget");
             }
             let explanation = serde_json::json!({
-                "model":options.model,
-                "profile":resolved.chosen,
-                "task":options.task,
-                "function":options.function,
+                "model": model_id,
+                "model_source": model_source,
+                "profile": resolved.chosen,
+                "profile_explicit": options.profile.is_some(),
+                "task": options.task,
+                "execution": resolved.execution,
                 "thinking": thinking,
-                "thinking_source":thinking_source,
-                "chat_reasoning_effort":effort,
-                "direct":resolved.direct.is_some(),
-                "profile_explicit":options.profile.is_some(),
-                "thinking_budget":resolved.thinking_budget,
-                "sampling":sampling,
-                "matched_optimizations":resolved.matched,
-                "reads":options.reads,
-                "skills":options.skills,
-                "script":resolved.script.as_ref().and_then(|argv|argv.first()),
+                "thinking_source": thinking_source,
+                "chat_reasoning_effort": effort,
+                "thinking_budget": resolved.thinking_budget,
+                "sampling": sampling,
+                "matched_overrides": resolved.matched,
+                "reads": options.reads,
+                "skills": options.skills,
+                "command": resolved.command.as_ref().and_then(|c| c.argv.first()),
             });
             println!("{explanation}");
             return Ok(Exit::Ok);
         }
-        eprintln!("ok: {} resolves and the files are in place", options.model);
+        eprintln!("ok: {} resolves and the files are in place", model_id);
         return Ok(Exit::Ok);
     }
-    let prompt = read_prompt(options)?;
+    let prompt = read_prompt(options, direct)?;
     let digest = crate::session::sha256_hex(prompt.as_bytes());
     if let Some(given) = &options.prompt_sha256 {
         if !given.eq_ignore_ascii_case(&digest) {
@@ -352,7 +371,6 @@ fn execute(state: &Directories, options: &Options) -> Outcome<Exit> {
         mode: Default::default(),
         task: options.task.clone(),
         profile: options.profile.clone(),
-        function: options.function.clone(),
         resolved: Some(resolved),
         reads: options.reads.clone(),
         skills: options.skills.clone(),
@@ -542,8 +560,9 @@ fn ask_terminal(tool: &str, target: &str, detail: &str) -> bool {
 }
 
 /// The prompt from exactly one source: `-p`, `--prompt-file`, or stdin when
-/// it is not a terminal.
-fn read_prompt(options: &Options) -> Outcome<String> {
+/// it is not a terminal. Direct tasks may omit the prompt outside `--headless`.
+fn read_prompt(options: &Options, direct: bool) -> Outcome<String> {
+    let default_direct = || format!("task:{}", options.task.as_deref().unwrap_or("direct"));
     let text = match (&options.prompt, &options.prompt_file) {
         (Some(_), Some(_)) => return Err(usage("give -p or --prompt-file, not both")),
         (Some(text), None) => text.clone(),
@@ -565,7 +584,15 @@ fn read_prompt(options: &Options) -> Outcome<String> {
                 .map_err(|_| usage(format!("{} is not UTF-8 text", path.display())))?
         }
         (None, None) => {
-            if options.headless || std::io::stdin().is_terminal() {
+            if options.headless {
+                return Err(usage(
+                    "no prompt: give -p <text>, --prompt-file <path>, or pipe text on stdin",
+                ));
+            }
+            if std::io::stdin().is_terminal() {
+                if direct {
+                    return Ok(default_direct());
+                }
                 return Err(usage(
                     "no prompt: give -p <text>, --prompt-file <path>, or pipe text on stdin",
                 ));
@@ -581,7 +608,11 @@ fn read_prompt(options: &Options) -> Outcome<String> {
                     "stdin is larger than the {MAX_PROMPT_BYTES} byte prompt cap"
                 )));
             }
-            String::from_utf8(bytes).map_err(|_| usage("stdin is not UTF-8 text"))?
+            let text = String::from_utf8(bytes).map_err(|_| usage("stdin is not UTF-8 text"))?;
+            if direct && text.trim().is_empty() {
+                return Ok(default_direct());
+            }
+            text
         }
     };
     if text.trim().is_empty() {

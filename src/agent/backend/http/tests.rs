@@ -3725,12 +3725,12 @@ fn profile_layers_and_sampling_reach_every_tool_round_without_changing_policy() 
     let fixture = ToolFixture::new(&url, APPROVE_READS, json!({"id":"vendor/model"}));
     let path = fixture.state.join("profiles.json");
     fs::write(&path,json!({
-        "version":1,
+        "version":2,
         "profiles":{"review":{
             "harness":"Batch lookups.", "model":"Check calculations.", "task":"Read secret.",
             "sampling":{"temperature":0.7, "top_p":0.95, "top_k":20}
         }},
-        "bindings":[{"gateway":"local","model":"vendor/model","origin":"tui","profile":"review"}]
+        "overrides":[{"gateway":"local","model":"vendor/model","origin":"tui","profile":"review"}]
     }).to_string()).unwrap();
     fs::write(fixture.workspace.join("AGENTS.md"), "Repository marker").unwrap();
     let mut backend = fixture.backend();
@@ -3775,12 +3775,12 @@ fn explicit_profile_overrides_the_tui_binding_and_clearing_restores_it() {
     let (url, server) = server_sequence(vec![text_stream("one"), text_stream("two")]);
     let fixture = ToolFixture::new(&url, APPROVE_READS, json!({"id":"vendor/model"}));
     let profiles = json!({
-        "version": 1,
+        "version": 2,
         "profiles": {
             "fast": {"model":"Short response.", "sampling":{"temperature":0.0}},
             "usual": {"model":"Full response."}
         },
-        "bindings":[{"gateway":"local","model":"vendor/model","origin":"tui","profile":"usual"}]
+        "overrides":[{"gateway":"local","model":"vendor/model","origin":"tui","profile":"usual"}]
     });
     fs::write(fixture.state.join("profiles.json"), profiles.to_string()).unwrap();
     let mut backend = fixture.backend();

@@ -21,7 +21,10 @@ pub(crate) enum ParsedCommand {
     Select,
     Profile(Option<String>),
     Task(Option<String>),
-    Function(Option<String>),
+    RunTask {
+        task: String,
+        prompt: String,
+    },
     ShowThinking,
     SetThinking(ThinkingLevel),
     UnknownThinkingLevel {
@@ -61,10 +64,20 @@ pub(crate) fn parse(text: &str) -> ParsedCommand {
     match (name, rest.as_slice()) {
         ("/profile", []) => ParsedCommand::Profile(None),
         ("/profile", [name]) => ParsedCommand::Profile(Some((*name).into())),
-        ("/function", []) => ParsedCommand::Function(None),
-        ("/function", [name]) => ParsedCommand::Function(Some((*name).into())),
         ("/task", []) => ParsedCommand::Task(None),
         ("/task", [name]) => ParsedCommand::Task(Some((*name).into())),
+        ("/task", [name, ..]) if *name != "@auto" => {
+            let after_cmd = text.trim().strip_prefix("/task").unwrap_or("").trim_start();
+            let prompt = after_cmd
+                .strip_prefix(name)
+                .unwrap_or("")
+                .trim_start()
+                .to_string();
+            ParsedCommand::RunTask {
+                task: (*name).into(),
+                prompt,
+            }
+        }
         ("/mode", []) => ParsedCommand::Mode,
         ("/mode", ["revoke"]) => ParsedCommand::RevokeTrust,
         ("/clear", []) => ParsedCommand::Clear,

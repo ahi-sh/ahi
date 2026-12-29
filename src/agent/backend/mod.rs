@@ -23,8 +23,8 @@ pub(crate) use ahi_agent::{
 };
 pub(crate) use http::HttpBackend;
 pub(crate) use profile::{
-    check_sampling, exec_profile, profile_names, resource_names, selected_profile, task_functions,
-    tui_tasks, valid_task, Profile,
+    check_sampling, exec_profile, profile_names, selected_profile, task_names, task_target,
+    valid_task, ExecutionKind, Profile,
 };
 #[allow(unused_imports)]
 pub(crate) use tool_loop::PREVIEW_LINES;

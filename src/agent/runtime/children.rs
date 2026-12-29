@@ -324,7 +324,6 @@ impl delegate::LocalDelegator for ChildLauncher {
             reads: Vec::new(),
             task: None,
             profile: None,
-            function: None,
             resolved: None,
             skills: Vec::new(),
             run_id: Some(child_run.clone()),

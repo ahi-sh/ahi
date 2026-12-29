@@ -4,32 +4,27 @@ use super::*;
 pub(crate) struct ProfileChoice {
     pub(super) task: Option<String>,
     pub(super) profile: Option<String>,
-    pub(crate) function: Option<String>,
 }
 
 impl ProfileChoice {
-    pub(crate) fn from_args(
-        task: Option<&str>,
-        profile: Option<&str>,
-        function: Option<&str>,
-    ) -> Self {
+    pub(crate) fn from_args(task: Option<&str>, profile: Option<&str>) -> Self {
         Self {
             task: task.map(str::to_owned),
             profile: profile.map(str::to_owned),
-            function: function.map(str::to_owned),
         }
     }
+
+    pub(crate) fn task_name(&self) -> Option<&str> {
+        self.task.as_deref()
+    }
+
     pub(super) fn label(&self) -> String {
-        let parts = [
-            ("profile", &self.profile),
-            ("task", &self.task),
-            ("function", &self.function),
-        ]
-        .into_iter()
-        .filter_map(|(label, name)| name.as_ref().map(|s| format!("{label} {s}")))
-        .collect::<Vec<_>>();
+        let parts = [("profile", &self.profile), ("task", &self.task)]
+            .into_iter()
+            .filter_map(|(label, name)| name.as_ref().map(|s| format!("{label} {s}")))
+            .collect::<Vec<_>>();
         if parts.is_empty() {
-            "automatic bindings".into()
+            "automatic overrides".into()
         } else {
             parts.join(", ")
         }
@@ -50,26 +45,28 @@ impl ChatBackend for ChatSession {
         request: ChatRequest,
         choice: &ProfileChoice,
     ) -> Receiver<ResponseEvent> {
-        self.submit_selected(
-            request,
-            choice.task.clone(),
-            choice.profile.clone(),
-            choice.function.clone(),
-        )
+        self.submit_selected(request, choice.task.clone(), choice.profile.clone())
     }
 }
 
 impl ChatScreen {
     pub(super) fn check_choice(&self, choice: &ProfileChoice) -> Result<()> {
+        self.check_choice_for(&self.selection, choice)
+    }
+
+    pub(super) fn check_choice_for(
+        &self,
+        selection: &Selection,
+        choice: &ProfileChoice,
+    ) -> Result<()> {
         if *choice == ProfileChoice::default() {
             return Ok(());
         }
         backend::selected_profile(
             &self.state_dir.config,
-            &self.selection,
+            selection,
             (crate::agent::Origin::Tui, self.modes.selected.label()),
             choice.task.as_deref(),
-            choice.function.as_deref(),
             choice.profile.as_deref(),
         )
         .map(|_| ())
@@ -84,31 +81,45 @@ impl ChatScreen {
         self.profile_choice = choice;
     }
 
+    pub(super) fn choose_task(&mut self, task: String, backend: &mut dyn ChatBackend) {
+        let target = match backend::task_target(&self.state_dir.config, &task) {
+            Ok(target) => target,
+            Err(error) => {
+                self.push_alert(error.to_string());
+                return;
+            }
+        };
+        let choice = ProfileChoice {
+            task: Some(task),
+            profile: self.profile_choice.profile.clone(),
+        };
+        let target_selection = target
+            .model
+            .as_deref()
+            .map(parse_selection)
+            .unwrap_or_else(|| self.selection.clone());
+        if let Err(error) = self.check_choice_for(&target_selection, &choice) {
+            self.push_alert(error.to_string());
+            return;
+        }
+        if let Some(model) = target.model.as_deref() {
+            if !self.choose_model(model, backend) {
+                return;
+            }
+        }
+        self.push_notice(format!("Next turns use {}", choice.label()));
+        self.profile_choice = choice;
+    }
+
     pub(super) fn open_profiles(&mut self, task: bool) {
         let (command, result) = if task {
-            (
-                "/task",
-                backend::tui_tasks(
-                    &self.state_dir.config,
-                    &self.selection,
-                    self.modes.selected.label(),
-                ),
-            )
+            ("/task", backend::task_names(&self.state_dir.config))
         } else {
             ("/profile", backend::profile_names(&self.state_dir.config))
         };
         self.open_selection(command, result);
     }
-    pub(super) fn open_functions(&mut self) {
-        let Some(task) = &self.profile_choice.task else {
-            self.push_notice("Choose a task first with /task".into());
-            return;
-        };
-        self.open_selection(
-            "/function",
-            backend::task_functions(&self.state_dir.config, task),
-        );
-    }
+
     fn open_selection(&mut self, command: &str, result: Result<Vec<String>>) {
         let names = match result {
             Ok(names) => names,
@@ -118,7 +129,9 @@ impl ChatScreen {
             }
         };
         if names.is_empty() {
-            self.push_notice(format!("No choices for {command} in profiles.json. Use {command} @auto to restore automatic bindings."));
+            self.push_notice(format!(
+                "No choices for {command} in profiles.json. Use {command} @auto to restore automatic overrides."
+            ));
             return;
         }
         self.settings_menu.profiles = names

@@ -11,7 +11,6 @@ pub(crate) struct TurnRequest {
     pub(crate) reads: Vec<String>,
     pub(crate) task: Option<String>,
     pub(crate) profile: Option<String>,
-    pub(crate) function: Option<String>,
     pub(crate) resolved: Option<crate::agent::backend::Profile>,
     pub(crate) skills: Vec<String>,
     /// Caller-chosen; generated when absent. Idempotent per session.
@@ -90,7 +89,6 @@ impl TurnRequest {
             "reads": self.reads,
             "task": self.task,
             "profile": self.profile,
-            "function": self.function,
             "skills": self.skills,
             "gateway": settings.gateway,
             "model": settings.model,
@@ -126,9 +124,6 @@ impl TurnRequest {
         }
         if recorded["task"] != json!(self.task) {
             return Err(conflict("a different task label"));
-        }
-        if recorded["function"] != json!(self.function) {
-            return Err(conflict("a different function"));
         }
         if recorded["profile"] != json!(self.profile) {
             return Err(conflict("a different profile"));
@@ -288,12 +283,6 @@ impl Runtime {
                         format!("run_id {run_id} was already used with a different task label"),
                     ));
                 }
-                if found["requested_function"] != json!(request.function) {
-                    return Err(RuntimeError::new(
-                        "conflict",
-                        format!("run_id {run_id} was already used with a different function"),
-                    ));
-                }
                 if found["requested_profile"] != json!(request.profile) {
                     return Err(RuntimeError::new(
                         "conflict",
@@ -367,25 +356,31 @@ impl Runtime {
             })?,
             None => ThinkingLevel::parse(&settings.thinking).unwrap_or(ThinkingLevel::Default),
         };
-        // The connection is resolved again inside the engine; resolving it
-        // here first turns a bad model or credential into a refusal instead
-        // of a failed turn, so nothing is written for it.
-        crate::harness::completion_connection(
-            &self.inner.state,
-            &settings.gateway,
-            &settings.model,
-        )
-        .and_then(|connection| connection.check_thinking(thinking.as_str()))
-        .map_err(|err| {
-            RuntimeError::new(
-                if err.kind() == ErrorKind::Auth {
-                    "auth"
-                } else {
-                    "config"
-                },
-                err.to_string(),
+        // Direct tasks execute locally without contacting a model provider.
+        // For inference turns, resolve the connection here so a bad model or
+        // credential becomes a clean refusal before anything is recorded.
+        let direct = request
+            .resolved
+            .as_ref()
+            .is_some_and(|p| p.execution == crate::agent::backend::ExecutionKind::Direct);
+        if !direct {
+            crate::harness::completion_connection(
+                &self.inner.state,
+                &settings.gateway,
+                &settings.model,
             )
-        })?;
+            .and_then(|connection| connection.check_thinking(thinking.as_str()))
+            .map_err(|err| {
+                RuntimeError::new(
+                    if err.kind() == ErrorKind::Auth {
+                        "auth"
+                    } else {
+                        "config"
+                    },
+                    err.to_string(),
+                )
+            })?;
+        }
         let run_id = request
             .run_id
             .clone()
