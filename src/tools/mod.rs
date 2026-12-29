@@ -28,6 +28,7 @@ mod find_files;
 mod helpers;
 mod list_dir;
 mod load_skill;
+mod projected;
 
 pub(crate) use load_skill::SkillReport;
 pub(crate) mod read_file;
@@ -169,6 +170,9 @@ pub(super) enum Arguments {
         timeout_secs: u64,
         diagnostics: Option<diagnostics::Request>,
         structured_output: bool,
+        protocol_envelope: bool,
+        projected_read_paths: Vec<String>,
+        projected_write_paths: Vec<String>,
     },
     SkillCommand {
         // Scoped ID, relative script path, then arguments.
@@ -390,14 +394,21 @@ impl PreparedCall {
     }
 }
 
-/// One builtin's schema, independent of any wire protocol. Each protocol
-/// serializes this into its own `tools` shape.
+/// One builtin or projected CLI tool's schema, independent of any wire
+/// protocol. Each protocol serializes this into its own `tools` shape.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ToolSchema {
-    pub(crate) name: &'static str,
+    pub(crate) name: std::borrow::Cow<'static, str>,
     pub(crate) description: std::borrow::Cow<'static, str>,
     /// A JSON Schema object for the arguments.
     pub(crate) parameters: Value,
+}
+
+/// Schemas for projected Tier 2 CLI tools enabled in the active mode.
+pub(super) fn projected_schemas(
+    projected: &[crate::tool_policy::ProjectedCliTool],
+) -> Vec<ToolSchema> {
+    projected.iter().map(projected::schema).collect()
 }
 
 /// Schemas for the enabled builtins, in builtin order. `skills` are the
@@ -436,7 +447,7 @@ pub(super) fn schemas(
             BuiltinTool::GitInspect => git_inspect::schema(),
             BuiltinTool::PlanScratch => plan_scratch::schema(),
             BuiltinTool::LoadSkill => ToolSchema {
-                name: LOAD_SKILL,
+                name: LOAD_SKILL.into(),
                 description: skill_description(skills).into(),
                 parameters: json!({
                     "type": "object",
@@ -449,7 +460,7 @@ pub(super) fn schemas(
                 }),
             },
             BuiltinTool::ReadFile => ToolSchema {
-                name: READ_FILE,
+                name: READ_FILE.into(),
                 description: format!("Read numbered UTF-8 lines {inside}. Batch independent files in one response. Output cap 64 KiB.").into(),
                 parameters: json!({
                     "type": "object",
@@ -478,7 +489,7 @@ pub(super) fn schemas(
                 }),
             },
             BuiltinTool::ListDir => ToolSchema {
-                name: LIST_DIR,
+                name: LIST_DIR.into(),
                 description: format!("List up to 500 entries {inside}. Directories end in '/', symlinks in '@'.").into(),
                 parameters: json!({
                     "type": "object",
@@ -491,7 +502,7 @@ pub(super) fn schemas(
                 }),
             },
             BuiltinTool::FindFiles => ToolSchema {
-                name: FIND_FILES,
+                name: FIND_FILES.into(),
                 description: "Sorted file matches. '*.rs' matches names at any depth, 'src/**/*.rs' matches relative paths. Honors .gitignore, skips symlinks.".into(),
                 parameters: json!({
                     "type": "object",
@@ -505,7 +516,7 @@ pub(super) fn schemas(
                 }),
             },
             BuiltinTool::SearchFiles => ToolSchema {
-                name: SEARCH_FILES,
+                name: SEARCH_FILES.into(),
                 description: "Search text files respecting .gitignore. Sorted path:line:text matches, path:line-text context, -- between groups. Ambiguous paths are JSON-quoted. Output cap 64 KiB.".into(),
                 parameters: json!({
                     "type": "object",
@@ -524,7 +535,7 @@ pub(super) fn schemas(
                 }),
             },
             BuiltinTool::EditFile => ToolSchema {
-                name: EDIT_FILE,
+                name: EDIT_FILE.into(),
                 description: format!("Replace text in a UTF-8 file {inside}. old must occur exactly once (include enough surrounding lines to make it unique) unless replace_all is true. Exact match: no whitespace normalization. Reports the occurrence count when old is absent or ambiguous without changing the file.").into(),
                 parameters: json!({
                     "type": "object",
@@ -541,7 +552,7 @@ pub(super) fn schemas(
             BuiltinTool::EditFiles => edit_files::schema(host_paths),
             BuiltinTool::WorkspaceCheckpoint => checkpoint::schema(),
             BuiltinTool::EditLines => ToolSchema {
-                name: EDIT_LINES,
+                name: EDIT_LINES.into(),
                 description: format!("Replace whole lines of a UTF-8 file {inside} by 1-based line number in one atomic edit of 1 to 64 non-overlapping hunks. Each hunk replaces lines start_line through end_line (inclusive; end_line defaults to start_line) with new, whose lines may be fewer, more, or none (an empty new deletes the range). To insert, replace a neighbouring line with itself plus the new lines. Line numbers address the file as it is now, so take them from a fresh result and do not reuse numbers after another edit. Returns counts and old and new line ranges. A deletion's empty new range is anchored at the preceding line. Existing line endings and the file's final newline state are preserved.").into(),
                 parameters: json!({
                     "type": "object",
@@ -569,7 +580,7 @@ pub(super) fn schemas(
                 }),
             },
             BuiltinTool::WriteFile => ToolSchema {
-                name: WRITE_FILE,
+                name: WRITE_FILE.into(),
                 description: format!("Create a UTF-8 file {inside} with the given content. Fails if the file exists unless overwrite is true; with overwrite the file must already exist. Parent directories must exist. Prefer edit_file for changes to an existing file.").into(),
                 parameters: json!({
                     "type": "object",
@@ -583,7 +594,7 @@ pub(super) fn schemas(
                 }),
             },
             BuiltinTool::Delegate => ToolSchema {
-                name: DELEGATE,
+                name: DELEGATE.into(),
                 description: "Run an unattended child in the current workspace and wait for its answer, status and effects. The child cannot delegate. Calls that need a human are denied. Set local_profile to workspace. Pass the returned session ID as task to continue that child.".into(),
                 parameters: json!({
                     "type": "object",
@@ -630,7 +641,7 @@ pub(super) fn schemas(
                     }
                 }
                 ToolSchema {
-                    name: RUN_COMMAND,
+                    name: RUN_COMMAND.into(),
                     description: description.into(),
                     parameters: {
                         let mut schema = json!({"type":"object","properties":properties,"additionalProperties":false});
@@ -735,6 +746,21 @@ pub(super) fn prepare_scoped(
     host_paths: bool,
 ) -> Result<PreparedCall, &'static str> {
     prepare_with_targets(call, host_paths, &ssh_target::Targets::new())
+}
+
+pub(super) fn prepare_with_projected(
+    call: &ToolCall,
+    host_paths: bool,
+    targets: &ssh_target::Targets,
+    projected: &[crate::tool_policy::ProjectedCliTool],
+) -> Result<PreparedCall, &'static str> {
+    if BuiltinTool::parse(&call.name).is_some() {
+        prepare_with_targets(call, host_paths, targets)
+    } else if let Some(tool) = projected.iter().find(|t| t.spec.name == call.name) {
+        projected::prepare(call, tool, targets)
+    } else {
+        Err("unknown tool")
+    }
 }
 
 pub(super) fn prepare_with_targets(
@@ -974,6 +1000,9 @@ pub(super) fn prepare_with_targets(
                     timeout_secs,
                     diagnostics,
                     structured_output,
+                    protocol_envelope: false,
+                    projected_read_paths: Vec::new(),
+                    projected_write_paths: Vec::new(),
                 }
             }
         }
@@ -1250,8 +1279,14 @@ pub(super) fn execute(
             diagnostics,
             structured_output,
         } => {
+            let protocol_envelope = match &call.arguments {
+                Arguments::Command {
+                    protocol_envelope, ..
+                } => *protocol_envelope,
+                _ => false,
+            };
             let ssh = call.ssh();
-            let (content, report, output) =
+            let (content, report, mut output) =
                 if let (Some(destination), Some(request)) = (ssh, diagnostics) {
                     remote_diagnostics::run(
                         call,
@@ -1306,6 +1341,7 @@ pub(super) fn execute(
                         &cwd,
                         *timeout_secs,
                         toolchain_env,
+                        protocol_envelope && ssh.is_none(),
                         diagnostics
                             .as_ref()
                             .map(|request| (request, workspace.cache.as_path())),
@@ -1328,6 +1364,15 @@ pub(super) fn execute(
                     &output.stdout,
                     &output.stderr,
                 )
+            } else if protocol_envelope && report.exit_code == Some(0) && !output.stdout_cut {
+                if let Some((model_content, display_stdout)) =
+                    projected::parse_envelope_v1(&output.stdout)
+                {
+                    output.stdout = display_stdout;
+                    model_content
+                } else {
+                    content
+                }
             } else {
                 content
             };
@@ -3157,6 +3202,9 @@ mod tests {
                 timeout_secs: run_command::MAX_TIMEOUT_SECS,
                 diagnostics: None,
                 structured_output: false,
+                protocol_envelope: false,
+                projected_read_paths: Vec::new(),
+                projected_write_paths: Vec::new(),
             },
             "timeout is clamped"
         );
@@ -3223,6 +3271,9 @@ mod tests {
                         timeout_secs: timeout,
                         diagnostics: None,
                         structured_output: false,
+                        protocol_envelope: false,
+                        projected_read_paths: Vec::new(),
+                        projected_write_paths: Vec::new(),
                     },
                 },
                 &workspace,
@@ -3303,6 +3354,9 @@ mod tests {
                     timeout_secs: 60,
                     diagnostics: None,
                     structured_output: false,
+                    protocol_envelope: false,
+                    projected_read_paths: Vec::new(),
+                    projected_write_paths: Vec::new(),
                 },
             },
             &workspace,

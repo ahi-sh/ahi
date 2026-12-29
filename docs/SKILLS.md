@@ -35,9 +35,12 @@ under `tool_policy`:
 - Compare skill-heavy vs. `cli_tools` payload size, round count, and
   fail-closed boundaries offline with `just eval-cli-tools`
   ([scripts/eval-cli-tools.py](../scripts/eval-cli-tools.py)).
-- See the [Agent-Friendly CLI Checklist](PACKAGE_AUTHORING_GUIDE.md#agent-friendly-cli-checklist)
-  for the contract (`--help`, `--dry-run`, no-TTY, bounded output, actionable
-  errors).
+- See [CLI_TOOL_INTERFACE.md](CLI_TOOL_INTERFACE.md) for the out-of-repo
+  `ahi-tool` Interface v1 contract (`--ahi-manifest`, `ahi tools pack install`,
+  `expose: command | tools`, and `AHI_TOOL_PROTOCOL=1` `envelope_v1`) and the
+  [Agent-Friendly CLI Checklist](PACKAGE_AUTHORING_GUIDE.md#agent-friendly-cli-checklist)
+  for the baseline CLI ergonomics contract (`--help`, `--dry-run`, no-TTY,
+  bounded output, actionable errors).
 
 ## Compare harness changes
 

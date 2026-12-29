@@ -19,6 +19,7 @@ modes:
         read_only_only: true
       - id: operator/ahi-pdf
         read_only_only: true
+        expose: tools
       - id: operator/ahi-ip
         read_only_only: true
       - id: operator/ast-grep

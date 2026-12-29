@@ -29,7 +29,10 @@ repository packs under `<workspace>/.ahi/clis/<name>.yaml` (`repo/<name>`).
 Discovery never grants permission: a mode in `ahi.modes.yaml` explicitly opts
 in via `cli_packs:` and may only narrow (`read_only_only`, `working_dirs`,
 `extra_deny`). Policy decisions, exact-argv `--help` introspection, `command_sha256`
-verification, approvals, recording, and recovery remain in `ahi`.
+verification, approvals, recording, and recovery remain in `ahi`. For the
+language-agnostic out-of-repo CLI-to-tool contract (`--ahi-manifest`,
+`ahi tools pack inspect|install`, `expose: tools`, and `envelope_v1`), see
+[CLI_TOOL_INTERFACE.md](CLI_TOOL_INTERFACE.md).
 
 ## 1. Crate Topology
 

@@ -64,9 +64,17 @@ fn tool_latency() {
         use std::sync::atomic::AtomicBool;
         let argv = ["printf".to_owned(), "ready".to_owned()];
         measure("command_printf", || {
-            let (_, report, out) =
-                run_command::run(&argv, dir, 10, &[], None, &AtomicBool::new(false), |_| {})
-                    .unwrap();
+            let (_, report, out) = run_command::run(
+                &argv,
+                dir,
+                10,
+                &[],
+                false,
+                None,
+                &AtomicBool::new(false),
+                |_| {},
+            )
+            .unwrap();
             assert_eq!(report.exit_code, Some(0));
             assert_eq!(out.stdout, "ready");
         });

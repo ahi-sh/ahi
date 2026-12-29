@@ -103,7 +103,7 @@ impl Operation {
 
 pub(super) fn schema() -> ToolSchema {
     ToolSchema {
-        name: "git_inspect",
+        name: "git_inspect".into(),
         description: "Inspect this workspace Git repository without running external commands or hooks. Supports single `path` or multi-file `paths[]` (up to 64 literal workspace paths, not globs). Operations: `status` (branch and changed paths), `diff` (staged, unstaged, or `base`/`target` ref diff with optional `stat_only`), `log` (recent commits with optional `rev` range and `include_files`), `show` (commit metadata + diffstat/patch), `file_history` (batch status + last-modified commit summary across up to 32 files in one call), `blame` (bounded line attribution for a file), and `impact` (maps changed files to affected workspace Cargo packages, transitive dependents, and targeted fast test commands).".into(),
         parameters: json!({
             "type": "object",

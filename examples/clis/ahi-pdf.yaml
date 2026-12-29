@@ -1,8 +1,9 @@
-version: 1
+version: 2
 name: ahi-pdf
 program: ahi-pdf
 summary: Inspect, read, and search local PDF datasheets, manuals, and reports by 1-based physical pages
 introspect: true
+output_protocol: envelope_v1
 read_only:
   - inspect
   - read
@@ -11,3 +12,83 @@ ask: []
 deny: []
 working_dirs:
   - .
+tools:
+  - name: pdf_inspect
+    label: Inspect PDF
+    description: Show metadata, 1-based physical page count, bookmark outline, and page-1 preview of a local PDF file.
+    prompt_snippet: Call pdf_inspect before pdf_read or pdf_search to learn physical page count and outline.
+    effect: read_only
+    parameters:
+      type: object
+      additionalProperties: false
+      required: [path]
+      properties:
+        path:
+          type: string
+          format: workspace_path
+          description: Workspace-relative path to the local PDF file.
+    argv: [inspect, "{path}"]
+  - name: pdf_read
+    label: Read PDF pages
+    description: Extract bounded text from selected 1-based physical pages of a local PDF (default pages 1-3, max 10 pages per call).
+    effect: read_only
+    parameters:
+      type: object
+      additionalProperties: false
+      required: [path]
+      properties:
+        path:
+          type: string
+          format: workspace_path
+          description: Workspace-relative path to the local PDF file.
+        pages:
+          type: string
+          description: 1-based page specification (e.g. "1-3", "1,5,8-10"; max 10 pages).
+        max_chars:
+          type: integer
+          minimum: 1
+          maximum: 60000
+          description: Maximum extracted characters (default 20000, max 60000).
+    argv:
+      - read
+      - "{path}"
+      - { flag: "--pages", from: pages }
+      - { flag: "--max-chars", from: max_chars }
+  - name: pdf_search
+    label: Search PDF
+    description: Search 1-based physical pages of a local PDF by regex or literal query and return matching snippets.
+    effect: read_only
+    parameters:
+      type: object
+      additionalProperties: false
+      required: [path, query]
+      properties:
+        path:
+          type: string
+          format: workspace_path
+          description: Workspace-relative path to the local PDF file.
+        query:
+          type: string
+          description: Search pattern (Rust regex by default, or literal when literal is true).
+        pages:
+          type: string
+          description: Optional 1-based page range to restrict the search.
+        literal:
+          type: boolean
+          description: Treat query as literal text rather than a regex.
+        ignore_case:
+          type: boolean
+          description: Perform case-insensitive matching.
+        limit:
+          type: integer
+          minimum: 1
+          maximum: 100
+          description: Maximum matching snippets to return (default 25, max 100).
+    argv:
+      - search
+      - "{path}"
+      - { flag: "--query", from: query }
+      - { flag: "--pages", from: pages }
+      - { flag: "--literal", from: literal }
+      - { flag: "--ignore-case", from: ignore_case }
+      - { flag: "--limit", from: limit }

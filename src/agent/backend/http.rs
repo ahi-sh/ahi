@@ -55,7 +55,7 @@ pub(crate) struct HttpBackend {
     caller: Caller,
     /// Bounds every tool call of a turn; `None` is the chat's unbounded turn.
     deadline: Option<Instant>,
-    frozen: Option<crate::tool_policy::ActionPolicy>,
+    frozen: Option<crate::tool_policy::ResolvedPolicy>,
     grants: SessionGrants,
     scratch: crate::tools::Scratch,
     local_delegator: Option<Arc<dyn crate::tools::delegate::LocalDelegator>>,
@@ -149,7 +149,7 @@ impl HttpBackend {
         self
     }
 
-    pub(crate) fn with_frozen_policy(mut self, policy: crate::tool_policy::ActionPolicy) -> Self {
+    pub(crate) fn with_frozen_policy(mut self, policy: crate::tool_policy::ResolvedPolicy) -> Self {
         self.frozen = Some(policy);
         self
     }

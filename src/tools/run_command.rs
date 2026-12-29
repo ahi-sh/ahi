@@ -80,6 +80,7 @@ pub(super) struct Invocation<'a> {
     pub(super) cwd: &'a Path,
     pub(super) timeout_secs: u64,
     pub(super) toolchain_env: &'a [String],
+    pub(super) protocol_envelope: bool,
 }
 
 pub(super) fn collect<O: Send, E: Send>(
@@ -94,6 +95,7 @@ pub(super) fn collect<O: Send, E: Send>(
         cwd,
         timeout_secs,
         toolchain_env,
+        protocol_envelope,
     } = invocation;
     let (program, args) = argv
         .split_first()
@@ -105,6 +107,9 @@ pub(super) fn collect<O: Send, E: Send>(
     // The hook runner's marker is not this; name the caller honestly.
     env.retain(|(key, _)| key != "PRE_COMMIT");
     env.push((OsString::from("AHI_TOOL"), OsString::from("run_command")));
+    if protocol_envelope {
+        env.push((OsString::from("AHI_TOOL_PROTOCOL"), OsString::from("1")));
+    }
     let mut env_names: Vec<String> = env
         .iter()
         .filter_map(|(key, _)| key.to_str().map(str::to_string))
@@ -221,11 +226,13 @@ pub(super) fn collect<O: Send, E: Send>(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn run(
     argv: &[String],
     cwd: &Path,
     timeout_secs: u64,
     toolchain_env: &[String],
+    protocol_envelope: bool,
     diagnostics: Option<(&super::diagnostics::Request, &Path)>,
     cancel: &AtomicBool,
     report: impl FnMut(CommandUpdate),
@@ -250,6 +257,7 @@ pub(super) fn run(
             cwd,
             timeout_secs,
             toolchain_env,
+            protocol_envelope,
         },
         cancel,
         report,
@@ -427,6 +435,7 @@ fn closing_both_pipes_does_not_complete_the_command() {
         Path::new("."),
         5,
         &[],
+        false,
         None,
         &AtomicBool::new(false),
         |_| {},

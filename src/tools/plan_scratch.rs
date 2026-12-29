@@ -10,7 +10,7 @@ pub(crate) enum Operation {
     Write { content: String },
 }
 pub(super) fn schema() -> ToolSchema {
-    ToolSchema{name:"plan_scratch",description:"Read or replace this live session's private temporary draft (64 KiB). Never changes workspace files. Put the final plan in chat for durable history.".into(),parameters:json!({"type":"object","additionalProperties":false,"required":["operation"],"properties":{"operation":{"type":"string","enum":["read","write"]},"content":{"type":"string","description":"Required only for write"}}})}
+    ToolSchema{name:"plan_scratch".into(),description:"Read or replace this live session's private temporary draft (64 KiB). Never changes workspace files. Put the final plan in chat for durable history.".into(),parameters:json!({"type":"object","additionalProperties":false,"required":["operation"],"properties":{"operation":{"type":"string","enum":["read","write"]},"content":{"type":"string","description":"Required only for write"}}})}
 }
 pub(super) fn prepare(call: &ToolCall) -> Result<PreparedCall, &'static str> {
     let op = serde_json::from_value(Value::Object(call.arguments.clone())).map_err(|_| INVALID)?;

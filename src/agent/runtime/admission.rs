@@ -385,15 +385,18 @@ impl Runtime {
             .run_id
             .clone()
             .unwrap_or_else(crate::session::run_id);
-        let policy = match policy_override {
-            Some(policy) => policy,
-            None => crate::tool_policy::resolve_policy_with_config_dir(
-                &workdir,
-                Some(&self.inner.state.config),
-                request.tools.as_deref(),
-                &request.mode,
-            )
-            .map_err(|e| RuntimeError::new("policy", e.to_string()))?,
+        let (policy, projected_tools) = match policy_override {
+            Some(policy) => (policy, Vec::new()),
+            None => {
+                let bundle = crate::tool_policy::resolve_policy_bundle_with_config_dir(
+                    &workdir,
+                    Some(&self.inner.state.config),
+                    request.tools.as_deref(),
+                    &request.mode,
+                )
+                .map_err(|e| RuntimeError::new("policy", e.to_string()))?;
+                (bundle.policy, bundle.projected_tools)
+            }
         };
         let identity = request.submission_settings(&settings, thinking, &workdir);
         let selection = Selection {
@@ -429,6 +432,7 @@ impl Runtime {
             state: self.inner.state.clone(),
             workdir,
             policy,
+            projected_tools,
             scratch: live.scratch.clone(),
             caller: Caller {
                 origin: request.origin,

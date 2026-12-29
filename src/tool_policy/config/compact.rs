@@ -30,10 +30,21 @@ enum CliPackUse {
     Configured(CliPackRef),
 }
 
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(untagged)]
+enum ExposeMode {
+    #[default]
+    Default,
+    Keyword(String),
+    Selected(Vec<String>),
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CliPackRef {
     id: String,
+    #[serde(default)]
+    expose: ExposeMode,
     #[serde(default)]
     read_only_only: bool,
     #[serde(default)]
@@ -149,8 +160,10 @@ impl Modes {
         origin: &str,
         builtin: &[&str],
         packs: &CliPackCatalog,
-    ) -> Result<ActionPolicy> {
+    ) -> Result<super::CompiledPolicy> {
         let mut named = BTreeMap::new();
+        let mut named_projected: BTreeMap<String, Vec<super::super::cli_packs::ProjectedCliTool>> =
+            BTreeMap::new();
         for (name, mode) in self.modes {
             if !crate::util::rule_id::valid_rule_id(&name)
                 || matches!(
@@ -329,8 +342,17 @@ impl Modes {
             for cli in mode.cli_tools {
                 compile_cli_tool(cli, origin, &mut rules)?;
             }
+            let mut mode_projected = Vec::new();
+            let mut seen_projected = std::collections::BTreeSet::new();
             for pack_use in mode.cli_packs {
-                compile_cli_pack(pack_use, packs, origin, &mut rules)?;
+                compile_cli_pack(
+                    pack_use,
+                    packs,
+                    origin,
+                    &mut rules,
+                    &mut mode_projected,
+                    &mut seen_projected,
+                )?;
             }
             let policy = compile_rules(
                 RawPolicy {
@@ -341,7 +363,21 @@ impl Modes {
                 &format!("{origin}: mode {name}"),
                 builtin,
             )?;
-            named.insert(name, policy.rules);
+            // Never project tools whose subcommand prefix is denied by this mode's compiled policy.
+            mode_projected.retain(|tool| {
+                let mut probe = Vec::with_capacity(1 + tool.spec.leading_literals().len());
+                probe.push(tool.program.clone());
+                probe.extend(tool.spec.leading_literals());
+                let verdict = match tool.ssh_target.as_deref() {
+                    Some(target) => policy.evaluate_ssh(target, &tool.working_dir, &probe),
+                    None => policy.evaluate(COMMAND_TOOL, &tool.working_dir, &probe),
+                };
+                !matches!(verdict, crate::tool_policy::Verdict::Deny { .. })
+            });
+            named.insert(name.clone(), policy.rules);
+            if !mode_projected.is_empty() {
+                named_projected.insert(name, mode_projected);
+            }
         }
         let rules = if self.default_mode == "plan" {
             ActionPolicy::plan().rules
@@ -353,10 +389,22 @@ impl Modes {
                 ))
             })?
         };
-        Ok(ActionPolicy {
-            rules,
-            default_mode: Some(self.default_mode),
-            named,
+        let default_projected = if self.default_mode == "plan" {
+            Vec::new()
+        } else {
+            named_projected
+                .get(&self.default_mode)
+                .cloned()
+                .unwrap_or_default()
+        };
+        Ok(super::CompiledPolicy {
+            policy: ActionPolicy {
+                rules,
+                default_mode: Some(self.default_mode),
+                named,
+            },
+            projected_default: default_projected,
+            projected_named: named_projected,
         })
     }
 }
@@ -490,10 +538,13 @@ fn compile_cli_pack(
     packs: &CliPackCatalog,
     origin: &str,
     rules: &mut Vec<RawRule>,
+    projected: &mut Vec<super::super::cli_packs::ProjectedCliTool>,
+    seen_projected: &mut std::collections::BTreeSet<String>,
 ) -> Result<()> {
     let config = match pack_use {
         CliPackUse::Id(id) => CliPackRef {
             id,
+            expose: ExposeMode::Default,
             read_only_only: false,
             working_dirs: None,
             extra_deny: Vec::new(),
@@ -569,8 +620,70 @@ fn compile_cli_pack(
         } else {
             pack.toolchain_env.clone()
         },
-        ssh_target: config.ssh_target,
+        ssh_target: config.ssh_target.clone(),
         command_sha256: pack.command_sha256.clone(),
     };
-    compile_cli_tool(cli, origin, rules)
+    let primary_dir =
+        normalize_relative_path(cli.working_dirs.first().map(String::as_str).unwrap_or("."))
+            .unwrap_or_default();
+    compile_cli_tool(cli, origin, rules)?;
+
+    let selected_tools: Vec<&super::super::cli_packs::ProjectedToolSpec> = match &config.expose {
+        ExposeMode::Default => Vec::new(),
+        ExposeMode::Keyword(kw) if kw == "command" => Vec::new(),
+        ExposeMode::Keyword(kw) if kw == "tools" => {
+            if pack.tools.is_empty() {
+                return Err(Error::new(format!(
+                    "{origin}: cli_packs `{}` requested `expose: tools` but manifest declares no `tools`",
+                    config.id
+                )));
+            }
+            pack.tools.iter().collect()
+        }
+        ExposeMode::Keyword(other) => {
+            return Err(Error::new(format!(
+                "{origin}: cli_packs `{}` has invalid expose `{other}` (expected `command`, `tools`, or a list of tool names)",
+                config.id
+            )));
+        }
+        ExposeMode::Selected(names) => {
+            if names.is_empty() {
+                return Err(Error::new(format!(
+                    "{origin}: cli_packs `{}` expose list must not be empty",
+                    config.id
+                )));
+            }
+            let mut picks = Vec::with_capacity(names.len());
+            for want in names {
+                let spec = pack.tools.iter().find(|t| t.name == *want).ok_or_else(|| {
+                    Error::new(format!(
+                        "{origin}: cli_packs `{}` expose references unknown tool `{want}`",
+                        config.id
+                    ))
+                })?;
+                picks.push(spec);
+            }
+            picks
+        }
+    };
+    for spec in selected_tools {
+        if config.read_only_only && spec.effect == super::super::cli_packs::ToolEffectHint::Mutate {
+            continue;
+        }
+        if !seen_projected.insert(spec.name.clone()) {
+            return Err(Error::new(format!(
+                "{origin}: duplicate projected tool name `{}` across cli_packs in the same mode",
+                spec.name
+            )));
+        }
+        projected.push(super::super::cli_packs::ProjectedCliTool {
+            pack_id: config.id.clone(),
+            program: pack.program.clone(),
+            working_dir: primary_dir.clone(),
+            ssh_target: config.ssh_target.clone(),
+            output_protocol: pack.output_protocol,
+            spec: spec.clone(),
+        });
+    }
+    Ok(())
 }

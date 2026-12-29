@@ -54,7 +54,11 @@ You do not need to memorize most guardrails — the compiler and `tests/architec
 
 1. **Create the pure library crate (if non-trivial parsing/math):** Add `crates/ahi-tools-<domain>/{Cargo.toml,README.md,src/lib.rs}` reusing only existing workspace-pinned dependencies wherever possible.
 2. **Create the standalone CLI binary:** Add `crates/ahi-cli-<domain>/{Cargo.toml,README.md,src/lib.rs,src/main.rs}` with `#![forbid(unsafe_code)]`, `rust-version = "1.88"`, `license = "MIT"`, `[lints] workspace = true`, exact `=x.y.z` pins, and the Agent-Friendly CLI Checklist (`--help`, `<subcmd> --help`, `--version`, `--json`, bounded stdout, fail-fast stderr).
-3. **Add a shipped CLI pack manifest:** Add `examples/clis/ahi-<domain>.yaml` declaring `version: 1`, `name`, `program`, `summary`, `introspect: true`, `read_only`, `ask`, and `deny`.
+3. **Add a shipped CLI pack manifest (or `--ahi-manifest`):** Add
+   `examples/clis/ahi-<domain>.yaml` (or implement `--ahi-manifest` and optional
+   `AHI_TOOL_PROTOCOL=1` `envelope_v1` per [CLI_TOOL_INTERFACE.md](CLI_TOOL_INTERFACE.md)
+   so external tool repositories can be installed via `ahi tools pack install <bin> --write`
+   and optionally projected with `expose: tools`).
 4. **Add golden fixtures, fuzz coverage, and offline tests:**
    - Add unit tests in `crates/ahi-cli-<domain>/src/lib.rs`, golden fixtures in `tests/domain_golden.rs`, and parser fuzz coverage in `tests/fuzz_corpus.rs`.
 5. **Verify before pushing:**

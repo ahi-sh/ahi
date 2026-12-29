@@ -2,12 +2,20 @@
 
 Copy any manifest you want into your operator pack directory
 (`~/.config/ahi/clis/<name>.yaml`, loaded as `operator/<name>`) or into a
-repository's `.ahi/clis/<name>.yaml` (loaded as `repo/<name>`).
+repository's `.ahi/clis/<name>.yaml` (loaded as `repo/<name>`). For CLIs that
+implement `--ahi-manifest` (such as `ahi-pdf`), install them directly with:
+
+```sh
+ahi tools pack inspect ahi-pdf
+ahi tools pack install ahi-pdf --write
+```
 
 Discovery never grants permissions: an `ahi.modes.yaml` mode must explicitly
 reference a pack under `cli_packs:` by scoped ID (`operator/<name>` or
 `repo/<name>`), and may only narrow its rules (`read_only_only`,
-`working_dirs`, `extra_deny`).
+`working_dirs`, `extra_deny`). Modes default to `expose: command` (through
+`run_command`) and may opt into `expose: tools` or `expose: [tool_a, ...]` for
+`version: 2` manifests. See [CLI_TOOL_INTERFACE.md](../../docs/CLI_TOOL_INTERFACE.md).
 
 ## First-Party Standalone Binaries (in this workspace)
 

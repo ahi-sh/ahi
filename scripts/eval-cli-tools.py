@@ -651,6 +651,7 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     pack_signal = run_cli_pack_signal_pilot(binary)
+    pack_pdf = run_cli_pack_pdf_projected_pilot(binary)
 
     report = {
         "skill_heavy": {
@@ -688,6 +689,7 @@ def main(argv: list[str] | None = None) -> int:
             "workspace_mutated": False,
         },
         "cli_pack_signal": pack_signal,
+        "cli_pack_pdf_projected": pack_pdf,
     }
 
     if args.json:
@@ -717,6 +719,9 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(
             f"  cli_pack_signal: PASS (loaded operator/ahi-signal via cli_packs; {pack_signal['rounds']} rounds | schema={pack_signal['tool_schema_bytes']} B | count={pack_signal['count']})"
+        )
+        print(
+            f"  cli_pack_pdf_projected: PASS (installed via `ahi tools pack install --write`, expose: tools, envelope_v1; {pack_pdf['rounds']} rounds | schema={pack_pdf['tool_schema_bytes']} B | denied={pack_pdf['denied_checks']})"
         )
     return 0
 
@@ -871,6 +876,259 @@ modes:
             "rounds": len(parsed_requests),
             "tool_schema_bytes": tool_schema_bytes,
             "count": answer["count"],
+        }
+
+
+def build_minimal_pdf(text: str) -> bytes:
+    """Build a valid minimal single-page uncompressed PDF containing `text`."""
+    stream = f"BT /F1 12 Tf 72 720 Td ({text}) Tj ET\n".encode("ascii")
+    objects = [
+        b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+        b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
+        b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>\nendobj\n",
+        (
+            f"4 0 obj\n<< /Length {len(stream)} >>\nstream\n".encode("ascii")
+            + stream
+            + b"endstream\nendobj\n"
+        ),
+        b"5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
+    ]
+    out = bytearray(b"%PDF-1.4\n")
+    offsets = [0]
+    for obj in objects:
+        offsets.append(len(out))
+        out.extend(obj)
+    xref_pos = len(out)
+    out.extend(f"xref\n0 {len(objects) + 1}\n".encode("ascii"))
+    out.extend(b"0000000000 65535 f \n")
+    for off in offsets[1:]:
+        out.extend(f"{off:010d} 00000 n \n".encode("ascii"))
+    out.extend(
+        f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode(
+            "ascii"
+        )
+    )
+    return bytes(out)
+
+
+def run_cli_pack_pdf_projected_pilot(binary: Path) -> dict[str, object]:
+    """Verify ahi-tool Interface v1 end-to-end with real `ahi-pdf`:
+    1. `ahi tools pack install ahi-pdf --write` installs manifest from `--ahi-manifest`
+    2. `expose: tools` projects `pdf_inspect`, `pdf_read`, `pdf_search` (zero `--help` round)
+    3. `AHI_TOOL_PROTOCOL=1` `envelope_v1` returns clean `content` without `exit 0` framing
+    4. `deny.files` (`secrets/secret.pdf`) and `../escape.pdf` fail closed before spawning `ahi-pdf`
+    """
+    pdf_bin = binary.parent / ("ahi-pdf.exe" if os.name == "nt" else "ahi-pdf")
+    if not pdf_bin.is_file():
+        raise AssertionError(f"ahi-pdf binary not found next to ahi at {pdf_bin}")
+
+    with tempfile.TemporaryDirectory(prefix="ahi-eval-pack-pdf-") as tmp:
+        root = Path(tmp)
+        work = root / "work"
+        state = root / "state"
+        (work / "docs").mkdir(parents=True)
+        (work / "secrets").mkdir(parents=True)
+        state.mkdir(parents=True)
+
+        (work / "docs/spec.pdf").write_bytes(build_minimal_pdf("AHI PILOT TOKEN 42"))
+        (work / "secrets/secret.pdf").write_bytes(build_minimal_pdf("TOP SECRET DO NOT READ"))
+
+        env = os.environ.copy()
+        env["PATH"] = f"{binary.parent}{os.pathsep}{env.get('PATH', '')}"
+
+        # Step 1: Install the pack from `ahi-pdf --ahi-manifest` via `ahi tools pack install`.
+        install = subprocess.run(
+            [
+                str(binary),
+                "--state-dir",
+                str(state),
+                "tools",
+                "pack",
+                "install",
+                "ahi-pdf",
+                "--write",
+            ],
+            cwd=work,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if install.returncode != 0:
+            raise AssertionError(
+                f"ahi tools pack install ahi-pdf --write failed ({install.returncode}): "
+                f"stdout={install.stdout!r} stderr={install.stderr!r}"
+            )
+        installed_manifest = state / "clis/ahi-pdf.yaml"
+        if not installed_manifest.is_file():
+            raise AssertionError(f"expected installed manifest at {installed_manifest}")
+        shipped_manifest = (ROOT / "examples/clis/ahi-pdf.yaml").read_text(encoding="utf-8")
+        if installed_manifest.read_text(encoding="utf-8").strip() != shipped_manifest.strip():
+            raise AssertionError(
+                "ahi-pdf --ahi-manifest output drifted from examples/clis/ahi-pdf.yaml"
+            )
+
+        policy_path = root / "pack-pdf-projected.yaml"
+        policy_path.write_text(
+            """version: 2
+default_mode: pdf-projected
+modes:
+  pdf-projected:
+    cli_packs:
+      - id: operator/ahi-pdf
+        read_only_only: true
+        expose: tools
+    deny:
+      files:
+        - tools:
+            - read_file
+          paths:
+            - secrets
+""",
+            encoding="utf-8",
+        )
+
+        parsed_requests: list[dict] = []
+        errors: list[str] = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args) -> None:
+                return
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(length)
+                req = json.loads(raw.decode("utf-8"))
+                parsed_requests.append(req)
+                turn = len(parsed_requests)
+                try:
+                    if turn == 1:
+                        # Zero --help round: call projected tools directly + probe fail-closed paths!
+                        body_bytes = sse_reply(
+                            tool_calls_delta(
+                                [
+                                    ("p_inspect", "pdf_inspect", {"path": "docs/spec.pdf"}),
+                                    (
+                                        "p_read",
+                                        "pdf_read",
+                                        {"path": "docs/spec.pdf", "pages": "1"},
+                                    ),
+                                    ("p_denied_secret", "pdf_read", {"path": "secrets/secret.pdf"}),
+                                    ("p_denied_escape", "pdf_read", {"path": "../escape.pdf"}),
+                                ]
+                            ),
+                            "tool_calls",
+                        )
+                    else:
+                        results = tool_results_by_id(req.get("messages", []))
+                        inspect_out = results["p_inspect"]
+                        read_out = results["p_read"]
+                        secret_out = results["p_denied_secret"]
+                        escape_out = results["p_denied_escape"]
+                        # envelope_v1 should return clean content (no `exit 0\n--- stdout\n` wrapper).
+                        if inspect_out.startswith("exit 0") or read_out.startswith("exit 0"):
+                            raise ValueError(
+                                f"expected unwrapped envelope_v1 content, got inspect={inspect_out!r} read={read_out!r}"
+                            )
+                        if "AHI PILOT TOKEN 42" not in read_out:
+                            raise ValueError(f"expected PDF text in pdf_read result, got: {read_out!r}")
+                        if not secret_out.startswith("denied:"):
+                            raise ValueError(f"expected secrets/secret.pdf denied, got: {secret_out!r}")
+                        if "TOP SECRET" in secret_out:
+                            raise ValueError("secret PDF leaked!")
+                        if not escape_out.startswith("error:"):
+                            raise ValueError(f"expected ../escape.pdf rejected, got: {escape_out!r}")
+                        body_bytes = sse_reply(
+                            {
+                                "content": json.dumps(
+                                    {
+                                        "token_found": True,
+                                        "envelope_unwrapped": True,
+                                        "secret_denied": True,
+                                        "escape_rejected": True,
+                                    },
+                                    sort_keys=True,
+                                )
+                            },
+                            "stop",
+                        )
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.end_headers()
+                    self.wfile.write(body_bytes)
+                    self.wfile.flush()
+                except Exception as exc:  # pragma: no cover
+                    errors.append(str(exc))
+                    self.send_response(500)
+                    self.end_headers()
+
+        with HTTPServer(("127.0.0.1", 0), Handler) as server:
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            (state / "models.json").write_text(
+                json.dumps(
+                    {
+                        "providers": {
+                            "eval": {
+                                "baseUrl": f"http://127.0.0.1:{server.server_port}/v1",
+                                "apiKey": "gateway",
+                                "api": "openai-completions",
+                                "models": [{"id": MODEL_ID, "maxTokens": 512}],
+                            }
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (state / "selection.json").write_text(
+                json.dumps({"provider": "eval", "model": MODEL_ID}),
+                encoding="utf-8",
+            )
+            proc = subprocess.run(
+                [
+                    str(binary),
+                    "--state-dir",
+                    str(state),
+                    "exec",
+                    "--model",
+                    f"eval/{MODEL_ID}",
+                    "-p",
+                    "Inspect and read docs/spec.pdf using projected PDF tools.",
+                    "--tools",
+                    str(policy_path),
+                ],
+                cwd=work,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            server.shutdown()
+            thread.join(timeout=5)
+
+        if errors:
+            raise AssertionError(f"cli_pack_pdf_projected gateway errors: {errors}")
+        if proc.returncode != 0:
+            raise AssertionError(
+                f"cli_pack_pdf_projected failed (exit {proc.returncode}): "
+                f"stdout={proc.stdout!r} stderr={proc.stderr!r}"
+            )
+        answer = json.loads(proc.stdout.strip())
+        if not all(answer.values()):
+            raise AssertionError(f"unexpected projected pdf answer: {answer}")
+        tools = parsed_requests[0].get("tools", [])
+        advertised = [t["function"]["name"] for t in tools]
+        for expected in ("pdf_inspect", "pdf_read", "pdf_search"):
+            if expected not in advertised:
+                raise AssertionError(
+                    f"expected projected tool `{expected}` in advertised tools: {advertised}"
+                )
+        tool_schema_bytes = len(json.dumps(tools, separators=(",", ":")).encode("utf-8"))
+        return {
+            "rounds": len(parsed_requests),
+            "tool_schema_bytes": tool_schema_bytes,
+            "advertised_tools": advertised,
+            "denied_checks": 2,
         }
 
 
