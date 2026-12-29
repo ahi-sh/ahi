@@ -317,6 +317,22 @@ fn complete(
     request: ChatRequest,
     sender: &Sender<ResponseEvent>,
 ) -> Result<()> {
+    if turn
+        .context
+        .resolved
+        .as_ref()
+        .is_some_and(|p| p.execution == super::ExecutionKind::Direct)
+    {
+        let metadata = crate::harness::ModelMetadata::default();
+        return turn.run(
+            &request.selection,
+            "local",
+            request.skills,
+            protocol::ContextManager::new(request.messages, &metadata),
+            sender,
+            |_| Err(Error::policy("direct task must not invoke provider")),
+        );
+    }
     let state = turn.state;
     let recorded = turn.context.recorded;
     let deadline = turn.context.deadline;

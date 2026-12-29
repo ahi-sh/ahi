@@ -59,7 +59,6 @@ pub(super) struct ToolRuntime {
     state_dir: PathBuf,
     turn: TurnContext,
     advertised: Vec<String>,
-    fallback: bool,
     previous_read_ends: HashMap<String, usize>,
     /// Every skill both roots hold, for `load_skill`; names the policy does
     /// not approve are refused by the rule, not by their absence here.
@@ -154,7 +153,6 @@ impl ToolRuntime {
             turn,
             policy,
             advertised,
-            fallback: false,
             previous_read_ends: HashMap::new(),
             catalog,
             skills,
@@ -197,7 +195,18 @@ impl ToolRuntime {
             })
             .cloned()
             .collect();
-        let schemas = tools::schemas(&enabled, &skills, &commands, self.turn.mode.host_paths());
+        let cli_summary = if commands.argv {
+            crate::tool_policy::cli_catalog_summary(&self.policy)
+        } else {
+            None
+        };
+        let schemas = tools::schemas(
+            &enabled,
+            &skills,
+            &commands,
+            cli_summary.as_deref(),
+            self.turn.mode.host_paths(),
+        );
         let advertised: Vec<_> = schemas.iter().map(|schema| schema.name).collect();
         let visible_skills: Vec<_> = skills.iter().map(|skill| skill.id()).collect();
         let details = self.policy.capability_details(
@@ -278,31 +287,14 @@ impl ToolRuntime {
         )
     }
 
-    pub(super) fn restrict_fallback(&mut self) {
-        self.fallback = true;
-        self.advertised.retain(|name| name != tools::RUN_COMMAND);
-    }
-
-    pub(super) fn load_script(
+    pub(super) fn run_command_preload(
         &mut self,
         argv: &[String],
         messages: &mut Vec<ChatMessage>,
         sender: &Sender<ResponseEvent>,
-    ) -> Result<()> {
-        self.script_output(argv, messages, sender)?
-            .filter(|s| serde_json::from_str::<serde_json::Value>(s).is_ok())
-            .map(|_| ())
-            .ok_or_else(|| Error::policy("function script requires complete JSON stdout"))
-    }
-
-    pub(super) fn script_output(
-        &mut self,
-        argv: &[String],
-        messages: &mut Vec<ChatMessage>,
-        sender: &Sender<ResponseEvent>,
-    ) -> Result<Option<String>> {
+    ) -> Result<String> {
         let call = ToolCall {
-            id: format!("script_{}", crate::session::run_id()),
+            id: format!("cmd_{}", crate::session::run_id()),
             name: tools::RUN_COMMAND.into(),
             arguments: serde_json::Map::from_iter([("argv".into(), serde_json::json!(argv))]),
         };
@@ -310,7 +302,7 @@ impl ToolRuntime {
             vec![call],
             messages,
             sender,
-            "function script failed before inference",
+            "task command failed before inference",
         )?;
         match messages.last().and_then(|m| m.detail.as_ref()) {
             Some(ahi_durable::ToolDetail::Command {
@@ -319,8 +311,8 @@ impl ToolRuntime {
                 stderr_cut: false,
                 exit_code: Some(0),
                 ..
-            }) => Ok(Some(stdout.clone())),
-            _ => Ok(None),
+            }) => Ok(stdout.clone()),
+            _ => Err(Error::policy("task command output was truncated")),
         }
     }
 
@@ -482,9 +474,7 @@ impl ToolRuntime {
     }
 
     fn plan(&self, mut prepared: PreparedCall) -> Plan {
-        if prepared.tool == tools::READ_FILES
-            || (self.fallback && prepared.tool == tools::RUN_COMMAND)
-        {
+        if prepared.tool == tools::READ_FILES {
             return Plan::Done(Box::new(denied(&prepared, "tool unavailable")));
         }
         if let Arguments::Read {

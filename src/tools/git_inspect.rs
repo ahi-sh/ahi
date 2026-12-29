@@ -294,7 +294,9 @@ fn commit_changed_files(
     let mut opts = DiffOptions::new();
     opts.ignore_submodules(true).disable_pathspec_match(true);
     for &p in filters {
-        opts.pathspec(p);
+        if opts.pathspec(p).is_err() {
+            return Vec::new();
+        }
     }
     let Ok(diff) = repo.diff_tree_to_tree(parent_tree.as_ref(), Some(&tree), Some(&mut opts))
     else {
@@ -366,7 +368,7 @@ pub(super) fn run(
                 .exclude_submodules(true)
                 .disable_pathspec_match(true);
             for &p in &filters {
-                opts.pathspec(p);
+                opts.pathspec(p).map_err(|_| "invalid Git pathspec")?;
             }
             let head = repo.head().ok();
             append(
@@ -405,7 +407,7 @@ pub(super) fn run(
             let mut opts = DiffOptions::new();
             opts.ignore_submodules(true).disable_pathspec_match(true);
             for &p in &filters {
-                opts.pathspec(p);
+                opts.pathspec(p).map_err(|_| "invalid Git pathspec")?;
             }
             let diff = match (base.as_deref(), target.as_deref()) {
                 (Some(b), Some(t)) => {
@@ -549,7 +551,7 @@ pub(super) fn run(
             let mut opts = DiffOptions::new();
             opts.ignore_submodules(true).disable_pathspec_match(true);
             for &p in &filters {
-                opts.pathspec(p);
+                opts.pathspec(p).map_err(|_| "invalid Git pathspec")?;
             }
             let diff = repo
                 .diff_tree_to_tree(parent_tree.as_ref(), Some(&tree), Some(&mut opts))
@@ -634,7 +636,9 @@ fn run_file_history(
         .exclude_submodules(true)
         .disable_pathspec_match(true);
     for &p in filters {
-        status_opts.pathspec(p);
+        status_opts
+            .pathspec(p)
+            .map_err(|_| "invalid Git pathspec")?;
     }
     let mut statuses: BTreeMap<String, String> = BTreeMap::new();
     if let Ok(list) = repo.statuses(Some(&mut status_opts)) {

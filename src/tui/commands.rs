@@ -102,16 +102,8 @@ const COMMANDS: &[CommandDefinition] = &[
     },
     CommandDefinition {
         command: "/task",
-        label: "Task binding",
-        description: "Select a task label for this model and mode",
-        aliases: &[],
-        action: None,
-        contexts: CHAT_CONTEXTS,
-    },
-    CommandDefinition {
-        command: "/function",
-        label: "Task function",
-        description: "Choose a function for the current task",
+        label: "Task preset",
+        description: "Select a task or run /task <name> <prompt>",
         aliases: &[],
         action: None,
         contexts: CHAT_CONTEXTS,
@@ -295,9 +287,7 @@ impl CommandMenu {
 
     pub(crate) fn matching(&self, input: &str, context: CommandContext) -> Vec<(&str, &str)> {
         if context == CommandContext::Chat
-            && (input.starts_with("/profile ")
-                || input.starts_with("/task ")
-                || input.starts_with("/function "))
+            && (input.starts_with("/profile ") || input.starts_with("/task "))
         {
             return self
                 .profiles
@@ -306,12 +296,8 @@ impl CommandMenu {
                 .map(|name| {
                     (
                         name.as_str(),
-                        if name == "/function @auto" {
-                            "Clear function"
-                        } else if name.ends_with(" @auto") {
-                            "Use bindings"
-                        } else if name.starts_with("/function ") {
-                            "Use function"
+                        if name.ends_with(" @auto") {
+                            "Use automatic overrides"
                         } else if name.starts_with("/task ") {
                             "Use task"
                         } else {

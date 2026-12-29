@@ -79,9 +79,14 @@ pub fn run(
     // Cancelling startup exits, even if an old selection file exists. Only
     // Enter starts chat; cancelling /model instead keeps the active selection.
     // A resumed session skips the picker: its model is on record.
-    let selected = match resume {
-        Some(id) => Some(Selected::Resumed(id.to_string())),
-        None => match pick(state, &mut picker, refresh)? {
+    let task_model = match (resume, choice.task_name()) {
+        (None, Some(task)) => crate::agent::backend::task_target(&state.config, task)?.model,
+        _ => None,
+    };
+    let selected = match (resume, task_model) {
+        (Some(id), _) => Some(Selected::Resumed(id.to_string())),
+        (None, Some(model)) => Some(Selected::Picked(model)),
+        (None, None) => match pick(state, &mut picker, refresh)? {
             PickerOutcome::Selected(selection) => Some(Selected::Picked(selection)),
             _ => None,
         },

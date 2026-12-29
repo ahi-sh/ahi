@@ -4,8 +4,11 @@
 //! Pure policy evaluation, execution modes, scoped session grants, and
 //! `AuthorizedCall` capability tokens live in the `ahi-policy` workspace crate.
 
+mod cli_catalog;
 mod config;
 pub(crate) mod examples;
+
+pub(crate) use cli_catalog::cli_catalog_summary;
 
 pub(crate) use ahi_policy::{
     grants, normalize_host_path, normalize_relative_path, path_within, ActionKind, ActionPolicy,
@@ -756,5 +759,111 @@ mod delegate_tests {
             let error = parse_rules(bad).unwrap_err().to_string();
             assert!(error.contains(message), "{bad}: {error}");
         }
+    }
+
+    #[test]
+    fn cli_tools_introspection_never_widens_to_mutating_or_unapproved_commands() {
+        let p = parse(
+            include_str!("../../examples/modes/cli-tools.yaml"),
+            "cli-tools",
+            &BUILTIN,
+        )
+        .unwrap();
+        let eval = |tokens: &[&str]| {
+            p.evaluate(
+                COMMAND_TOOL,
+                "",
+                &tokens.iter().map(|t| (*t).to_string()).collect::<Vec<_>>(),
+            )
+        };
+        for approved in [
+            &["cargo", "--help"][..],
+            &["cargo", "-h"],
+            &["cargo", "--version"],
+            &["cargo", "-V"],
+            &["cargo", "check"],
+            &["cargo", "test", "--lib"],
+            &["cargo", "fmt", "--help"],
+            &["cargo", "clippy", "--fix", "--help"],
+            &["git", "--help"],
+            &["git", "status", "--short"],
+        ] {
+            assert!(
+                matches!(eval(approved), Verdict::Approve { .. }),
+                "{approved:?}"
+            );
+        }
+        for asked in [&["cargo", "fmt"][..], &["cargo", "clippy", "--fix"]] {
+            assert!(matches!(eval(asked), Verdict::Ask { .. }), "{asked:?}");
+        }
+        for denied in [
+            &["cargo", "publish"][..],
+            &["cargo", "publish", "--help"],
+            &["cargo", "install", "ripgrep"],
+            &["cargo", "build"],
+            &["git", "push"],
+            &["git", "reset", "--hard"],
+            &["rm", "--help"],
+            &["sh", "-c", "true"],
+        ] {
+            assert!(matches!(eval(denied), Verdict::Deny { .. }), "{denied:?}");
+        }
+
+        // introspect: false denies --help while keeping explicit read_only subcommands approved.
+        let strict = parse(
+            "version: 2\ndefault_mode: tight\nmodes:\n  tight:\n    cli_tools:\n      - program: mycli\n        introspect: false\n        read_only: [status]\n        ask: [apply]\n",
+            "tight",
+            &BUILTIN,
+        )
+        .unwrap();
+        assert!(matches!(
+            strict.evaluate(COMMAND_TOOL, "", &["mycli".into(), "status".into()]),
+            Verdict::Approve { .. }
+        ));
+        assert!(matches!(
+            strict.evaluate(COMMAND_TOOL, "", &["mycli".into(), "--help".into()]),
+            Verdict::Deny { .. }
+        ));
+        assert!(matches!(
+            strict.evaluate(
+                COMMAND_TOOL,
+                "",
+                &["mycli".into(), "apply".into(), "--help".into()]
+            ),
+            Verdict::Ask { .. }
+        ));
+
+        for bad in [
+            "version: 2\ndefault_mode: m\nmodes:\n  m:\n    cli_tools:\n      - program: 'cargo test'\n",
+            "version: 2\ndefault_mode: m\nmodes:\n  m:\n    cli_tools:\n      - program: cargo\n        introspect: false\n",
+            "version: 2\ndefault_mode: m\nmodes:\n  m:\n    cli_tools:\n      - program: cargo\n        read_only: ['']\n",
+            "version: 2\ndefault_mode: m\nmodes:\n  m:\n    cli_tools:\n      - program: cargo\n        working_dirs: []\n",
+        ] {
+            assert!(parse(bad, "bad", &BUILTIN).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn cli_catalog_summary_lists_non_denied_clis_and_omits_unrestricted_rules() {
+        let p = parse(
+            include_str!("../../examples/modes/cli-tools.yaml"),
+            "cli-tools",
+            &BUILTIN,
+        )
+        .unwrap();
+        let summary = cli_catalog_summary(&p).expect("narrow CLI policy produces summary");
+        assert!(summary.contains("cargo [allow: --help, --version"));
+        assert!(summary.contains("check, test, metadata, tree; ask: fmt, clippy --fix]"));
+        assert!(summary.contains("git [allow: --help, --version, status, diff, log, show]"));
+        // Short alias flags are collapsed when --help/--version are already present.
+        assert!(!summary.contains("-h,"));
+        assert!(!summary.contains("-V,"));
+        // Denied subcommands are never advertised.
+        assert!(!summary.contains("publish"));
+        assert!(!summary.contains("install"));
+        assert!(!summary.contains("push"));
+
+        // Unrestricted built-in Trusted mode omits the narrow CLI list.
+        assert!(cli_catalog_summary(&ActionPolicy::trusted()).is_none());
     }
 }
