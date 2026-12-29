@@ -109,7 +109,7 @@ For example, a model proposes two reads, an edit and another read. Run the first
 | Recorded result, missing continuation | Reuse the result. Complete any missing sibling dispositions before constructing a valid provider exchange. |
 | Settled, acknowledgement lost | Return that run's result. Do not search earlier turns for an answer. |
 
-Keep scheduling and recovery separate in exhaustive matches on the existing typed tool and prepared operation. A name-based allowlist is too coarse. `workspace_checkpoint` can list or restore. [Structural search](../src/tools/structural_search.rs) can start an external analyzer. Default new operations to serial execution and no automatic retry until reviewed.
+Keep scheduling and recovery separate in exhaustive matches on the existing typed tool and prepared operation. A name-based allowlist is too coarse. `workspace_checkpoint` can list or restore. External analyzers run as loadable Tier 2 CLIs via `run_command`. Default new operations to serial execution and no automatic retry until reviewed.
 
 ### Capabilities worth retaining
 

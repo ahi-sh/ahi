@@ -612,9 +612,11 @@ def main(argv: list[str] | None = None) -> int:
         raise AssertionError(
             f"cli_tool summary missing from run_command schema: {cli_arm['run_command_description']}"
         )
-    if '"argv_exact":["opsctl","--help"]' not in cli_arm["system_text"]:
-        raise AssertionError("cli_tool system prompt missing argv_exact rule")
-    if '"argv_exact":["opsctl","-h"]' in cli_arm["system_text"]:
+    if '"program":"opsctl"' not in cli_arm["system_text"] or '"approve_exact":["--help","--version","apply --help"]' not in cli_arm["system_text"]:
+        raise AssertionError(
+            f"cli_tool system prompt missing compacted program rule: {cli_arm['system_text']}"
+        )
+    if '"-h"' in cli_arm["system_text"]:
         raise AssertionError("cli_tool system prompt should compact redundant -h probe alias")
 
     # Verify strictly lower round count, schema bytes, and total prompt bytes.
@@ -647,6 +649,8 @@ def main(argv: list[str] | None = None) -> int:
         raise AssertionError(
             f"boundary_check mismatch:\n  got:      {boundary['answer']}\n  expected: {expected_outcomes}"
         )
+
+    pack_signal = run_cli_pack_signal_pilot(binary)
 
     report = {
         "skill_heavy": {
@@ -683,6 +687,7 @@ def main(argv: list[str] | None = None) -> int:
             "outcomes": boundary["answer"],
             "workspace_mutated": False,
         },
+        "cli_pack_signal": pack_signal,
     }
 
     if args.json:
@@ -710,7 +715,163 @@ def main(argv: list[str] | None = None) -> int:
         print(
             "  boundary_check: PASS (4 exact-argv introspection probes approved; 6 widening/mutating/denied/unlisted calls denied; workspace untouched)"
         )
+        print(
+            f"  cli_pack_signal: PASS (loaded operator/ahi-signal via cli_packs; {pack_signal['rounds']} rounds | schema={pack_signal['tool_schema_bytes']} B | count={pack_signal['count']})"
+        )
     return 0
+
+
+def run_cli_pack_signal_pilot(binary: Path) -> dict[str, object]:
+    """Verify loading `operator/ahi-signal` via `cli_packs:` against the real `ahi-signal` binary."""
+    signal_bin = binary.parent / ("ahi-signal.exe" if os.name == "nt" else "ahi-signal")
+    if not signal_bin.is_file():
+        raise AssertionError(f"ahi-signal binary not found next to ahi at {signal_bin}")
+
+    with tempfile.TemporaryDirectory(prefix="ahi-eval-pack-signal-") as tmp:
+        root = Path(tmp)
+        work = root / "work"
+        state = root / "state"
+        clis_dir = state / "clis"
+        work.mkdir()
+        clis_dir.mkdir(parents=True)
+
+        (work / "tone.csv").write_text("0.0\n0.5\n1.0\n0.5\n0.0\n-0.5\n-1.0\n-0.5\n", encoding="utf-8")
+        pack_src = (ROOT / "examples/clis/ahi-signal.yaml").read_text(encoding="utf-8")
+        (clis_dir / "ahi-signal.yaml").write_text(pack_src, encoding="utf-8")
+        policy_path = root / "pack-signal.yaml"
+        policy_path.write_text(
+            """version: 2
+default_mode: dsp-inspect
+modes:
+  dsp-inspect:
+    cli_packs:
+      - id: operator/ahi-signal
+        read_only_only: true
+""",
+            encoding="utf-8",
+        )
+
+        parsed_requests: list[dict] = []
+        errors: list[str] = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args) -> None:
+                return
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(length)
+                req = json.loads(raw.decode("utf-8"))
+                parsed_requests.append(req)
+                turn = len(parsed_requests)
+                try:
+                    if turn == 1:
+                        body_bytes = sse_reply(
+                            tool_calls_delta(
+                                [("call_help", "run_command", {"argv": ["ahi-signal", "--help"]})]
+                            ),
+                            "tool_calls",
+                        )
+                    elif turn == 2:
+                        body_bytes = sse_reply(
+                            tool_calls_delta(
+                                [
+                                    (
+                                        "call_stats",
+                                        "run_command",
+                                        {
+                                            "argv": [
+                                                "ahi-signal",
+                                                "stats",
+                                                "tone.csv",
+                                                "--full-scale",
+                                                "1.0",
+                                            ]
+                                        },
+                                    )
+                                ]
+                            ),
+                            "tool_calls",
+                        )
+                    else:
+                        results = tool_results_by_id(req.get("messages", []))
+                        stats = json.loads(extract_stdout(results["call_stats"]))
+                        body_bytes = sse_reply(
+                            {"content": json.dumps({"count": stats["count"], "peak": stats["peak"]})},
+                            "stop",
+                        )
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.end_headers()
+                    self.wfile.write(body_bytes)
+                    self.wfile.flush()
+                except Exception as exc:  # pragma: no cover
+                    errors.append(str(exc))
+                    self.send_response(500)
+                    self.end_headers()
+
+        with HTTPServer(("127.0.0.1", 0), Handler) as server:
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            (state / "models.json").write_text(
+                json.dumps(
+                    {
+                        "providers": {
+                            "eval": {
+                                "baseUrl": f"http://127.0.0.1:{server.server_port}/v1",
+                                "apiKey": "gateway",
+                                "api": "openai-completions",
+                                "models": [{"id": MODEL_ID, "maxTokens": 512}],
+                            }
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (state / "selection.json").write_text(
+                json.dumps({"provider": "eval", "model": MODEL_ID}),
+                encoding="utf-8",
+            )
+            env = os.environ.copy()
+            env["PATH"] = f"{binary.parent}{os.pathsep}{env.get('PATH', '')}"
+            proc = subprocess.run(
+                [
+                    str(binary),
+                    "--state-dir",
+                    str(state),
+                    "exec",
+                    "--model",
+                    f"eval/{MODEL_ID}",
+                    "-p",
+                    "Inspect tone.csv stats with ahi-signal.",
+                    "--tools",
+                    str(policy_path),
+                ],
+                cwd=work,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            server.shutdown()
+            thread.join(timeout=5)
+
+        if errors:
+            raise AssertionError(f"cli_pack_signal gateway errors: {errors}")
+        if proc.returncode != 0:
+            raise AssertionError(
+                f"cli_pack_signal failed (exit {proc.returncode}): stdout={proc.stdout!r} stderr={proc.stderr!r}"
+            )
+        answer = json.loads(proc.stdout.strip())
+        if answer.get("count") != 8:
+            raise AssertionError(f"unexpected ahi-signal stats answer: {answer}")
+        tools = parsed_requests[0].get("tools", [])
+        tool_schema_bytes = len(json.dumps(tools, separators=(",", ":")).encode("utf-8"))
+        return {
+            "rounds": len(parsed_requests),
+            "tool_schema_bytes": tool_schema_bytes,
+            "count": answer["count"],
+        }
 
 
 if __name__ == "__main__":

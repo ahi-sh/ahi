@@ -14,44 +14,26 @@
 //! an absolute host path. The same spelling, symlink, protected-name, state
 //! exclusion, and output rules apply there; only the anchor differs.
 
-pub(crate) mod build_context;
 mod checkpoint;
-mod code_search;
-mod compilation_database;
 pub(crate) mod delegate;
 mod edit_file;
 mod edit_files;
 mod edit_lines;
 mod git_inspect;
-#[cfg(feature = "tools-hdl")]
-mod hardware;
 mod plan_scratch;
-mod source_navigation;
-mod structural_search;
-mod symbol_lookup;
 pub(crate) use checkpoint::CheckpointStore;
 pub(crate) use plan_scratch::Scratch;
 mod diagnostics;
-#[cfg(any(feature = "tools-signal", feature = "tools-hdl"))]
-mod domain_adapter;
 mod find_files;
-mod hdl;
-mod hdl_grammar;
 mod helpers;
 mod list_dir;
 mod load_skill;
-mod native_symbols;
-mod python_symbols;
 
 pub(crate) use load_skill::SkillReport;
 pub(crate) mod read_file;
-pub(crate) mod read_pdf;
 mod remote_diagnostics;
-mod repo;
 mod run_command;
 mod search_files;
-#[cfg(feature = "tools-signal")]
-mod signal;
 pub(crate) mod ssh_target;
 mod verify_diagnostics;
 mod write_file;
@@ -74,22 +56,10 @@ use std::path::Path;
 
 /// Numbered `N | text` pages; the numbers are what `edit_lines` addresses.
 pub(crate) const READ_FILE: &str = "read_file";
-pub(crate) const READ_FILES: &str = "read_files";
-pub(crate) const READ_PDF: &str = "read_pdf";
-pub(crate) const INSPECT_REPO: &str = "inspect_repo";
-pub(crate) const INSPECT_SOURCE: &str = "inspect_source";
 pub(crate) const GIT_INSPECT: &str = "git_inspect";
 pub(crate) const LIST_DIR: &str = "list_dir";
 pub(crate) const FIND_FILES: &str = "find_files";
 pub(crate) const SEARCH_FILES: &str = "search_files";
-pub(crate) const SEARCH_CODE: &str = "search_code";
-pub(crate) const PREVIEW_REPLACEMENT: &str = "preview_replacement";
-pub(crate) const APPLY_REPLACEMENT: &str = "apply_replacement";
-pub(crate) const LOOKUP_SYMBOL: &str = "lookup_symbol";
-#[cfg(feature = "tools-signal")]
-pub(crate) const INSPECT_SIGNAL: &str = "inspect_signal";
-#[cfg(feature = "tools-hdl")]
-pub(crate) const INSPECT_HARDWARE: &str = "inspect_hardware";
 pub(crate) const EDIT_FILE: &str = "edit_file";
 pub(crate) const EDIT_FILES: &str = edit_files::EDIT_FILES;
 /// Line-range hunks on one file, applied together or not at all.
@@ -108,10 +78,8 @@ pub(crate) use crate::tool_policy::{BUILTIN, PROTECTED};
 /// The file tools that accept an absolute host path under Full Access.
 /// Commands keep a workspace working directory; Git inspection and the
 /// scratch draft take no host path at all.
-const FILE_TOOLS: [&str; 10] = [
+const FILE_TOOLS: [&str; 8] = [
     READ_FILE,
-    READ_FILES,
-    READ_PDF,
     LIST_DIR,
     FIND_FILES,
     SEARCH_FILES,
@@ -154,16 +122,6 @@ fn host_skill_root(path: &str) -> bool {
 /// Arguments beyond the path, already validated.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Arguments {
-    BuildContext(Box<build_context::Query>),
-    SourceNavigation(Box<source_navigation::Query>),
-    Repo(Box<repo::Query>),
-    CodeSearch(code_search::Query),
-    ApplyReplacement(code_search::Query),
-    #[cfg(feature = "tools-signal")]
-    Signal(Box<signal::Query>),
-    #[cfg(feature = "tools-hdl")]
-    Hardware(Box<hardware::Query>),
-    Symbol(symbol_lookup::Query),
     Inspect(git_inspect::Operation),
     Scratch(plan_scratch::Operation),
     Read {
@@ -171,13 +129,6 @@ pub(super) enum Arguments {
         limit: Option<usize>,
         slices: Option<Vec<read_file::ReadSlice>>,
         suggest_search: bool,
-    },
-    ReadBatch {
-        files: Vec<read_file::BatchReadItem>,
-        max_bytes_per_file: Option<usize>,
-    },
-    ReadPdf {
-        operation: read_pdf::PdfOperation,
     },
     List {
         depth: usize,
@@ -362,23 +313,17 @@ impl PreparedCall {
                 checkpoint::Operation::Diff { id } => format!("diff checkpoint `{id}`"),
                 checkpoint::Operation::Restore { id, .. } => format!("restore checkpoint `{id}`"),
             },
-            Arguments::ApplyReplacement(query) => {
-                format!("apply {} replacement", query.kind_label())
-            }
             _ => String::new(),
         }
     }
 
     /// All normalized paths governed by policy for this call.
     ///
-    /// Single-path tools return `[&self.path]`; multi-file tools (`read_files`
+    /// Single-path tools return `[&self.path]`; multi-file tools (`edit_files`
     /// and multi-path `git_inspect`) return every target path so `ActionPolicy`
     /// evaluates each path individually (`Deny > Ask > Approve`).
     pub(super) fn policy_paths(&self) -> Vec<&str> {
         match &self.arguments {
-            Arguments::ReadBatch { files, .. } => {
-                files.iter().map(|item| item.path.as_str()).collect()
-            }
             Arguments::EditBatch(batch) => {
                 batch.edits.iter().map(|item| item.path.as_str()).collect()
             }
@@ -410,28 +355,6 @@ impl PreparedCall {
                     paths
                 }
             }
-            #[cfg(feature = "tools-hdl")]
-            Arguments::Hardware(query) => {
-                let extra = query.extra_policy_paths();
-                let mut paths = Vec::with_capacity(extra.len() + 1);
-                paths.push(self.path.as_str());
-                for p in extra {
-                    if !paths.contains(&p) {
-                        paths.push(p);
-                    }
-                }
-                paths
-            }
-            #[cfg(feature = "tools-signal")]
-            Arguments::Signal(query) => {
-                let mut paths = vec![self.path.as_str()];
-                if let Some(cand) = query.extra_policy_path() {
-                    if !paths.contains(&cand) {
-                        paths.push(cand);
-                    }
-                }
-                paths
-            }
             _ => vec![self.path.as_str()],
         }
     }
@@ -442,15 +365,11 @@ impl PreparedCall {
         match BuiltinTool::parse(self.tool) {
             Some(
                 BuiltinTool::ReadFile
-                | BuiltinTool::ReadFiles
-                | BuiltinTool::ReadPdf
                 | BuiltinTool::EditFile
                 | BuiltinTool::EditFiles
                 | BuiltinTool::EditLines
                 | BuiltinTool::WriteFile
-                | BuiltinTool::WorkspaceCheckpoint
-                | BuiltinTool::InspectSignal
-                | BuiltinTool::InspectHardware,
+                | BuiltinTool::WorkspaceCheckpoint,
             ) => self
                 .path
                 .rsplit_once('/')
@@ -460,13 +379,6 @@ impl PreparedCall {
                 BuiltinTool::ListDir
                 | BuiltinTool::FindFiles
                 | BuiltinTool::SearchFiles
-                | BuiltinTool::SearchCode
-                | BuiltinTool::PreviewReplacement
-                | BuiltinTool::ApplyReplacement
-                | BuiltinTool::LookupSymbol
-                | BuiltinTool::InspectSource
-                | BuiltinTool::InspectRepo
-                | BuiltinTool::InspectBuildContext
                 | BuiltinTool::GitInspect
                 | BuiltinTool::PlanScratch
                 | BuiltinTool::RunCommand
@@ -517,48 +429,13 @@ pub(super) fn schemas(
     } else {
         "Directory relative to the working directory; defaults to '.'"
     };
-    // When optional domain features are disabled, their arms return `None`.
-    #[allow(clippy::unnecessary_filter_map)]
     BuiltinTool::ALL
         .into_iter()
         .filter(|builtin| enabled.iter().any(|tool| tool == builtin.as_str()))
-        .filter_map(|builtin| match builtin {
-            BuiltinTool::InspectBuildContext => Some(build_context::schema()),
-            BuiltinTool::InspectSource => Some(source_navigation::schema()),
-            BuiltinTool::InspectRepo => Some(repo::schema()),
-            BuiltinTool::GitInspect => Some(git_inspect::schema()),
-            BuiltinTool::PlanScratch => Some(plan_scratch::schema()),
-            BuiltinTool::SearchCode
-            | BuiltinTool::PreviewReplacement
-            | BuiltinTool::ApplyReplacement => {
-                Some(code_search::schema(builtin.as_str(), dir_path))
-            }
-            #[cfg(feature = "tools-signal")]
-            BuiltinTool::InspectSignal => Some(signal::schema()),
-            #[cfg(not(feature = "tools-signal"))]
-            BuiltinTool::InspectSignal => None,
-            #[cfg(feature = "tools-hdl")]
-            BuiltinTool::InspectHardware => Some(hardware::schema()),
-            #[cfg(not(feature = "tools-hdl"))]
-            BuiltinTool::InspectHardware => None,
-            BuiltinTool::LookupSymbol => Some(ToolSchema {
-                name: LOOKUP_SYMBOL,
-                description: "Resolve a source position to a declaration or its references with a language-specific analyzer. Scope C/C++ to a compilation database entry and HDL to a selected Verilator index.".into(),
-                parameters: json!({"type":"object","properties":{
-                    "language":{"type":"string","enum":["rust","python","c","cpp","verilog","systemverilog"]},
-                    "features":{"type":"array","items":{"type":"string"},"description":"Cargo feature roots. Omit for defaults or pass [] for none."},
-                    "target":string("Optional Rust compiler target triple"),
-                    "config":string("Scoped compile database or Verilator .tree.json with sibling .tree.meta.json"),
-                    "source":string("Translation unit relative to the scope"),
-                    "select":string("Compile database output selector"),
-                    "path":string("Analysis directory relative to the working directory; defaults to '.'"),
-                    "file":string("Source file relative to the analysis directory"),
-                    "line":integer("1-based source line",1),"column":integer("1-based UTF-16 column",1),
-                    "operation":{"type":"string","enum":["definition","references"]},
-                    "limit":{"type":"integer","minimum":1,"maximum":100}
-                },"required":["file","operation","line","column"],"additionalProperties":false}),
-            }),
-            BuiltinTool::LoadSkill => Some(ToolSchema {
+        .map(|builtin| match builtin {
+            BuiltinTool::GitInspect => git_inspect::schema(),
+            BuiltinTool::PlanScratch => plan_scratch::schema(),
+            BuiltinTool::LoadSkill => ToolSchema {
                 name: LOAD_SKILL,
                 description: skill_description(skills).into(),
                 parameters: json!({
@@ -570,8 +447,8 @@ pub(super) fn schemas(
                     "required": ["name"],
                     "additionalProperties": false
                 }),
-            }),
-            BuiltinTool::ReadFile => Some(ToolSchema {
+            },
+            BuiltinTool::ReadFile => ToolSchema {
                 name: READ_FILE,
                 description: format!("Read numbered UTF-8 lines {inside}. Batch independent files in one response. Output cap 64 KiB.").into(),
                 parameters: json!({
@@ -599,10 +476,8 @@ pub(super) fn schemas(
                     "required": ["path"],
                     "additionalProperties": false
                 }),
-            }),
-            BuiltinTool::ReadFiles => None,
-            BuiltinTool::ReadPdf => Some(read_pdf::schema(host_paths)),
-            BuiltinTool::ListDir => Some(ToolSchema {
+            },
+            BuiltinTool::ListDir => ToolSchema {
                 name: LIST_DIR,
                 description: format!("List up to 500 entries {inside}. Directories end in '/', symlinks in '@'.").into(),
                 parameters: json!({
@@ -614,8 +489,8 @@ pub(super) fn schemas(
                     },
                     "additionalProperties": false
                 }),
-            }),
-            BuiltinTool::FindFiles => Some(ToolSchema {
+            },
+            BuiltinTool::FindFiles => ToolSchema {
                 name: FIND_FILES,
                 description: "Sorted file matches. '*.rs' matches names at any depth, 'src/**/*.rs' matches relative paths. Honors .gitignore, skips symlinks.".into(),
                 parameters: json!({
@@ -628,8 +503,8 @@ pub(super) fn schemas(
                     "required": ["pattern"],
                     "additionalProperties": false
                 }),
-            }),
-            BuiltinTool::SearchFiles => Some(ToolSchema {
+            },
+            BuiltinTool::SearchFiles => ToolSchema {
                 name: SEARCH_FILES,
                 description: "Search text files respecting .gitignore. Sorted path:line:text matches, path:line-text context, -- between groups. Ambiguous paths are JSON-quoted. Output cap 64 KiB.".into(),
                 parameters: json!({
@@ -647,8 +522,8 @@ pub(super) fn schemas(
                     "required": ["pattern"],
                     "additionalProperties": false
                 }),
-            }),
-            BuiltinTool::EditFile => Some(ToolSchema {
+            },
+            BuiltinTool::EditFile => ToolSchema {
                 name: EDIT_FILE,
                 description: format!("Replace text in a UTF-8 file {inside}. old must occur exactly once (include enough surrounding lines to make it unique) unless replace_all is true. Exact match: no whitespace normalization. Reports the occurrence count when old is absent or ambiguous without changing the file.").into(),
                 parameters: json!({
@@ -662,10 +537,10 @@ pub(super) fn schemas(
                     "required": ["path", "old", "new"],
                     "additionalProperties": false
                 }),
-            }),
-            BuiltinTool::EditFiles => Some(edit_files::schema(host_paths)),
-            BuiltinTool::WorkspaceCheckpoint => Some(checkpoint::schema()),
-            BuiltinTool::EditLines => Some(ToolSchema {
+            },
+            BuiltinTool::EditFiles => edit_files::schema(host_paths),
+            BuiltinTool::WorkspaceCheckpoint => checkpoint::schema(),
+            BuiltinTool::EditLines => ToolSchema {
                 name: EDIT_LINES,
                 description: format!("Replace whole lines of a UTF-8 file {inside} by 1-based line number in one atomic edit of 1 to 64 non-overlapping hunks. Each hunk replaces lines start_line through end_line (inclusive; end_line defaults to start_line) with new, whose lines may be fewer, more, or none (an empty new deletes the range). To insert, replace a neighbouring line with itself plus the new lines. Line numbers address the file as it is now, so take them from a fresh result and do not reuse numbers after another edit. Returns counts and old and new line ranges. A deletion's empty new range is anchored at the preceding line. Existing line endings and the file's final newline state are preserved.").into(),
                 parameters: json!({
@@ -692,8 +567,8 @@ pub(super) fn schemas(
                     "required": ["path", "edits"],
                     "additionalProperties": false
                 }),
-            }),
-            BuiltinTool::WriteFile => Some(ToolSchema {
+            },
+            BuiltinTool::WriteFile => ToolSchema {
                 name: WRITE_FILE,
                 description: format!("Create a UTF-8 file {inside} with the given content. Fails if the file exists unless overwrite is true; with overwrite the file must already exist. Parent directories must exist. Prefer edit_file for changes to an existing file.").into(),
                 parameters: json!({
@@ -706,8 +581,8 @@ pub(super) fn schemas(
                     "required": ["path", "content"],
                     "additionalProperties": false
                 }),
-            }),
-            BuiltinTool::Delegate => Some(ToolSchema {
+            },
+            BuiltinTool::Delegate => ToolSchema {
                 name: DELEGATE,
                 description: "Run an unattended child in the current workspace and wait for its answer, status and effects. The child cannot delegate. Calls that need a human are denied. Set local_profile to workspace. Pass the returned session ID as task to continue that child.".into(),
                 parameters: json!({
@@ -721,7 +596,7 @@ pub(super) fn schemas(
                     "required": ["local_profile", "prompt"],
                     "additionalProperties": false
                 }),
-            }),
+            },
             BuiltinTool::RunCommand => {
                 let mut description = String::from("Run a program in a workspace directory. Returns the exit code, stdout and stderr (32 KiB per stream). Set `structured_output: true` on build/test/lint commands (cargo, pytest, ruff, mypy, verilator, yosys) to receive compact deduplicated JSON diagnostics with auto-inlined source context lines instead of raw stdout/stderr. Default timeout 120 s, maximum 600.");
                 let mut properties = json!({
@@ -754,7 +629,7 @@ pub(super) fn schemas(
                         description.push_str(". Use exactly one command form and omit fields belonging to the other.");
                     }
                 }
-                Some(ToolSchema {
+                ToolSchema {
                     name: RUN_COMMAND,
                     description: description.into(),
                     parameters: {
@@ -768,7 +643,7 @@ pub(super) fn schemas(
                         }
                         schema
                     },
-                })
+                }
             }
         })
         .collect()
@@ -817,8 +692,6 @@ struct RawArguments {
     offset: Option<u64>,
     limit: Option<u64>,
     slices: Option<Vec<read_file::RawReadSlice>>,
-    files: Option<Vec<read_file::RawBatchReadItem>>,
-    max_bytes_per_file: Option<u64>,
     depth: Option<u64>,
     include_stats: Option<bool>,
     pattern: Option<String>,
@@ -874,36 +747,9 @@ pub(super) fn prepare_with_targets(
     match builtin {
         BuiltinTool::GitInspect => return git_inspect::prepare(call),
         BuiltinTool::PlanScratch => return plan_scratch::prepare(call),
-        BuiltinTool::SearchCode
-        | BuiltinTool::PreviewReplacement
-        | BuiltinTool::ApplyReplacement => {
-            return code_search::prepare(call, tool, host_paths);
-        }
-        BuiltinTool::InspectSignal => {
-            #[cfg(feature = "tools-signal")]
-            return signal::prepare(call);
-            #[cfg(not(feature = "tools-signal"))]
-            return Err(
-                "tool `inspect_signal` is not enabled in this build (enable Cargo feature `tools-signal`)",
-            );
-        }
-        BuiltinTool::InspectHardware => {
-            #[cfg(feature = "tools-hdl")]
-            return hardware::prepare(call);
-            #[cfg(not(feature = "tools-hdl"))]
-            return Err(
-                "tool `inspect_hardware` is not enabled in this build (enable Cargo feature `tools-hdl`)",
-            );
-        }
-        BuiltinTool::InspectSource => return source_navigation::prepare(call),
-        BuiltinTool::InspectRepo => return repo::prepare(call),
-        BuiltinTool::ReadPdf => return read_pdf::prepare(call, host_paths),
         BuiltinTool::EditFiles => return edit_files::prepare(call, host_paths),
         BuiltinTool::WorkspaceCheckpoint => return checkpoint::prepare(call),
-        BuiltinTool::InspectBuildContext => return build_context::prepare(call),
-        BuiltinTool::LookupSymbol => return symbol_lookup::prepare(call),
         BuiltinTool::ReadFile
-        | BuiltinTool::ReadFiles
         | BuiltinTool::ListDir
         | BuiltinTool::FindFiles
         | BuiltinTool::SearchFiles
@@ -969,8 +815,6 @@ pub(super) fn prepare_with_targets(
     let no_paging = raw.offset.is_none()
         && raw.limit.is_none()
         && raw.slices.is_none()
-        && raw.files.is_none()
-        && raw.max_bytes_per_file.is_none()
         && raw.depth.is_none()
         && raw.include_stats.is_none();
     let no_command = raw.target.is_none()
@@ -1137,14 +981,7 @@ pub(super) fn prepare_with_targets(
             if path.is_empty() {
                 return Err("read_file needs a file path");
             }
-            only(
-                no_search
-                    && no_write
-                    && raw.files.is_none()
-                    && raw.max_bytes_per_file.is_none()
-                    && raw.depth.is_none()
-                    && raw.include_stats.is_none(),
-            )?;
+            only(no_search && no_write && raw.depth.is_none() && raw.include_stats.is_none())?;
             let slices = match raw.slices {
                 None => None,
                 Some(raw_slices) => {
@@ -1170,73 +1007,11 @@ pub(super) fn prepare_with_targets(
                 suggest_search: false,
             }
         }
-        BuiltinTool::ReadFiles => {
-            only(
-                path.is_empty()
-                    && raw.offset.is_none()
-                    && raw.limit.is_none()
-                    && raw.slices.is_none()
-                    && raw.depth.is_none()
-                    && raw.include_stats.is_none()
-                    && no_search
-                    && no_write,
-            )?;
-            let raw_files = raw.files.ok_or(INVALID)?;
-            if raw_files.is_empty() || raw_files.len() > read_file::MAX_BATCH_FILES {
-                return Err("files must contain between 1 and 16 entries");
-            }
-            let max_bytes_per_file = match raw.max_bytes_per_file {
-                None => None,
-                Some(n) if (1024..=read_file::MAX_BYTES as u64).contains(&n) => Some(n as usize),
-                Some(_) => return Err("max_bytes_per_file must be between 1024 and 65536"),
-            };
-            let mut items = Vec::with_capacity(raw_files.len());
-            for entry in raw_files {
-                let item_path = if host_paths && Path::new(&entry.path).is_absolute() {
-                    normalize_host_path(&entry.path)
-                        .ok_or("an absolute path must be spelled plainly, without `.` or `..`")?
-                } else {
-                    normalize_relative_path(&entry.path)
-                        .filter(|p| !p.is_empty())
-                        .ok_or("path must be relative to the working directory, without `..`")?
-                };
-                let slices = match entry.slices {
-                    None => None,
-                    Some(raw_slices) => {
-                        if entry.offset.is_some() || entry.limit.is_some() {
-                            return Err("use slices or offset/limit per file, not both");
-                        }
-                        if raw_slices.is_empty() || raw_slices.len() > read_file::MAX_SLICES {
-                            return Err("slices must contain between 1 and 16 line ranges");
-                        }
-                        let mut parsed = Vec::with_capacity(raw_slices.len());
-                        for s in raw_slices {
-                            let offset = small(Some(s.offset))?.ok_or(INVALID)?;
-                            let limit = small(s.limit)?;
-                            parsed.push(read_file::ReadSlice { offset, limit });
-                        }
-                        Some(parsed)
-                    }
-                };
-                items.push(read_file::BatchReadItem {
-                    path: item_path,
-                    offset: small(entry.offset)?,
-                    limit: small(entry.limit)?,
-                    slices,
-                });
-            }
-            Arguments::ReadBatch {
-                files: items,
-                max_bytes_per_file,
-            }
-        }
         BuiltinTool::ListDir => {
             only(
                 raw.offset.is_none()
                     && raw.limit.is_none()
                     && raw.slices.is_none()
-                    && raw.files.is_none()
-                    && raw.max_bytes_per_file.is_none()
                     && no_search
                     && no_write,
             )?;
@@ -1254,8 +1029,6 @@ pub(super) fn prepare_with_targets(
             only(
                 raw.offset.is_none()
                     && raw.slices.is_none()
-                    && raw.files.is_none()
-                    && raw.max_bytes_per_file.is_none()
                     && raw.depth.is_none()
                     && raw.include_stats.is_none()
                     && raw.glob.is_none()
@@ -1330,8 +1103,6 @@ pub(super) fn prepare_with_targets(
             only(
                 raw.offset.is_none()
                     && raw.slices.is_none()
-                    && raw.files.is_none()
-                    && raw.max_bytes_per_file.is_none()
                     && raw.depth.is_none()
                     && raw.include_stats.is_none()
                     && no_write,
@@ -1367,18 +1138,8 @@ pub(super) fn prepare_with_targets(
         }
         BuiltinTool::GitInspect
         | BuiltinTool::PlanScratch
-        | BuiltinTool::SearchCode
-        | BuiltinTool::PreviewReplacement
-        | BuiltinTool::ApplyReplacement
-        | BuiltinTool::InspectSignal
-        | BuiltinTool::InspectHardware
-        | BuiltinTool::InspectSource
-        | BuiltinTool::InspectRepo
-        | BuiltinTool::ReadPdf
         | BuiltinTool::EditFiles
-        | BuiltinTool::WorkspaceCheckpoint
-        | BuiltinTool::InspectBuildContext
-        | BuiltinTool::LookupSymbol => {
+        | BuiltinTool::WorkspaceCheckpoint => {
             unreachable!("delegated above before RawArguments parsing")
         }
     };
@@ -1433,62 +1194,18 @@ impl From<run_command::RunError> for ToolFailure {
 /// pass-through list; other tools ignore it. `cancel` is the turn's flag: a
 /// running command is killed when it is set. `Err` text is safe to show and
 /// to send to the model.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn execute(
     _auth: &crate::tool_policy::AuthorizedCall,
     call: &PreparedCall,
     workspace: &Workspace,
     skills: &crate::skills::Catalog,
     toolchain_env: &[String],
+    command_sha256: Option<&str>,
     cancel: &AtomicBool,
     command_update: impl FnMut(CommandUpdate),
 ) -> Result<Executed, ToolFailure> {
     match &call.arguments {
-        Arguments::SourceNavigation(query) => Ok(Executed {
-            content: source_navigation::run(workspace, &call.path, query, cancel)?,
-            ..Default::default()
-        }),
-        Arguments::Repo(query) => Ok(Executed {
-            content: repo::run(workspace, &call.path, query)?,
-            ..Default::default()
-        }),
-        Arguments::BuildContext(query) => Ok(Executed {
-            content: build_context::run(workspace, &call.path, query)?,
-            ..Default::default()
-        }),
-        Arguments::CodeSearch(query) => Ok(Executed {
-            content: code_search::run(workspace, &call.path, query, cancel)?,
-            ..Default::default()
-        }),
-        Arguments::ApplyReplacement(query) => {
-            let (content, write) = code_search::apply(workspace, &call.path, query, cancel)?;
-            Ok(Executed {
-                content,
-                write,
-                ..Default::default()
-            })
-        }
-        #[cfg(feature = "tools-signal")]
-        Arguments::Signal(query) => {
-            let content = signal::run(workspace, &call.path, query)
-                .map_err(|message| ToolFailure { message, ran: None })?;
-            Ok(Executed {
-                content,
-                ..Default::default()
-            })
-        }
-        #[cfg(feature = "tools-hdl")]
-        Arguments::Hardware(query) => {
-            let content = hardware::run(workspace, &call.path, query)
-                .map_err(|message| ToolFailure { message, ran: None })?;
-            Ok(Executed {
-                content,
-                ..Default::default()
-            })
-        }
-        Arguments::Symbol(query) => Ok(Executed {
-            content: symbol_lookup::run(workspace, &call.path, query, cancel)?,
-            ..Default::default()
-        }),
         Arguments::Inspect(op) => Ok(Executed {
             content: git_inspect::run(workspace, &call.path, op, cancel)?,
             ..Default::default()
@@ -1497,14 +1214,6 @@ pub(super) fn execute(
             content: workspace.scratch.run(op)?,
             ..Default::default()
         }),
-        Arguments::ReadPdf { operation } => {
-            let content = read_pdf::run(workspace, &call.path, operation)
-                .map_err(|message| ToolFailure { message, ran: None })?;
-            Ok(Executed {
-                content,
-                ..Default::default()
-            })
-        }
         Arguments::Skill { name, file } => load_skill::run(name, file, skills),
         Arguments::Delegate {
             prompt,
@@ -1576,6 +1285,13 @@ pub(super) fn execute(
                             .collect::<Vec<_>>();
                         &resolved
                     } else {
+                        if let Some(expected_sha) = command_sha256 {
+                            verify_pinned_command_sha256(workspace, &argv[0], expected_sha)
+                                .map_err(|message| ToolFailure {
+                                    message,
+                                    ran: Some(false),
+                                })?;
+                        }
                         argv
                     };
                     let agent_environment;
@@ -1734,24 +1450,6 @@ pub(super) fn execute(
                 skill: None,
             })
         }
-        Arguments::ReadBatch {
-            files,
-            max_bytes_per_file,
-        } => {
-            let (content, lines) = read_file::run_batch(workspace, files, *max_bytes_per_file)?;
-            Ok(Executed {
-                detail: Some(ToolDetail::Read {
-                    offset: None,
-                    limit: None,
-                    lines,
-                }),
-                content,
-                write: None,
-                command: None,
-                delegation: None,
-                skill: None,
-            })
-        }
         Arguments::List {
             depth,
             include_stats,
@@ -1824,6 +1522,47 @@ pub(super) fn execute(
             })
         }
     }
+}
+
+/// Verify that a workspace-relative command executable matches its policy-pinned
+/// SHA-256 digest before spawning (refusing symlinks and out-of-workspace paths).
+fn verify_pinned_command_sha256(
+    workspace: &Workspace,
+    program: &str,
+    expected_hex: &str,
+) -> Result<(), String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+
+    let normalized = normalize_relative_path(program)
+        .filter(|p| !p.is_empty() && program.contains('/'))
+        .ok_or_else(|| "pinned command_sha256 requires a workspace-relative path".to_string())?;
+    let opened = workspace
+        .open_read(&normalized)
+        .map_err(|err| format!("cannot verify pinned executable `{program}`: {err}"))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 8192];
+    let mut reader = opened.file;
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .map_err(|err| format!("cannot hash pinned executable `{program}`: {err}"))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let mut digest = String::with_capacity(64);
+    for byte in hasher.finalize() {
+        use std::fmt::Write as _;
+        let _ = write!(digest, "{byte:02x}");
+    }
+    if digest != expected_hex {
+        return Err(format!(
+            "executable `{program}` SHA-256 mismatch (expected {expected_hex}, got {digest})"
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2123,6 +1862,7 @@ mod tests {
             workspace,
             &crate::skills::Catalog::default(),
             &[],
+            None,
             &NEVER,
             |_| {},
         )
@@ -2263,6 +2003,7 @@ mod tests {
                 &workspace,
                 &crate::skills::Catalog::default(),
                 &[],
+                None,
                 &NEVER,
                 |_| {},
             )
@@ -2522,6 +2263,7 @@ mod tests {
             &workspace,
             &crate::skills::Catalog::default(),
             &[],
+            None,
             &NEVER,
             |_| {},
         )
@@ -2574,6 +2316,7 @@ mod tests {
                 &workspace,
                 &crate::skills::Catalog::default(),
                 &[],
+                None,
                 &NEVER,
                 |_| {},
             )
@@ -2848,6 +2591,7 @@ mod tests {
             &workspace,
             &crate::skills::Catalog::default(),
             &[],
+            None,
             &NEVER,
             |_| {},
         )
@@ -2903,6 +2647,7 @@ mod tests {
                 &workspace,
                 &crate::skills::Catalog::default(),
                 &[],
+                None,
                 &NEVER,
                 |_| {},
             )
@@ -2927,6 +2672,7 @@ mod tests {
                 &workspace,
                 &crate::skills::Catalog::default(),
                 &[],
+                None,
                 &NEVER,
                 |_| {},
             )
@@ -3482,6 +3228,7 @@ mod tests {
                 &workspace,
                 &crate::skills::Catalog::default(),
                 &["AHI_TEST_TOOLCHAIN".to_string()],
+                None,
                 &NEVER,
                 |_| {},
             )
@@ -3561,6 +3308,7 @@ mod tests {
             &workspace,
             &crate::skills::Catalog::default(),
             &[],
+            None,
             &cancel,
             |_| {},
         )
@@ -3672,356 +3420,6 @@ mod tests {
     }
 
     #[test]
-    fn inspect_source_read_symbol_returns_numbered_body_and_suggestions() {
-        let root = crate::fixture_directory::create_unique_fixture_directory("tools-read-symbol");
-        fs::write(
-            root.join("sample.rs"),
-            "pub struct Alpha;\n\nimpl Alpha {\n    pub fn compute(x: i32) -> i32 {\n        x + 1\n    }\n}\n\npub fn helper() -> bool {\n    true\n}\n",
-        )
-        .unwrap();
-        fs::write(
-            root.join("mod.sv"),
-            "module fir_tap #(parameter int W = 8) (\n  input logic clk,\n  input logic [W-1:0] din\n);\nendmodule\n",
-        )
-        .unwrap();
-        let workspace = Workspace::open(
-            &root,
-            &crate::directories::Directories::single_root(root.join(".state")),
-        )
-        .unwrap();
-
-        let prepared = prepare(&call(
-            "rs1",
-            "inspect_source",
-            json!({
-                "operation": "read_symbol",
-                "language": "rust",
-                "source": "sample.rs",
-                "symbol": "compute"
-            }),
-        ))
-        .unwrap();
-        let out: Value = serde_json::from_str(&run_text(&prepared, &workspace).unwrap()).unwrap();
-        let matches = out["matches"].as_array().unwrap();
-        assert_eq!(matches.len(), 1);
-        assert_eq!(matches[0]["kind"], "method");
-        assert_eq!(matches[0]["start_line"], 4);
-        assert_eq!(matches[0]["end_line"], 6);
-        assert!(matches[0]["content"]
-            .as_str()
-            .unwrap()
-            .contains("4 |     pub fn compute"));
-
-        // SystemVerilog module lookup.
-        let sv_call = prepare(&call(
-            "sv1",
-            "inspect_source",
-            json!({
-                "operation": "read_symbol",
-                "language": "systemverilog",
-                "source": "mod.sv",
-                "symbol": "fir_tap"
-            }),
-        ))
-        .unwrap();
-        let sv_out: Value = serde_json::from_str(&run_text(&sv_call, &workspace).unwrap()).unwrap();
-        assert_eq!(sv_out["matches"].as_array().unwrap().len(), 1);
-        assert!(sv_out["matches"][0]["content"]
-            .as_str()
-            .unwrap()
-            .contains("module fir_tap"));
-
-        // Missing symbol returns empty matches + available_symbols list.
-        let missing = prepare(&call(
-            "rs2",
-            "inspect_source",
-            json!({
-                "operation": "read_symbol",
-                "language": "rust",
-                "source": "sample.rs",
-                "symbol": "does_not_exist"
-            }),
-        ))
-        .unwrap();
-        let miss_out: Value =
-            serde_json::from_str(&run_text(&missing, &workspace).unwrap()).unwrap();
-        assert!(miss_out["matches"].as_array().unwrap().is_empty());
-        assert!(miss_out["available_symbols"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|v| v == "helper"));
-
-        // Validation: symbol required and offset rejected.
-        assert!(prepare(&call(
-            "rs3",
-            "inspect_source",
-            json!({"operation": "read_symbol", "language": "rust", "source": "sample.rs"}),
-        ))
-        .is_err());
-        assert!(prepare(&call(
-            "rs4",
-            "inspect_source",
-            json!({"operation": "read_symbol", "language": "rust", "source": "sample.rs", "symbol": "helper", "offset": 1}),
-        ))
-        .is_err());
-
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn apply_replacement_applies_atomically_and_refuses_protected_paths() {
-        let root = crate::fixture_directory::create_unique_fixture_directory("tools-apply-repl");
-        fs::create_dir(root.join("src")).unwrap();
-        fs::write(root.join("src/a.rs"), "fn foo() { old_call(1); }\n").unwrap();
-        fs::write(root.join("src/b.rs"), "fn bar() { old_call(2); }\n").unwrap();
-        fs::write(root.join("AGENTS.md"), "mentions old_call(0)\n").unwrap();
-        let workspace = Workspace::open(
-            &root,
-            &crate::directories::Directories::single_root(root.join(".state")),
-        )
-        .unwrap();
-
-        // Matching across root would touch protected AGENTS.md -> entire apply must fail with ZERO writes!
-        let bad = prepare(&call(
-            "ar1",
-            APPLY_REPLACEMENT,
-            json!({
-                "kind": "literal",
-                "pattern": "old_call",
-                "replacement": "new_call"
-            }),
-        ))
-        .unwrap();
-        let err = run_text(&bad, &workspace).unwrap_err();
-        assert!(err.contains("protected"), "unexpected error: {err}");
-        assert_eq!(
-            fs::read_to_string(root.join("src/a.rs")).unwrap(),
-            "fn foo() { old_call(1); }\n"
-        );
-        assert_eq!(
-            fs::read_to_string(root.join("AGENTS.md")).unwrap(),
-            "mentions old_call(0)\n"
-        );
-
-        // Scoped to src/ succeeds across both files and returns a WriteReport.
-        let good = prepare(&call(
-            "ar2",
-            APPLY_REPLACEMENT,
-            json!({
-                "path": "src",
-                "kind": "regex",
-                "pattern": r"old_call\((\d+)\)",
-                "replacement": "new_call($1, true)"
-            }),
-        ))
-        .unwrap();
-        assert_eq!(good.detail(), "apply regex replacement");
-        let auth = crate::tool_policy::AuthorizedCall::from_approve(
-            crate::tool_policy::Verdict::Approve {
-                rule_id: "test".into(),
-            },
-        )
-        .unwrap();
-        let executed = execute(
-            &auth,
-            &good,
-            &workspace,
-            &crate::skills::Catalog::default(),
-            &[],
-            &NEVER,
-            |_| {},
-        )
-        .unwrap();
-        assert!(executed
-            .content
-            .starts_with("applied 2 replacements across 2 files"));
-        assert!(executed.write.is_some());
-        assert_eq!(
-            fs::read_to_string(root.join("src/a.rs")).unwrap(),
-            "fn foo() { new_call(1, true); }\n"
-        );
-        assert_eq!(
-            fs::read_to_string(root.join("src/b.rs")).unwrap(),
-            "fn bar() { new_call(2, true); }\n"
-        );
-
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[cfg(feature = "tools-signal")]
-    #[test]
-    fn inspect_signal_runs_capture_metrics_fixed_point_and_framing() {
-        let root = crate::fixture_directory::create_unique_fixture_directory("tools-signal");
-        fs::write(
-            root.join("ref.csv"),
-            "i,q\n1.0,0.0\n0.0,1.0\n-1.0,0.0\n0.0,-1.0\n",
-        )
-        .unwrap();
-        fs::write(
-            root.join("dut.csv"),
-            "i,q\n0.0,0.0\n1.0,0.0\n0.0,1.0\n-1.0,0.0\n0.0,-1.0\n",
-        )
-        .unwrap();
-        let workspace = Workspace::open(
-            &root,
-            &crate::directories::Directories::single_root(root.join(".state")),
-        )
-        .unwrap();
-
-        let stats_call = prepare(&call(
-            "sig1",
-            INSPECT_SIGNAL,
-            json!({"operation": "stats", "path": "ref.csv"}),
-        ))
-        .unwrap();
-        let stats: Value =
-            serde_json::from_str(&run_text(&stats_call, &workspace).unwrap()).unwrap();
-        assert_eq!(stats["count"], 4);
-        assert_eq!(stats["is_complex"], true);
-
-        let cmp_call = prepare(&call(
-            "sig2",
-            INSPECT_SIGNAL,
-            json!({"operation": "compare_golden", "path": "ref.csv", "candidate_path": "dut.csv", "max_lag": 4}),
-        ))
-        .unwrap();
-        let cmp: Value = serde_json::from_str(&run_text(&cmp_call, &workspace).unwrap()).unwrap();
-        assert_eq!(cmp["best_lag"], 1);
-        assert_eq!(cmp["exceeds_tol_count"], 0);
-
-        let diff_call = prepare(&call(
-            "sig3",
-            INSPECT_SIGNAL,
-            json!({"operation": "diff_frames", "expected_hex": "12345678", "actual_hex": "2468acf0"}),
-        ))
-        .unwrap();
-        let diff: Value = serde_json::from_str(&run_text(&diff_call, &workspace).unwrap()).unwrap();
-        assert!(diff["hypotheses"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|v| v.as_str().unwrap_or("").starts_with("bit_slip(-1)")));
-
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[cfg(feature = "tools-hdl")]
-    #[test]
-    fn inspect_hardware_runs_vcd_regmap_and_report_queries() {
-        let root = crate::fixture_directory::create_unique_fixture_directory("tools-hardware");
-        fs::write(
-            root.join("sim.vcd"),
-            "$timescale 1ns $end\n$scope module tb $end\n$var wire 1 ! clk $end\n$var reg 8 \" val $end\n$upscope $end\n$enddefinitions $end\n#0\n0!\nb00000001 \"\n#5\n1!\nb00000011 \"\n",
-        )
-        .unwrap();
-        fs::write(
-            root.join("regs.yaml"),
-            "name: DSP\nbase_address: 0x40000000\nregisters:\n  - name: CTRL\n    offset: 0x00\n    reset: 0x01\n    fields:\n      - name: EN\n        bits: '[0:0]'\n      - name: GAIN\n        bits: '[7:4]'\n",
-        )
-        .unwrap();
-        let workspace = Workspace::open(
-            &root,
-            &crate::directories::Directories::single_root(root.join(".state")),
-        )
-        .unwrap();
-
-        let sample_call = prepare(&call(
-            "hw1",
-            INSPECT_HARDWARE,
-            json!({
-                "operation": "waveform_sample",
-                "path": "sim.vcd",
-                "signals": ["tb.val"],
-                "clock_signal": "tb.clk",
-                "radix": "hex"
-            }),
-        ))
-        .unwrap();
-        let sample: Value =
-            serde_json::from_str(&run_text(&sample_call, &workspace).unwrap()).unwrap();
-        assert_eq!(sample["rows"].as_array().unwrap().len(), 1);
-        assert_eq!(sample["rows"][0]["values"]["tb.val"], "0x03");
-
-        let reg_call = prepare(&call(
-            "hw2",
-            INSPECT_HARDWARE,
-            json!({
-                "operation": "regmap_decode",
-                "path": "regs.yaml",
-                "register": "CTRL",
-                "raw_value": "0x21"
-            }),
-        ))
-        .unwrap();
-        let reg: Value = serde_json::from_str(&run_text(&reg_call, &workspace).unwrap()).unwrap();
-        assert_eq!(reg["fields"][1]["name"], "GAIN");
-        assert_eq!(reg["fields"][1]["value_dec"], 2);
-        assert_eq!(reg["fields"][1]["differs_from_reset"], true);
-
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[cfg(feature = "tools-ip")]
-    #[test]
-    fn inspect_hardware_runs_read_only_ip_graph_check_and_emit_preview() {
-        let root = crate::fixture_directory::create_unique_fixture_directory("tools-ip");
-        fs::create_dir_all(root.join("rtl")).unwrap();
-        fs::write(
-            root.join("rtl/dsp_pkg.sv"),
-            "package dsp_pkg;\n  typedef logic [15:0] s16_t;\nendpackage\n",
-        )
-        .unwrap();
-        fs::write(
-            root.join("rtl/top.sv"),
-            "module top import dsp_pkg::*; (input logic clk);\nendmodule\n",
-        )
-        .unwrap();
-        fs::write(
-            root.join("ahi.ip.toml"),
-            "[package]\nname = \"dsp_top\"\nversion = \"0.1.0\"\ntop = \"top\"\n[sources]\npackages = [\"rtl/dsp_pkg.sv\"]\nrtl = [\"rtl/top.sv\"]\n",
-        )
-        .unwrap();
-        let workspace = Workspace::open(
-            &root,
-            &crate::directories::Directories::single_root(root.join(".state")),
-        )
-        .unwrap();
-
-        let graph_call = prepare(&call(
-            "ip1",
-            INSPECT_HARDWARE,
-            json!({"operation": "ip_graph", "path": "ahi.ip.toml"}),
-        ))
-        .unwrap();
-        let graph: Value =
-            serde_json::from_str(&run_text(&graph_call, &workspace).unwrap()).unwrap();
-        assert_eq!(graph["root_core"], "dsp_top");
-        assert_eq!(graph["ordered_files"].as_array().unwrap().len(), 2);
-
-        let check_call = prepare(&call(
-            "ip2",
-            INSPECT_HARDWARE,
-            json!({"operation": "ip_check", "path": "ahi.ip.toml"}),
-        ))
-        .unwrap();
-        let check: Value =
-            serde_json::from_str(&run_text(&check_call, &workspace).unwrap()).unwrap();
-        assert_eq!(check["check"]["ok"], true);
-
-        let emit_call = prepare(&call(
-            "ip3",
-            INSPECT_HARDWARE,
-            json!({"operation": "ip_emit_preview", "path": "ahi.ip.toml", "emit_target": "verilator-f"}),
-        ))
-        .unwrap();
-        let emit: Value = serde_json::from_str(&run_text(&emit_call, &workspace).unwrap()).unwrap();
-        assert!(emit["content"].as_str().unwrap().contains("rtl/dsp_pkg.sv"));
-
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
     fn every_builtin_tool_has_explicit_schema_or_feature_fail_closed() {
         let all_names: Vec<String> = BuiltinTool::ALL
             .into_iter()
@@ -4040,94 +3438,81 @@ mod tests {
         );
         for builtin in BuiltinTool::ALL {
             let name = builtin.as_str();
-            if builtin == BuiltinTool::ReadFiles {
-                assert!(!advertised.iter().any(|schema| schema.name == name));
-                continue;
-            }
-            let compiled_in = match builtin {
-                BuiltinTool::InspectSignal => cfg!(feature = "tools-signal"),
-                BuiltinTool::InspectHardware => cfg!(feature = "tools-hdl"),
-                _ => true,
-            };
-            let found = advertised.iter().find(|s| s.name == name);
-            if compiled_in {
-                let schema = found.unwrap_or_else(|| {
+            let schema = advertised
+                .iter()
+                .find(|s| s.name == name)
+                .unwrap_or_else(|| {
                     panic!("compiled-in BuiltinTool `{name}` missing from schemas()")
                 });
-                assert!(!schema.description.trim().is_empty(), "{name} description");
-                assert_eq!(schema.parameters["type"], "object", "{name} schema object");
-            } else {
-                assert!(
-                    found.is_none(),
-                    "feature-disabled BuiltinTool `{name}` must not advertise a schema"
-                );
-                let err = prepare(&call("fc", name, json!({}))).unwrap_err();
-                assert!(
-                    err.contains("not enabled in this build"),
-                    "feature-disabled `{name}` returned unexpected error: {err}"
-                );
-            }
+            assert!(!schema.description.trim().is_empty(), "{name} description");
+            assert_eq!(schema.parameters["type"], "object", "{name} schema object");
         }
     }
 
+    #[cfg(unix)]
     #[test]
-    fn read_files_batch_reads_fairly_handles_missing_and_exposes_policy_paths() {
-        let root = crate::fixture_directory::create_unique_fixture_directory("tools-read-files");
-        fs::write(root.join("a.txt"), "alpha1\nalpha2\nalpha3\n").unwrap();
-        // Create a large file (>40 KiB) so it would starve a small sibling without fair-share budgeting.
-        let large: String = (1..=1200)
-            .map(|n| format!("line-{n:04}: 0123456789abcdef0123456789abcdef\n"))
-            .collect();
-        fs::write(root.join("huge.txt"), &large).unwrap();
-        fs::write(root.join("b.txt"), "beta1\nbeta2\n").unwrap();
-        let workspace = Workspace::open(
-            &root,
-            &crate::directories::Directories::single_root(root.join(".state")),
+    fn pinned_command_sha256_enforces_exact_digest_and_refuses_tampering() {
+        use sha2::{Digest, Sha256};
+        use std::os::unix::fs::PermissionsExt;
+
+        let (root, workspace) = fixture("tools-cmd-sha256");
+        let scripts = root.join("scripts");
+        fs::create_dir_all(&scripts).unwrap();
+        let script = scripts.join("hello.sh");
+        let body = b"#!/bin/sh\necho pinned-ok\n";
+        fs::write(&script, body).unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut digest = String::with_capacity(64);
+        for b in Sha256::digest(body) {
+            use std::fmt::Write as _;
+            let _ = write!(digest, "{b:02x}");
+        }
+
+        let prepared = prepare(&call(
+            "pin-ok",
+            RUN_COMMAND,
+            json!({"argv": ["./scripts/hello.sh"]}),
+        ))
+        .unwrap();
+        let auth = crate::tool_policy::AuthorizedCall::from_approve(
+            crate::tool_policy::Verdict::Approve {
+                rule_id: "pinned".into(),
+            },
         )
         .unwrap();
 
-        let prepared = prepare(&call(
-            "rf1",
-            READ_FILES,
-            json!({
-                "files": [
-                    {"path": "huge.txt", "limit": 1000},
-                    {"path": "a.txt", "offset": 2, "limit": 2},
-                    {"path": "missing.txt"},
-                    {"path": "b.txt"}
-                ]
-            }),
-        ))
+        let ok = execute(
+            &auth,
+            &prepared,
+            &workspace,
+            &crate::skills::Catalog::default(),
+            &[],
+            Some(&digest),
+            &NEVER,
+            |_| {},
+        )
         .unwrap();
-        assert_eq!(
-            prepared.policy_paths(),
-            vec!["huge.txt", "a.txt", "missing.txt", "b.txt"]
-        );
+        assert!(ok.content.contains("pinned-ok"), "{}", ok.content);
 
-        let out = run_text(&prepared, &workspace).unwrap();
-        let shown = out.lines().filter(|line| line.contains(" | line-")).count();
-        assert!(shown > 0 && shown < 1000);
-        assert!(out.starts_with(&format!("=== huge.txt ===\n[lines 1-{shown} of 1200]\n")));
-        assert!(out.contains(&format!("next offset={}]", shown + 1)));
-        assert!(
-            out.contains("[file output truncated to fit batch budget"),
-            "expected huge.txt to be fair-share truncated:\n{out}"
-        );
-        assert!(out.contains("=== a.txt ===\n[lines 2-3 of 3]\n2 | alpha2\n3 | alpha3"));
-        assert!(out.contains("=== missing.txt ===\n[error:"));
-        assert!(
-            out.contains("=== b.txt ===\n[lines 1-2 of 2]\n1 | beta1\n2 | beta2"),
-            "huge.txt must not starve b.txt:\n{out}"
-        );
+        // Tampering fails closed before spawn (ran == Some(false)).
+        fs::write(&script, b"#!/bin/sh\necho tampered\n").unwrap();
+        let err = execute(
+            &auth,
+            &prepared,
+            &workspace,
+            &crate::skills::Catalog::default(),
+            &[],
+            Some(&digest),
+            &NEVER,
+            |_| {},
+        )
+        .err()
+        .expect("tampered executable must fail closed");
+        assert_eq!(err.ran, Some(false));
+        assert!(err.message.contains("SHA-256 mismatch"), "{}", err.message);
 
-        // Reject empty and oversized batches (>16).
-        assert!(prepare(&call("rf-empty", READ_FILES, json!({"files": []}))).is_err());
-        let too_many: Vec<Value> = (0..17)
-            .map(|i| json!({"path": format!("f{i}.txt")}))
-            .collect();
-        assert!(prepare(&call("rf-max", READ_FILES, json!({"files": too_many}))).is_err());
-
-        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
@@ -4186,112 +3571,6 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
-    #[test]
-    fn inspect_source_supports_markdown_toml_and_yaml_outlines_and_read_symbol() {
-        let root = crate::fixture_directory::create_unique_fixture_directory("tools-doc-nav");
-        fs::write(
-            root.join("SPEC.md"),
-            "---\ntitle: Spec\n---\n# Architecture\n\n```sh\n# fake heading\n```\n\n## Policy Engine\n\nRules live here.\n\n## Runtime\n\nLoop lives here.\n",
-        )
-        .unwrap();
-        fs::write(
-            root.join("Cargo.toml"),
-            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n\n[dependencies]\nserde = \"=1.0.230\"\n",
-        )
-        .unwrap();
-        fs::write(
-            root.join("config.yaml"),
-            "version: 2\nmodes:\n  read:\n    allow: []\n  write:\n    allow: []\n",
-        )
-        .unwrap();
-        let workspace = Workspace::open(
-            &root,
-            &crate::directories::Directories::single_root(root.join(".state")),
-        )
-        .unwrap();
-
-        // Markdown outline ignores fenced # comment
-        let md_outline = prepare(&call(
-            "md1",
-            "inspect_source",
-            json!({"operation": "outline", "language": "markdown", "source": "SPEC.md"}),
-        ))
-        .unwrap();
-        let out: Value = serde_json::from_str(&run_text(&md_outline, &workspace).unwrap()).unwrap();
-        let names: Vec<&str> = out["declarations"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|d| d["name"].as_str().unwrap())
-            .collect();
-        assert_eq!(
-            names,
-            vec!["frontmatter", "Architecture", "Policy Engine", "Runtime"]
-        );
-
-        // Markdown read_symbol matches by slug
-        let md_sym = prepare(&call(
-            "md2",
-            "inspect_source",
-            json!({
-                "operation": "read_symbol",
-                "language": "markdown",
-                "source": "SPEC.md",
-                "symbol": "policy-engine"
-            }),
-        ))
-        .unwrap();
-        let sym: Value = serde_json::from_str(&run_text(&md_sym, &workspace).unwrap()).unwrap();
-        assert_eq!(sym["matches"].as_array().unwrap().len(), 1);
-        assert!(sym["matches"][0]["content"]
-            .as_str()
-            .unwrap()
-            .contains("Rules live here."));
-
-        // TOML read_symbol
-        let toml_sym = prepare(&call(
-            "tm1",
-            "inspect_source",
-            json!({
-                "operation": "read_symbol",
-                "language": "toml",
-                "source": "Cargo.toml",
-                "symbol": "dependencies"
-            }),
-        ))
-        .unwrap();
-        let tsym: Value = serde_json::from_str(&run_text(&toml_sym, &workspace).unwrap()).unwrap();
-        assert!(tsym["matches"][0]["content"]
-            .as_str()
-            .unwrap()
-            .contains("serde = \"=1.0.230\""));
-
-        // YAML outline
-        let yaml_outline = prepare(&call(
-            "ym1",
-            "inspect_source",
-            json!({"operation": "outline", "language": "yaml", "source": "config.yaml"}),
-        ))
-        .unwrap();
-        let yout: Value =
-            serde_json::from_str(&run_text(&yaml_outline, &workspace).unwrap()).unwrap();
-        assert!(yout["declarations"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|d| d["name"] == "modes"));
-
-        // trace_entry_point rejected on document languages
-        assert!(prepare(&call(
-            "md-trace",
-            "inspect_source",
-            json!({"operation": "trace_entry_point", "language": "markdown", "source": "SPEC.md"}),
-        ))
-        .is_err());
-
-        fs::remove_dir_all(root).unwrap();
-    }
-
     fn init_git_repo_with_commits(root: &std::path::Path) -> git2::Repository {
         let repo = git2::Repository::init(root).unwrap();
         let sig = git2::Signature::now("Test Author", "test@example.com").unwrap();
@@ -4342,59 +3621,6 @@ mod tests {
         .unwrap();
         commit_all(&repo, "bump engine return value");
         repo
-    }
-
-    #[test]
-    fn inspect_repo_returns_tree_manifests_docs_git_and_symbols() {
-        let root = crate::fixture_directory::create_unique_fixture_directory("tools-inspect-repo");
-        let repo_dir = root.join("repo");
-        fs::create_dir_all(&repo_dir).unwrap();
-        let _repo = init_git_repo_with_commits(&repo_dir);
-        // Make README.md dirty
-        fs::write(
-            repo_dir.join("README.md"),
-            "# Demo Repo\n\n## Overview\n\nUpdated.\n",
-        )
-        .unwrap();
-
-        let workspace = Workspace::open(
-            &repo_dir,
-            &crate::directories::Directories::single_root(root.join("state")),
-        )
-        .unwrap();
-
-        let prepared = prepare(&call(
-            "ir1",
-            INSPECT_REPO,
-            json!({"depth": 3, "include_docs": true, "include_git": true, "include_symbols": true}),
-        ))
-        .unwrap();
-        let out: Value = serde_json::from_str(&run_text(&prepared, &workspace).unwrap()).unwrap();
-        assert_eq!(out["path"], ".");
-        assert!(out["manifests"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|m| m["path"] == "Cargo.toml" && m["summary"]["name"] == "demo-repo"));
-        assert!(out["docs"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|d| d["path"] == "docs/SPEC.md"));
-        assert_eq!(out["git"]["dirty_entries"], 1);
-        assert_eq!(out["git"]["recent_commits"].as_array().unwrap().len(), 2);
-        assert!(out["symbols"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|s| s["path"] == "src/lib.rs"
-                && s["symbols"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|sym| sym == "fn run_engine")));
-
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -4520,88 +3746,6 @@ mod tests {
             json!({"operation": "diff", "target": "HEAD"}),
         ))
         .is_err());
-
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn read_pdf_tool_inspects_reads_and_searches_workspace_pdf() {
-        let root = crate::fixture_directory::create_unique_fixture_directory("tools-read-pdf");
-        // Minimal valid 2-page PDF.
-        let mut pdf = Vec::new();
-        pdf.extend_from_slice(b"%PDF-1.4\n");
-        let off1 = pdf.len();
-        pdf.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
-        let off2 = pdf.len();
-        pdf.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Count 2 /Kids [3 0 R 5 0 R] /Resources << /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >> >>\nendobj\n");
-        let off3 = pdf.len();
-        pdf.extend_from_slice(
-            b"3 0 obj\n<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>\nendobj\n",
-        );
-        let s1 = b"BT /F1 12 Tf 72 720 Td (Page One Summary) Tj ET";
-        let off4 = pdf.len();
-        pdf.extend_from_slice(format!("4 0 obj\n<< /Length {} >>\nstream\n", s1.len()).as_bytes());
-        pdf.extend_from_slice(s1);
-        pdf.extend_from_slice(b"\nendstream\nendobj\n");
-        let off5 = pdf.len();
-        pdf.extend_from_slice(
-            b"5 0 obj\n<< /Type /Page /Parent 2 0 R /Contents 6 0 R >>\nendobj\n",
-        );
-        let s2 = b"BT /F1 12 Tf 72 720 Td (Register UART_CTRL at 0x4000) Tj ET";
-        let off6 = pdf.len();
-        pdf.extend_from_slice(format!("6 0 obj\n<< /Length {} >>\nstream\n", s2.len()).as_bytes());
-        pdf.extend_from_slice(s2);
-        pdf.extend_from_slice(b"\nendstream\nendobj\n");
-        let xref = pdf.len();
-        pdf.extend_from_slice(
-            format!(
-                "xref\n0 7\n0000000000 65535 f \n{off1:010} 00000 n \n{off2:010} 00000 n \n{off3:010} 00000 n \n{off4:010} 00000 n \n{off5:010} 00000 n \n{off6:010} 00000 n \ntrailer\n<< /Size 7 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n"
-            )
-            .as_bytes(),
-        );
-        fs::create_dir_all(root.join("docs")).unwrap();
-        fs::write(root.join("docs/manual.pdf"), &pdf).unwrap();
-
-        let workspace = Workspace::open(
-            &root,
-            &crate::directories::Directories::single_root(root.join(".state")),
-        )
-        .unwrap();
-
-        let inspect = prepare(&call(
-            "pdf1",
-            READ_PDF,
-            json!({"path": "docs/manual.pdf", "operation": "inspect"}),
-        ))
-        .unwrap();
-        let meta: Value = serde_json::from_str(&run_text(&inspect, &workspace).unwrap()).unwrap();
-        assert_eq!(meta["pages"], 2);
-        assert!(meta["preview_page_1"]
-            .as_str()
-            .unwrap()
-            .contains("Page One Summary"));
-
-        let search = prepare(&call(
-            "pdf2",
-            READ_PDF,
-            json!({"path": "docs/manual.pdf", "operation": "search", "query": "UART_CTRL"}),
-        ))
-        .unwrap();
-        let hits: Value = serde_json::from_str(&run_text(&search, &workspace).unwrap()).unwrap();
-        assert_eq!(hits["matches"][0]["page"], 2);
-
-        let read_p2 = prepare(&call(
-            "pdf3",
-            READ_PDF,
-            json!({"path": "docs/manual.pdf", "pages": "2"}),
-        ))
-        .unwrap();
-        let body = run_text(&read_p2, &workspace).unwrap();
-        assert!(body.contains("--- Page 2 of 2 ---"));
-        assert!(body.contains("Register UART_CTRL at 0x4000"));
-
-        // Path traversal rejected
-        assert!(prepare(&call("pdf-esc", READ_PDF, json!({"path": "../etc/a.pdf"}))).is_err());
 
         fs::remove_dir_all(root).unwrap();
     }
@@ -4991,120 +4135,6 @@ mod timing {
             .unwrap(),
         };
         assert!(prepare(&huge_batch).is_err());
-    }
-
-    #[cfg(feature = "tools-hdl")]
-    #[test]
-    fn hardware_policy_paths_include_secondary_and_lockfile_paths() {
-        let diff_call = ToolCall {
-            id: "1".into(),
-            name: INSPECT_HARDWARE.into(),
-            arguments: serde_json::from_value(json!({
-                "operation": "waveform_diff",
-                "path": "sim/golden.vcd",
-                "candidate_path": "secret/candidate.vcd",
-                "signals": ["clk"]
-            }))
-            .unwrap(),
-        };
-        let prepared = prepare(&diff_call).unwrap();
-        assert_eq!(
-            prepared.policy_paths(),
-            vec!["sim/golden.vcd", "secret/candidate.vcd"]
-        );
-
-        #[cfg(feature = "tools-ip")]
-        {
-            let explicit_lock = ToolCall {
-                id: "2".into(),
-                name: INSPECT_HARDWARE.into(),
-                arguments: serde_json::from_value(json!({
-                    "operation": "ip_check",
-                    "path": "ip/top/ahi.ip.toml",
-                    "lockfile_path": "secret/other.lock"
-                }))
-                .unwrap(),
-            };
-            assert_eq!(
-                prepare(&explicit_lock).unwrap().policy_paths(),
-                vec!["ip/top/ahi.ip.toml", "secret/other.lock"]
-            );
-
-            let implicit_lock = ToolCall {
-                id: "3".into(),
-                name: INSPECT_HARDWARE.into(),
-                arguments: serde_json::from_value(json!({
-                    "operation": "ip_check",
-                    "path": "ip/top/ahi.ip.toml"
-                }))
-                .unwrap(),
-            };
-            assert_eq!(
-                prepare(&implicit_lock).unwrap().policy_paths(),
-                vec!["ip/top/ahi.ip.toml", "ip/top/ahi.ip.lock"]
-            );
-        }
-    }
-
-    #[cfg(feature = "tools-signal")]
-    #[test]
-    fn signal_policy_paths_include_candidate_path() {
-        let compare_call = ToolCall {
-            id: "1".into(),
-            name: INSPECT_SIGNAL.into(),
-            arguments: serde_json::from_value(json!({
-                "operation": "compare_golden",
-                "path": "captures/golden.csv",
-                "candidate_path": "secret/cand.csv"
-            }))
-            .unwrap(),
-        };
-        let prepared = prepare(&compare_call).unwrap();
-        assert_eq!(
-            prepared.policy_paths(),
-            vec!["captures/golden.csv", "secret/cand.csv"]
-        );
-    }
-
-    #[test]
-    fn read_symbol_over_64kib_returns_bounded_slice_with_coordinates_and_next_offset() {
-        let dir = crate::fixture_directory::create_unique_fixture_directory("big-symbol");
-        let mut src = String::from("fn huge_fn() {\n");
-        for i in 0..1200 {
-            src.push_str(&format!("    let line_{i:04} = \"{}\";\n", "x".repeat(64)));
-        }
-        src.push_str("}\n");
-        std::fs::write(dir.join("big.rs"), &src).unwrap();
-        let state = crate::directories::Directories::single_root(dir.join("state"));
-        let workspace = Workspace::open(&dir, &state).unwrap();
-        let call = ToolCall {
-            id: "1".into(),
-            name: INSPECT_SOURCE.into(),
-            arguments: serde_json::from_value(json!({
-                "operation": "read_symbol",
-                "language": "rust",
-                "source": "big.rs",
-                "symbol": "huge_fn"
-            }))
-            .unwrap(),
-        };
-        let prepared = prepare(&call).unwrap();
-        let Arguments::SourceNavigation(query) = &prepared.arguments else {
-            panic!("expected SourceNavigation");
-        };
-        let out = source_navigation::run(&workspace, "", query, &AtomicBool::new(false)).unwrap();
-        assert!(out.len() <= search_files::MAX_OUTPUT_BYTES);
-        let parsed: Value = serde_json::from_str(&out).unwrap();
-        assert_eq!(parsed["truncated"], json!(true));
-        let m = &parsed["matches"][0];
-        assert_eq!(m["name"], json!("huge_fn"));
-        assert_eq!(m["start_line"], json!(1));
-        assert_eq!(m["end_line"], json!(1202));
-        assert_eq!(m["truncated"], json!(true));
-        let next_offset = m["next_offset"].as_u64().unwrap();
-        assert!(next_offset > 1 && next_offset < 1202, "{next_offset}");
-        assert!(!m["content"].as_str().unwrap().is_empty());
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
 

@@ -1,0 +1,17 @@
+version: 1
+name: ahi-signal
+program: ahi-signal
+summary: Inspect DSP captures (.npy/.csv/.cf32/.cs16/.hex), FFT peaks, fixed-point checks, and PCAP/bit frames
+introspect: true
+read_only:
+  - stats
+  - compare-golden
+  - fft-peaks
+  - check-fixed-point
+  - pcap-summary
+  - decode-frame
+  - diff-frames
+ask: []
+deny: []
+working_dirs:
+  - .

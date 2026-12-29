@@ -1,5 +1,3 @@
-#[cfg(feature = "ip")]
-mod ip;
 mod precommit;
 mod terminal_host;
 mod tool_policy;
@@ -101,12 +99,6 @@ enum Command {
     Precommit {
         #[command(subcommand)]
         command: precommit::Command,
-    },
-    /// Manage Verilog/SystemVerilog IP cores (`ahi.ip.toml`, `ahi.ip.lock`, filelists, TCL).
-    #[cfg(feature = "ip")]
-    Ip {
-        #[command(subcommand)]
-        command: ip::Command,
     },
     /// Deprecated: use `ahi precommit run` with the same arguments.
     ///
@@ -404,14 +396,8 @@ enum HooksCommand {
 
 #[derive(Subcommand)]
 enum ToolsCommand {
-    /// Print offline installation and verification instructions for source analyzers, build tools, and SSH.
+    /// Print offline installation and verification instructions for loadable CLIs, build tools, and SSH.
     Setup,
-    /// Print build context as JSON from scoped evidence in the current checkout.
-    InspectBuildContext {
-        /// JSON query accepted by the inspect_build_context tool.
-        #[arg(value_name = "QUERY_JSON")]
-        query: String,
-    },
     /// Print a shipped policy for the working directory; write it with --write (see `ahi tools examples list`).
     ///
     /// In a terminal each rule is painted with the chat's colors for its
@@ -492,8 +478,6 @@ pub fn run() -> ExitCode {
         }
         Command::TerminalHost(options) => ExitCode::from(terminal_host::run(options)),
         Command::Precommit { command } => precommit::dispatch(&cli, command),
-        #[cfg(feature = "ip")]
-        Command::Ip { command } => ip::dispatch(command),
         Command::Run(args) => precommit::run_precommit(&cli, args),
         Command::ListChecks(args) => precommit::list_checks(&args.format),
         Command::Explain(args) => precommit::explain(&args.id),
@@ -537,14 +521,6 @@ pub fn run() -> ExitCode {
                 print!("{}", include_str!("../../docs/ANALYSIS_TOOLS.md"));
                 ExitCode::SUCCESS
             }
-            ToolsCommand::InspectBuildContext { query } => with_directories(&cli, |state| {
-                let directory = env::current_dir()
-                    .map_err(|_| crate::Error::new("cannot resolve inspection directory"))?;
-                let result =
-                    crate::tools::build_context::inspect_operator(&directory, &state, query)?;
-                println!("{result}");
-                Ok(0)
-            }),
             ToolsCommand::Init {
                 example,
                 interactive,
@@ -782,24 +758,6 @@ fn tui(
             }
             ExitCode::from(u8::from(output.refresh_failed))
         }
-        Err(err) => {
-            eprintln!("error: {err}");
-            ExitCode::from(1)
-        }
-    }
-}
-
-/// Resolve the directories, run `body`, and turn its result into an exit code.
-fn with_directories(cli: &Cli, body: impl FnOnce(Directories) -> crate::Result<u8>) -> ExitCode {
-    let state = match directories(cli) {
-        Ok(dirs) => dirs,
-        Err(err) => {
-            eprintln!("error: {err}");
-            return ExitCode::from(1);
-        }
-    };
-    match body(state) {
-        Ok(code) => ExitCode::from(code),
         Err(err) => {
             eprintln!("error: {err}");
             ExitCode::from(1)

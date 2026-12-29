@@ -285,7 +285,8 @@ fn execute(state: &Directories, options: &Options) -> Outcome<Exit> {
         }
     }
     if let Some(tools) = &options.tools {
-        crate::agent::check_actions_file(tools).map_err(|err| (Exit::Policy, err.to_string()))?;
+        crate::agent::check_actions_file(tools, Some(&state.config))
+            .map_err(|err| (Exit::Policy, err.to_string()))?;
     }
     let thinking = if options.thinking.is_none() && options.session.is_none() {
         let (level, notice) = crate::agent::thinking::exec_preference(state, &selection);

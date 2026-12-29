@@ -1,5 +1,6 @@
 //! Parse and load operator-authored tool policy.
 
+use super::cli_packs::CliPackCatalog;
 use super::{
     normalize_relative_path, ActionKind, ActionPolicy, Effect, ToolRule, COMMAND_TOOL,
     DELEGATE_TOOL, FILE_NAME, RETIRED_FILE_NAME, SKILL_TOOL, WRITE_TOOLS,
@@ -13,6 +14,14 @@ use std::{fs, path::Path};
 /// retired `ahi.tools.yaml` is an error so a renamed allowlist is never
 /// silently ignored.
 pub(crate) fn load(root: &Path, builtin_tools: &[&str]) -> Result<Option<ActionPolicy>> {
+    load_with_config_dir(root, None, builtin_tools)
+}
+
+pub(crate) fn load_with_config_dir(
+    root: &Path,
+    config_dir: Option<&Path>,
+    builtin_tools: &[&str],
+) -> Result<Option<ActionPolicy>> {
     let retired = root.join(RETIRED_FILE_NAME);
     if retired.is_file() {
         return Err(Error::new(format!(
@@ -33,21 +42,39 @@ pub(crate) fn load(root: &Path, builtin_tools: &[&str]) -> Result<Option<ActionP
     }
     match path.symlink_metadata() {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        _ => load_file(&path, builtin_tools).map(Some),
+        _ => {
+            let packs = CliPackCatalog::discover(root, config_dir);
+            read_with_packs(&path, &path.display().to_string(), builtin_tools, &packs).map(Some)
+        }
     }
 }
 
 /// Load the policy file the operator named (`ahi tui --tools`). Unlike the
 /// working-directory lookup, a missing or unreadable file is an error: the
 /// operator asked for this file, so its absence implies nothing.
-pub(crate) fn load_file(path: &Path, builtin_tools: &[&str]) -> Result<ActionPolicy> {
-    read(path, &path.display().to_string(), builtin_tools)
+pub(crate) fn load_file_with_config_dir(
+    path: &Path,
+    config_dir: Option<&Path>,
+    builtin_tools: &[&str],
+) -> Result<ActionPolicy> {
+    let base = path.parent().unwrap_or_else(|| Path::new("."));
+    let packs = CliPackCatalog::discover(base, config_dir);
+    read_with_packs(path, &path.display().to_string(), builtin_tools, &packs)
 }
 
-fn read(path: &Path, origin: &str, builtin_tools: &[&str]) -> Result<ActionPolicy> {
+pub(crate) fn load_file(path: &Path, builtin_tools: &[&str]) -> Result<ActionPolicy> {
+    load_file_with_config_dir(path, None, builtin_tools)
+}
+
+fn read_with_packs(
+    path: &Path,
+    origin: &str,
+    builtin_tools: &[&str],
+    packs: &CliPackCatalog,
+) -> Result<ActionPolicy> {
     let text = fs::read_to_string(path)
         .map_err(|err| Error::new(format!("failed to read {origin}: {err}")))?;
-    parse(&text, origin, builtin_tools)
+    parse_with_packs(&text, origin, builtin_tools, packs)
 }
 
 #[derive(Deserialize)]
@@ -78,6 +105,9 @@ struct RawRule {
     /// `command` only: optional operator-authored one-line CLI summary.
     #[serde(default)]
     summary: Option<String>,
+    /// `command` only: optional 64-hex SHA-256 digest pin for a workspace-relative executable.
+    #[serde(default)]
+    command_sha256: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -110,7 +140,17 @@ struct RawMatch {
 
 const PLANNED_KINDS: [&str; 3] = ["vcs_push", "outbound_message", "pre_commit"];
 
+#[cfg(test)]
 pub(crate) fn parse(src: &str, origin: &str, builtin_tools: &[&str]) -> Result<ActionPolicy> {
+    parse_with_packs(src, origin, builtin_tools, &CliPackCatalog::default())
+}
+
+pub(crate) fn parse_with_packs(
+    src: &str,
+    origin: &str,
+    builtin_tools: &[&str],
+    packs: &CliPackCatalog,
+) -> Result<ActionPolicy> {
     check_config_yaml(src, origin)?;
     #[derive(Deserialize)]
     struct Version {
@@ -119,7 +159,7 @@ pub(crate) fn parse(src: &str, origin: &str, builtin_tools: &[&str]) -> Result<A
     let version: Version = crate::yaml_safe::typed(src, origin)?;
     if version.version == 2 {
         let file: compact::Modes = crate::yaml_safe::typed(src, origin)?;
-        return file.compile(origin, builtin_tools);
+        return file.compile(origin, builtin_tools, packs);
     }
     let raw: RawPolicy = crate::yaml_safe::typed(src, origin)?;
     compile_rules(raw, origin, builtin_tools)
@@ -166,6 +206,11 @@ fn compile_rules(raw: RawPolicy, origin: &str, builtin_tools: &[&str]) -> Result
         }
         if rule.action != "command" && rule.summary.is_some() {
             return Err(fail("summary applies only to action: command".into()));
+        }
+        if rule.action != "command" && rule.command_sha256.is_some() {
+            return Err(fail(
+                "command_sha256 applies only to action: command".into(),
+            ));
         }
         if rule.action != "delegate" && rule.matcher.local_profile.is_some() {
             return Err(fail(
@@ -414,6 +459,21 @@ fn compile_rules(raw: RawPolicy, origin: &str, builtin_tools: &[&str]) -> Result
             })?),
         };
         let summary = parse_cli_summary(rule.summary, origin, &format!("rule `{id}`: summary"))?;
+        let command_sha256 = if let Some(raw_sha) = rule.command_sha256 {
+            if rule.matcher.ssh_target.is_some() {
+                return Err(fail(
+                    "SSH commands do not support local command_sha256 pinning".into(),
+                ));
+            }
+            let program = argv
+                .as_ref()
+                .and_then(|tokens| tokens.first())
+                .map(String::as_str)
+                .unwrap_or("");
+            validate_command_sha256(Some(raw_sha), program, origin, &id)?
+        } else {
+            None
+        };
         rules.push(ToolRule {
             id,
             action,
@@ -422,6 +482,7 @@ fn compile_rules(raw: RawPolicy, origin: &str, builtin_tools: &[&str]) -> Result
             argv,
             exact_argv: rule.matcher.exact_argv,
             summary,
+            command_sha256,
             toolchain_env,
             ssh_target: rule.matcher.ssh_target,
             skill_script,
@@ -437,7 +498,11 @@ fn compile_rules(raw: RawPolicy, origin: &str, builtin_tools: &[&str]) -> Result
 
 const MAX_CLI_SUMMARY_CHARS: usize = 200;
 
-fn parse_cli_summary(raw: Option<String>, origin: &str, context: &str) -> Result<Option<String>> {
+pub(super) fn parse_cli_summary(
+    raw: Option<String>,
+    origin: &str,
+    context: &str,
+) -> Result<Option<String>> {
     let Some(raw) = raw else {
         return Ok(None);
     };
@@ -461,6 +526,32 @@ fn parse_cli_summary(raw: Option<String>, origin: &str, context: &str) -> Result
         )));
     }
     Ok(Some(normalized))
+}
+
+pub(super) fn validate_command_sha256(
+    raw: Option<String>,
+    program: &str,
+    origin: &str,
+    context: &str,
+) -> Result<Option<String>> {
+    let Some(digest) = raw else {
+        return Ok(None);
+    };
+    if digest.len() != 64
+        || !digest
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err(Error::new(format!(
+            "{origin}: `{context}`: command_sha256 must be 64 lowercase hexadecimal characters"
+        )));
+    }
+    if !program.contains('/') || normalize_relative_path(program).is_none() {
+        return Err(Error::new(format!(
+            "{origin}: `{context}`: command_sha256 requires a workspace-relative executable path containing `/` (got `{program}`)"
+        )));
+    }
+    Ok(Some(digest))
 }
 
 fn is_invisible_format(c: char) -> bool {

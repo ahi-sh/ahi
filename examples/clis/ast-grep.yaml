@@ -1,0 +1,18 @@
+version: 1
+name: ast-grep
+program: ast-grep
+summary: Structural AST code search and rewrite preview (use --json; rewrites require operator approval)
+introspect: true
+read_only:
+  - [run, --json]
+  - [scan, --json]
+ask:
+  - run
+  - scan
+deny:
+  - [run, -U]
+  - [run, --update-all]
+  - [scan, -U]
+  - [scan, --update-all]
+working_dirs:
+  - .

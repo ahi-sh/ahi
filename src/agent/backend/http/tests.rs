@@ -3874,11 +3874,10 @@ modes:
     assert!(!advertised_tools(&first).contains(&"load_skill".to_string()));
     let system_prompt = first["messages"][0]["content"].as_str().unwrap();
     assert!(
-        system_prompt.contains("\"argv_exact\":[\"printf\",\"--help\"]"),
+        system_prompt.contains("\"program\":\"printf\"")
+            && system_prompt
+                .contains("\"approve_exact\":[\"--help\",\"--version\",\"mutate --help\"]"),
         "{system_prompt}"
     );
-    assert!(
-        !system_prompt.contains("\"argv_exact\":[\"printf\",\"-h\"]"),
-        "{system_prompt}"
-    );
+    assert!(!system_prompt.contains("\"-h\""), "{system_prompt}");
 }

@@ -229,21 +229,14 @@ mod tests {
     #[test]
     fn tool_routing_guidance_follows_the_advertised_tools() {
         let tools = [
-            "inspect_repo",
             "list_dir",
             "find_files",
             "search_files",
             "read_file",
-            "inspect_source",
-            "read_pdf",
             "git_inspect",
-            "inspect_signal",
-            "inspect_hardware",
             "edit_files",
             "workspace_checkpoint",
             "run_command",
-            "preview_replacement",
-            "apply_replacement",
         ];
         let with_tools = Instructions {
             guidance: String::new(),
@@ -265,7 +258,6 @@ mod tests {
         }
         .for_turn("Policy", Path::new("/tmp/repo"), &["read_file"], "");
         assert!(restricted.contains("slices"));
-        assert!(!restricted.contains("read_files"));
         assert!(!restricted.contains("search_files"));
 
         let without_tools = Instructions {
@@ -274,8 +266,7 @@ mod tests {
         .for_turn("Plan", Path::new("/tmp/repo"), &[], "");
         assert!(without_tools.starts_with(crate::system_prompt::CORE));
         assert!(without_tools.contains("No tools available."));
-        assert!(!without_tools.contains("inspect_repo"));
-        assert!(!without_tools.contains("read_pdf"));
-        assert!(!without_tools.contains("inspect_signal"));
+        assert!(!without_tools.contains("git_inspect"));
+        assert!(!without_tools.contains("run_command"));
     }
 }
