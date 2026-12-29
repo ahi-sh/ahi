@@ -46,6 +46,8 @@ impl SubcommandPrefix {
 #[serde(deny_unknown_fields)]
 struct CliTool {
     program: String,
+    #[serde(default)]
+    summary: Option<String>,
     #[serde(default = "default_true")]
     introspect: bool,
     #[serde(default)]
@@ -147,6 +149,7 @@ impl Modes {
                         ask,
                         sandbox: None,
                         toolchain_env: env,
+                        summary: None,
                     });
                 };
                 for tool in grants.tools {
@@ -370,17 +373,24 @@ fn compile_cli_tool(cli: CliTool, origin: &str, rules: &mut Vec<RawRule>) -> Res
         Ok(out)
     };
 
+    let summary = parse_cli_summary(
+        cli.summary,
+        origin,
+        &format!("cli_tools.summary for `{}`", cli.program),
+    )?;
     let read_only = parse_prefixes(cli.read_only, "read_only")?;
     let ask = parse_prefixes(cli.ask, "ask")?;
     let deny = parse_prefixes(cli.deny, "deny")?;
 
-    let mut expanded: Vec<(&'static str, Effect, bool, Vec<String>)> = Vec::new();
+    // (label, effect, ask, exact_argv, argv)
+    let mut expanded: Vec<(&'static str, Effect, bool, bool, Vec<String>)> = Vec::new();
     if cli.introspect {
         for flag in ["--help", "-h", "--version", "-V"] {
             expanded.push((
                 "cli-introspect",
                 Effect::Approve,
                 false,
+                true,
                 vec![cli.program.clone(), flag.to_string()],
             ));
         }
@@ -388,18 +398,18 @@ fn compile_cli_tool(cli: CliTool, origin: &str, rules: &mut Vec<RawRule>) -> Res
             for flag in ["--help", "-h"] {
                 let mut probe = prefix.clone();
                 probe.push(flag.to_string());
-                expanded.push(("cli-introspect", Effect::Approve, false, probe));
+                expanded.push(("cli-introspect", Effect::Approve, false, true, probe));
             }
         }
     }
     for prefix in read_only {
-        expanded.push(("cli-read", Effect::Approve, false, prefix));
+        expanded.push(("cli-read", Effect::Approve, false, false, prefix));
     }
     for prefix in ask {
-        expanded.push(("cli-ask", Effect::Approve, true, prefix));
+        expanded.push(("cli-ask", Effect::Approve, true, false, prefix));
     }
     for prefix in deny {
-        expanded.push(("cli-deny", Effect::Deny, false, prefix));
+        expanded.push(("cli-deny", Effect::Deny, false, false, prefix));
     }
 
     if expanded.len().saturating_mul(cli.working_dirs.len()) > 1024 {
@@ -413,7 +423,7 @@ fn compile_cli_tool(cli: CliTool, origin: &str, rules: &mut Vec<RawRule>) -> Res
     } else {
         Some(cli.toolchain_env)
     };
-    for (label, effect, ask_flag, argv) in expanded {
+    for (label, effect, ask_flag, exact_argv, argv) in expanded {
         for dir in &cli.working_dirs {
             let id = format!("{label}-{}", rules.len() + 1);
             rules.push(RawRule {
@@ -422,6 +432,7 @@ fn compile_cli_tool(cli: CliTool, origin: &str, rules: &mut Vec<RawRule>) -> Res
                 matcher: RawMatch {
                     ssh_target: cli.ssh_target.clone(),
                     argv: Some(argv.clone()),
+                    exact_argv,
                     path: Some(dir.clone()),
                     ..Default::default()
                 },
@@ -429,6 +440,9 @@ fn compile_cli_tool(cli: CliTool, origin: &str, rules: &mut Vec<RawRule>) -> Res
                 ask: ask_flag,
                 sandbox: None,
                 toolchain_env: env.clone(),
+                summary: (effect == Effect::Approve)
+                    .then(|| summary.clone())
+                    .flatten(),
             });
         }
     }

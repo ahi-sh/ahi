@@ -506,6 +506,8 @@ proptest! {
                         tools: vec![tool.as_str().into()],
                         path: Some(prefix.into()),
                         argv: None,
+                        exact_argv: false,
+                        summary: None,
                         ssh_target: None,
                         skill_script: None,
                         toolchain_env: Vec::new(),

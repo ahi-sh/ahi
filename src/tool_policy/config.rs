@@ -75,6 +75,9 @@ struct RawRule {
     /// `command` only.
     #[serde(default)]
     toolchain_env: Option<Vec<String>>,
+    /// `command` only: optional operator-authored one-line CLI summary.
+    #[serde(default)]
+    summary: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -89,6 +92,9 @@ struct RawMatch {
     /// `command` only: the argv prefix, required.
     #[serde(default)]
     argv: Option<Vec<String>>,
+    /// `command` only: require `argv` to match the full token list exactly.
+    #[serde(default)]
+    exact_argv: bool,
     #[serde(default)]
     ssh_target: Option<String>,
     #[serde(default)]
@@ -152,6 +158,14 @@ fn compile_rules(raw: RawPolicy, origin: &str, builtin_tools: &[&str]) -> Result
             if rule.toolchain_env.is_some() {
                 return Err(fail("toolchain_env applies only to action: command".into()));
             }
+        }
+        if rule.action != "command" && rule.matcher.exact_argv {
+            return Err(fail(
+                "match.exact_argv applies only to action: command".into(),
+            ));
+        }
+        if rule.action != "command" && rule.summary.is_some() {
+            return Err(fail("summary applies only to action: command".into()));
         }
         if rule.action != "delegate" && rule.matcher.local_profile.is_some() {
             return Err(fail(
@@ -399,12 +413,15 @@ fn compile_rules(raw: RawPolicy, origin: &str, builtin_tools: &[&str]) -> Result
                 fail("match.path must be relative to the repository, without `..`".into())
             })?),
         };
+        let summary = parse_cli_summary(rule.summary, origin, &format!("rule `{id}`: summary"))?;
         rules.push(ToolRule {
             id,
             action,
             tools,
             path,
             argv,
+            exact_argv: rule.matcher.exact_argv,
+            summary,
             toolchain_env,
             ssh_target: rule.matcher.ssh_target,
             skill_script,
@@ -416,4 +433,46 @@ fn compile_rules(raw: RawPolicy, origin: &str, builtin_tools: &[&str]) -> Result
         rules,
         ..Default::default()
     })
+}
+
+const MAX_CLI_SUMMARY_CHARS: usize = 200;
+
+fn parse_cli_summary(raw: Option<String>, origin: &str, context: &str) -> Result<Option<String>> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    if raw
+        .chars()
+        .any(|c| (c.is_control() && !matches!(c, '\n' | '\r' | '\t')) || is_invisible_format(c))
+    {
+        return Err(Error::new(format!(
+            "{origin}: {context} cannot contain control or invisible formatting characters"
+        )));
+    }
+    let normalized = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.is_empty() {
+        return Err(Error::new(format!(
+            "{origin}: {context} must be a non-empty single-line description"
+        )));
+    }
+    if normalized.chars().count() > MAX_CLI_SUMMARY_CHARS {
+        return Err(Error::new(format!(
+            "{origin}: {context} exceeds {MAX_CLI_SUMMARY_CHARS} characters"
+        )));
+    }
+    Ok(Some(normalized))
+}
+
+fn is_invisible_format(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{061C}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2069}'
+            | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+    )
 }

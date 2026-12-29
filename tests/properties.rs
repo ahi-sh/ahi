@@ -43,6 +43,8 @@ fn arb_rule(id_idx: usize) -> impl Strategy<Value = ToolRule> {
                 tools: vec![tool.to_string()],
                 path,
                 argv,
+                exact_argv: false,
+                summary: None,
                 ssh_target: None,
                 skill_script: None,
                 toolchain_env: Vec::new(),
@@ -110,6 +112,8 @@ proptest! {
             tools: vec![tool.to_string()],
             path: Some(path.clone()),
             argv: Some(argv.clone()),
+            exact_argv: false,
+            summary: None,
             ssh_target: None,
             skill_script: None,
             toolchain_env: Vec::new(),
@@ -145,6 +149,8 @@ proptest! {
             tools: vec![extra_tool.to_string()],
             path: extra_path,
             argv: extra_argv,
+            exact_argv: false,
+            summary: None,
             ssh_target: None,
             skill_script: None,
             toolchain_env: Vec::new(),
@@ -175,6 +181,8 @@ proptest! {
                     tools: vec![tool.to_string()],
                     path: None,
                     argv: None,
+                    exact_argv: false,
+                    summary: None,
                     ssh_target: None,
                     skill_script: None,
                     toolchain_env: Vec::new(),
@@ -187,6 +195,8 @@ proptest! {
                     tools: vec![tool.to_string()],
                     path: Some(prefix),
                     argv: None,
+                    exact_argv: false,
+                    summary: None,
                     ssh_target: None,
                     skill_script: None,
                     toolchain_env: Vec::new(),
@@ -200,6 +210,47 @@ proptest! {
         prop_assert_eq!(
             policy.evaluate(tool, &permuted, &[]),
             Verdict::Deny { rule_id: Some("deny-prefix".into()) }
+        );
+    }
+
+    #[test]
+    fn exact_argv_rule_never_matches_extra_or_fewer_tokens(
+        program in "[a-z0-9_-]{1,8}",
+        flag in prop_oneof![Just("--help"), Just("-h"), Just("--version"), Just("-V")],
+        extra in prop::collection::vec("[a-z0-9_-]{1,8}", 1..4),
+    ) {
+        let exact = vec![program.clone(), flag.to_string()];
+        let policy = ActionPolicy {
+            rules: vec![ToolRule {
+                id: "introspect".into(),
+                action: ActionKind::Command,
+                tools: vec!["run_command".into()],
+                path: None,
+                argv: Some(exact.clone()),
+                exact_argv: true,
+                summary: None,
+                ssh_target: None,
+                skill_script: None,
+                toolchain_env: Vec::new(),
+                effect: Effect::Approve,
+                ask: false,
+            }],
+            ..ActionPolicy::default()
+        };
+        let approved = matches!(
+            policy.evaluate("run_command", "", &exact),
+            Verdict::Approve { .. }
+        );
+        prop_assert!(approved);
+        let mut extended = exact;
+        extended.extend(extra);
+        prop_assert_eq!(
+            policy.evaluate("run_command", "", &extended),
+            Verdict::Deny { rule_id: None }
+        );
+        prop_assert_eq!(
+            policy.evaluate("run_command", "", &[program]),
+            Verdict::Deny { rule_id: None }
         );
     }
 

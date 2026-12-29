@@ -1,24 +1,72 @@
-//! Concise, policy-derived summary of approved local CLIs for `run_command`.
+//! Concise, policy-derived summary of approved local and SSH CLIs for `run_command`.
 //!
-//! Only rules whose own `(path, argv)` is not shadowed by a deny rule appear.
-//! Unrestricted command policies (`argv: None`, e.g. built-in Trusted mode)
-//! return `None` rather than enumerating an open shell.
+//! Only rules whose own `(target, path, argv)` is not shadowed by a deny rule appear.
+//! Unrestricted local command policies (`argv: None`, e.g. built-in Trusted mode)
+//! omit the local CLI list rather than enumerating an open shell.
 
 use std::collections::BTreeMap;
 
-use super::{ActionKind, ActionPolicy, Effect, Verdict, COMMAND_TOOL};
+use super::{ActionKind, ActionPolicy, CommandCatalog, Effect, Verdict, COMMAND_TOOL};
 
 const MAX_CATALOG_BYTES: usize = 4 * 1024;
 
 #[derive(Default)]
 struct CliGroup {
+    summary: Option<String>,
     allow: Vec<String>,
     ask: Vec<String>,
 }
 
-/// Render a compact, bounded one-paragraph summary of local CLI programs and
-/// subcommand prefixes permitted by `policy` (without widening authority).
-pub(crate) fn cli_catalog_summary(policy: &ActionPolicy) -> Option<String> {
+/// Render a compact, bounded summary of local and/or active SSH CLI programs
+/// and subcommand prefixes permitted by `policy` (without widening authority).
+pub(crate) fn cli_catalog_summary(
+    policy: &ActionPolicy,
+    commands: &CommandCatalog,
+) -> Option<String> {
+    let mut out = String::new();
+    if commands.argv {
+        if let Some(items) = render_local_entries(policy, MAX_CATALOG_BYTES) {
+            out.push_str(" Local CLIs from policy (inspect with --help when allowed): ");
+            out.push_str(&items);
+            out.push('.');
+        }
+    }
+    if !commands.ssh_targets.is_empty() && out.len() + 40 < MAX_CATALOG_BYTES {
+        let budget = MAX_CATALOG_BYTES.saturating_sub(out.len());
+        if let Some(items) = render_ssh_entries(policy, &commands.ssh_targets, budget) {
+            out.push_str(" Remote SSH CLIs from policy: ");
+            out.push_str(&items);
+            out.push('.');
+        }
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+/// Concise operator-facing summary of local and SSH CLIs configured in `policy`,
+/// for `ahi doctor` and `ahi tools list`.
+pub(crate) fn doctor_cli_summary(policy: &ActionPolicy) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(local) = render_local_entries(policy, MAX_CATALOG_BYTES) {
+        parts.push(local);
+    }
+    let ssh_targets = policy.ssh_targets();
+    if !ssh_targets.is_empty() {
+        if let Some(remote) = render_ssh_entries(policy, &ssh_targets, MAX_CATALOG_BYTES) {
+            parts.push(format!("ssh: {remote}"));
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("; "))
+    }
+}
+
+fn render_local_entries(policy: &ActionPolicy, budget: usize) -> Option<String> {
     let mut groups: BTreeMap<(String, String), CliGroup> = BTreeMap::new();
     for rule in &policy.rules {
         if rule.action != ActionKind::Command || rule.effect != Effect::Approve {
@@ -44,14 +92,13 @@ pub(crate) fn cli_catalog_summary(policy: &ActionPolicy) -> Option<String> {
         ) {
             continue;
         }
-        let suffix = if argv.len() == 1 {
-            "*".to_string()
-        } else {
-            argv[1..].join(" ")
-        };
+        let suffix = argv_suffix(argv);
         let entry = groups
             .entry((program.clone(), path.to_string()))
             .or_default();
+        if entry.summary.is_none() {
+            entry.summary = rule.summary.clone();
+        }
         let target = if rule.ask {
             &mut entry.ask
         } else {
@@ -61,13 +108,82 @@ pub(crate) fn cli_catalog_summary(policy: &ActionPolicy) -> Option<String> {
             target.push(suffix);
         }
     }
-    if groups.is_empty() {
-        return None;
-    }
+    format_groups(
+        groups
+            .into_iter()
+            .map(|((program, path), group)| (None, program, path, group)),
+        budget,
+    )
+}
 
-    let mut out = String::from(" Local CLIs from policy (inspect with --help when allowed): ");
+fn render_ssh_entries(
+    policy: &ActionPolicy,
+    active_targets: &[String],
+    budget: usize,
+) -> Option<String> {
+    let mut groups: BTreeMap<(String, String, String), CliGroup> = BTreeMap::new();
+    for rule in &policy.rules {
+        if rule.action != ActionKind::SshCommand || rule.effect != Effect::Approve {
+            continue;
+        }
+        let Some(ssh_target) = rule.ssh_target.as_deref() else {
+            continue;
+        };
+        if !active_targets.iter().any(|name| name == ssh_target) {
+            continue;
+        }
+        let path = rule.path.as_deref().unwrap_or("");
+        let Some(argv) = rule.argv.as_deref() else {
+            continue;
+        };
+        let Some(program) = argv.first() else {
+            continue;
+        };
+        if matches!(
+            policy.evaluate_ssh(ssh_target, path, argv),
+            Verdict::Deny { .. }
+        ) {
+            continue;
+        }
+        let suffix = argv_suffix(argv);
+        let entry = groups
+            .entry((ssh_target.to_string(), program.clone(), path.to_string()))
+            .or_default();
+        if entry.summary.is_none() {
+            entry.summary = rule.summary.clone();
+        }
+        let bucket = if rule.ask {
+            &mut entry.ask
+        } else {
+            &mut entry.allow
+        };
+        if !bucket.contains(&suffix) {
+            bucket.push(suffix);
+        }
+    }
+    format_groups(
+        groups
+            .into_iter()
+            .map(|((target, program, path), group)| (Some(target), program, path, group)),
+        budget,
+    )
+}
+
+fn argv_suffix(argv: &[String]) -> String {
+    if argv.len() == 1 {
+        "*".to_string()
+    } else {
+        argv[1..].join(" ")
+    }
+}
+
+fn format_groups(
+    groups: impl IntoIterator<Item = (Option<String>, String, String, CliGroup)>,
+    budget: usize,
+) -> Option<String> {
+    let mut out = String::new();
     let mut first = true;
-    for ((program, path), mut group) in groups {
+    for (ssh_target, program, path, mut group) in groups {
         compact_probes(&mut group.allow);
         compact_probes(&mut group.ask);
         group.ask.retain(|item| !group.allow.contains(item));
@@ -78,11 +194,19 @@ pub(crate) fn cli_catalog_summary(policy: &ActionPolicy) -> Option<String> {
         if !first {
             item.push_str("; ");
         }
+        if let Some(target) = ssh_target {
+            item.push_str(&target);
+            item.push_str(": ");
+        }
         item.push_str(&program);
         if !path.is_empty() {
             item.push_str(" (in ");
             item.push_str(&path);
             item.push(')');
+        }
+        if let Some(summary) = group.summary.as_deref() {
+            item.push_str(" — ");
+            item.push_str(summary);
         }
         item.push_str(" [");
         let mut has_allow = false;
@@ -99,22 +223,25 @@ pub(crate) fn cli_catalog_summary(policy: &ActionPolicy) -> Option<String> {
             item.push_str(&group.ask.join(", "));
         }
         item.push(']');
-        if out.len() + item.len() + 5 > MAX_CATALOG_BYTES {
-            out.push_str("; ...");
+        if out.len() + item.len() + 64 > budget {
+            if !first {
+                out.push_str("; ...");
+            }
             break;
         }
         out.push_str(&item);
         first = false;
     }
     if first {
-        return None;
+        None
+    } else {
+        Some(out)
     }
-    out.push('.');
-    Some(out)
 }
 
 /// Drop short flag aliases (`-h`, `-V`, `<sub> -h`) when the corresponding
-/// long flag (`--help`, `--version`, `<sub> --help`) is already listed.
+/// long flag (`--help`, `--version`, `<sub> --help`) is already listed, and
+/// drop `<sub> --help` when `<sub>` itself is already allowed as a prefix.
 fn compact_probes(items: &mut Vec<String>) {
     let snapshot = items.clone();
     items.retain(|entry| {
@@ -126,7 +253,15 @@ fn compact_probes(items: &mut Vec<String>) {
         }
         if let Some(prefix) = entry.strip_suffix(" -h") {
             let long = format!("{prefix} --help");
-            if snapshot.iter().any(|other| other == &long) {
+            if snapshot
+                .iter()
+                .any(|other| other == &long || other == prefix)
+            {
+                return false;
+            }
+        }
+        if let Some(prefix) = entry.strip_suffix(" --help") {
+            if snapshot.iter().any(|other| other == prefix) {
                 return false;
             }
         }

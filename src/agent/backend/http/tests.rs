@@ -3810,6 +3810,7 @@ modes:
   cli:
     cli_tools:
       - program: printf
+        summary: Print formatted test fixture values
         read_only: [ok]
         ask: [mutate]
         deny: [blocked]
@@ -3819,6 +3820,16 @@ modes:
             ("c1", "run_command", json!({"argv": ["printf", "ok"]})),
             ("c2", "run_command", json!({"argv": ["printf", "blocked"]})),
             ("c3", "run_command", json!({"argv": ["printf", "unlisted"]})),
+            (
+                "c4",
+                "run_command",
+                json!({"argv": ["printf", "-h", "extra"]}),
+            ),
+            (
+                "c5",
+                "run_command",
+                json!({"argv": ["printf", "--help", "extra"]}),
+            ),
         ]),
         text_stream("done"),
     ]);
@@ -3826,10 +3837,18 @@ modes:
     let mut backend = fixture.backend();
     let events = collect(&mut backend, request());
     let outcomes = results(&events);
-    assert_eq!(outcomes.len(), 3);
+    assert_eq!(outcomes.len(), 5);
     assert_eq!(outcomes[0].1, 0, "approved read_only CLI runs");
     assert_eq!(outcomes[1].1, 126, "denied subcommand is blocked");
     assert_eq!(outcomes[2].1, 126, "unlisted subcommand is blocked");
+    assert_eq!(
+        outcomes[3].1, 126,
+        "trailing args after -h are blocked by exact_argv"
+    );
+    assert_eq!(
+        outcomes[4].1, 126,
+        "trailing args after --help are blocked by exact_argv"
+    );
 
     let received = server.join().unwrap();
     let first = request_body(&received[0]);
@@ -3846,9 +3865,20 @@ modes:
         "{run_cmd_desc}"
     );
     assert!(
-        run_cmd_desc.contains("printf [allow: --help, --version, mutate --help, ok; ask: mutate]"),
+        run_cmd_desc.contains(
+            "printf — Print formatted test fixture values [allow: --help, --version, mutate --help, ok; ask: mutate]"
+        ),
         "{run_cmd_desc}"
     );
     assert!(!run_cmd_desc.contains("blocked"), "{run_cmd_desc}");
     assert!(!advertised_tools(&first).contains(&"load_skill".to_string()));
+    let system_prompt = first["messages"][0]["content"].as_str().unwrap();
+    assert!(
+        system_prompt.contains("\"argv_exact\":[\"printf\",\"--help\"]"),
+        "{system_prompt}"
+    );
+    assert!(
+        !system_prompt.contains("\"argv_exact\":[\"printf\",\"-h\"]"),
+        "{system_prompt}"
+    );
 }

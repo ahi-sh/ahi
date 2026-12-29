@@ -14,15 +14,21 @@ under `tool_policy`:
 
 - Use `cli_tools` in `ahi.modes.yaml` (see
   [examples/modes/cli-tools.yaml](../examples/modes/cli-tools.yaml)) to approve
-  `--help` / `--version` introspection and read-only subcommands while keeping
-  mutating subcommands behind `ask` and destructive ones behind `deny`.
+  exact-argv `--help` / `--version` introspection and read-only subcommands
+  while keeping mutating subcommands behind `ask` and destructive ones behind
+  `deny`. Add an optional single-line `summary:` to each CLI entry so the model
+  knows when to reach for custom CLIs without a wrapper skill.
 - `run_command`'s tool description automatically surfaces a concise,
-  policy-derived catalog of approved local CLIs and their allowed/ask
-  subcommand prefixes, so the model does not need a skill file just to learn
-  which CLIs exist.
+  policy-derived catalog of approved local and active SSH CLIs (with their
+  summaries and allowed/ask subcommand prefixes), so the model does not need a
+  skill file just to learn which CLIs exist. `ahi doctor` and `ahi tools list`
+  print the same CLI summary for operators.
 - For deterministic workflows that always start with a specific CLI invocation,
   pair `cli_tools` with a task `command` in `profiles.json` (`direct`,
   `single_shot`, or `agent` preloading `--help`).
+- Compare skill-heavy vs. `cli_tools` payload size, round count, and
+  fail-closed boundaries offline with `just eval-cli-tools`
+  ([scripts/eval-cli-tools.py](../scripts/eval-cli-tools.py)).
 - See the [Agent-Friendly CLI Checklist](PACKAGE_AUTHORING_GUIDE.md#agent-friendly-cli-checklist)
   for the contract (`--help`, `--dry-run`, no-TTY, bounded output, actionable
   errors).

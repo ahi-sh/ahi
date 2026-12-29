@@ -735,7 +735,7 @@ pub(super) fn schemas(
                     description.push_str(" For a direct command, supply argv without a shell.");
                     properties["argv"] = json!({"type":"array", "items":{"type":"string"}, "minItems":1, "description":"Program and arguments, one element each"});
                 }
-                if commands.argv {
+                if commands.argv || !commands.ssh_targets.is_empty() {
                     if let Some(summary) = cli_summary {
                         description.push_str(summary);
                     }

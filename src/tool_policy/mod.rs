@@ -8,7 +8,7 @@ mod cli_catalog;
 mod config;
 pub(crate) mod examples;
 
-pub(crate) use cli_catalog::cli_catalog_summary;
+pub(crate) use cli_catalog::{cli_catalog_summary, doctor_cli_summary};
 
 pub(crate) use ahi_policy::{
     grants, normalize_host_path, normalize_relative_path, path_within, ActionKind, ActionPolicy,
@@ -797,7 +797,11 @@ mod delegate_tests {
             assert!(matches!(eval(asked), Verdict::Ask { .. }), "{asked:?}");
         }
         for denied in [
-            &["cargo", "publish"][..],
+            &["cargo", "--help", "publish"][..],
+            &["cargo", "-h", "prod", "publish"],
+            &["cargo", "--version", "extra"],
+            &["cargo", "-V", "extra"],
+            &["cargo", "publish"],
             &["cargo", "publish", "--help"],
             &["cargo", "install", "ripgrep"],
             &["cargo", "build"],
@@ -807,6 +811,18 @@ mod delegate_tests {
             &["sh", "-c", "true"],
         ] {
             assert!(matches!(eval(denied), Verdict::Deny { .. }), "{denied:?}");
+        }
+        // Trailing args after `<ask-subcommand> --help` fall back to the `ask`
+        // rule rather than auto-approving via exact-match introspection.
+        for asked_extra in [
+            &["cargo", "fmt", "--help", "--check"][..],
+            &["cargo", "fmt", "-h", "extra"],
+            &["cargo", "clippy", "--fix", "--help", "--allow-dirty"],
+        ] {
+            assert!(
+                matches!(eval(asked_extra), Verdict::Ask { .. }),
+                "{asked_extra:?}"
+            );
         }
 
         // introspect: false denies --help while keeping explicit read_only subcommands approved.
@@ -838,23 +854,36 @@ mod delegate_tests {
             "version: 2\ndefault_mode: m\nmodes:\n  m:\n    cli_tools:\n      - program: cargo\n        introspect: false\n",
             "version: 2\ndefault_mode: m\nmodes:\n  m:\n    cli_tools:\n      - program: cargo\n        read_only: ['']\n",
             "version: 2\ndefault_mode: m\nmodes:\n  m:\n    cli_tools:\n      - program: cargo\n        working_dirs: []\n",
+            "version: 2\ndefault_mode: m\nmodes:\n  m:\n    cli_tools:\n      - program: cargo\n        summary: '   '\n",
+            "version: 2\ndefault_mode: m\nmodes:\n  m:\n    cli_tools:\n      - program: cargo\n        summary: \"bad\\u202Ebidi\"\n",
+            &format!(
+                "version: 2\ndefault_mode: m\nmodes:\n  m:\n    cli_tools:\n      - program: cargo\n        summary: {}\n",
+                "a".repeat(201)
+            ),
+            "version: 1\nrules:\n- {id: r, action: tool_call, match: {tool: read_file, exact_argv: true}, effect: approve}\n",
+            "version: 1\nrules:\n- {id: r, action: tool_call, match: {tool: read_file}, effect: approve, summary: nope}\n",
         ] {
             assert!(parse(bad, "bad", &BUILTIN).is_err(), "{bad}");
         }
     }
 
     #[test]
-    fn cli_catalog_summary_lists_non_denied_clis_and_omits_unrestricted_rules() {
+    fn cli_catalog_summary_lists_non_denied_clis_summaries_ssh_and_omits_unrestricted_rules() {
         let p = parse(
             include_str!("../../examples/modes/cli-tools.yaml"),
             "cli-tools",
             &BUILTIN,
         )
         .unwrap();
-        let summary = cli_catalog_summary(&p).expect("narrow CLI policy produces summary");
-        assert!(summary.contains("cargo [allow: --help, --version"));
+        let catalog = command_catalog_for_skills(&p, std::iter::empty());
+        let summary =
+            cli_catalog_summary(&p, &catalog).expect("narrow CLI policy produces summary");
+        assert!(summary
+            .contains("cargo — Rust build, check, and test toolchain [allow: --help, --version"));
         assert!(summary.contains("check, test, metadata, tree; ask: fmt, clippy --fix]"));
-        assert!(summary.contains("git [allow: --help, --version, status, diff, log, show]"));
+        assert!(summary.contains(
+            "git — Inspect repository status, diffs, and history [allow: --help, --version, status, diff, log, show]"
+        ));
         // Short alias flags are collapsed when --help/--version are already present.
         assert!(!summary.contains("-h,"));
         assert!(!summary.contains("-V,"));
@@ -864,6 +893,33 @@ mod delegate_tests {
         assert!(!summary.contains("push"));
 
         // Unrestricted built-in Trusted mode omits the narrow CLI list.
-        assert!(cli_catalog_summary(&ActionPolicy::trusted()).is_none());
+        let trusted = ActionPolicy::trusted();
+        let trusted_catalog = command_catalog_for_skills(&trusted, std::iter::empty());
+        assert!(cli_catalog_summary(&trusted, &trusted_catalog).is_none());
+
+        // SSH cli_tools appear only when the saved target is active in CommandCatalog.
+        let remote = parse(
+            "version: 2\ndefault_mode: remote\nmodes:\n  remote:\n    cli_tools:\n      - program: opsctl\n        ssh_target: build-arm\n        summary: Manage remote build host\n        read_only: [status]\n        ask: [deploy]\n        deny: [wipe]\n",
+            "remote",
+            &BUILTIN,
+        )
+        .unwrap();
+        let active = command_catalog_for_skills(&remote, std::iter::empty());
+        let remote_summary =
+            cli_catalog_summary(&remote, &active).expect("SSH CLI summary present");
+        assert!(
+            remote_summary.contains(
+                "Remote SSH CLIs from policy: build-arm: opsctl — Manage remote build host [allow: --help, --version, deploy --help, status; ask: deploy]."
+            ),
+            "{remote_summary}"
+        );
+        assert!(!remote_summary.contains("wipe"));
+        // If the SSH target is not loaded/active, it is omitted from the catalog.
+        let inactive = CommandCatalog::default();
+        assert!(cli_catalog_summary(&remote, &inactive).is_none());
+        // Doctor summary surfaces both local and SSH CLIs concisely.
+        assert!(doctor_cli_summary(&remote)
+            .expect("doctor summary")
+            .contains("ssh: build-arm: opsctl — Manage remote build host"));
     }
 }

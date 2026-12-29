@@ -159,7 +159,10 @@ impl ActionPolicy {
                 .map(String::as_str)
                 .filter(|tool| advertised.contains(tool))
                 .collect();
-            if tools.is_empty() || !rule_visible(rule, visible_skills, commands) {
+            if tools.is_empty()
+                || !rule_visible(rule, visible_skills, commands)
+                || is_redundant_short_probe(rule, &self.rules)
+            {
                 continue;
             }
             let line = describe_rule(rule, &tools).to_string();
@@ -200,6 +203,39 @@ fn rule_visible(rule: &ToolRule, visible_skills: &[String], commands: &CommandCa
     }
 }
 
+fn is_redundant_short_probe(rule: &ToolRule, all_rules: &[ToolRule]) -> bool {
+    if !rule.exact_argv || rule.effect != Effect::Approve || rule.ask {
+        return false;
+    }
+    if !matches!(rule.action, ActionKind::Command | ActionKind::SshCommand) {
+        return false;
+    }
+    let Some(argv) = rule.argv.as_deref() else {
+        return false;
+    };
+    let Some((last, prefix)) = argv.split_last() else {
+        return false;
+    };
+    let long_flag = match last.as_str() {
+        "-h" => "--help",
+        "-V" => "--version",
+        _ => return false,
+    };
+    all_rules.iter().any(|other| {
+        other.exact_argv
+            && other.effect == Effect::Approve
+            && !other.ask
+            && other.action == rule.action
+            && other.ssh_target == rule.ssh_target
+            && other.path == rule.path
+            && other.argv.as_deref().is_some_and(|other_argv| {
+                other_argv.len() == argv.len()
+                    && &other_argv[..prefix.len()] == prefix
+                    && other_argv.last().map(String::as_str) == Some(long_flag)
+            })
+    })
+}
+
 fn describe_rule(rule: &ToolRule, tools: &[&str]) -> Value {
     let effect = match (rule.effect, rule.ask) {
         (Effect::Deny, _) => "deny",
@@ -224,6 +260,7 @@ fn describe_rule(rule: &ToolRule, tools: &[&str]) -> Value {
             ActionKind::Skill => description["skill_selector"] = json!(prefix.first()),
             ActionKind::Delegate => description["worker_or_local_profile_prefix"] = json!(prefix),
             ActionKind::SkillCommand => description["script_args_prefix"] = json!(prefix),
+            _ if rule.exact_argv => description["argv_exact"] = json!(prefix),
             _ => description["argv_prefix"] = json!(prefix),
         }
     }
@@ -251,6 +288,8 @@ mod tests {
             tools: tools.iter().map(|s| (*s).into()).collect(),
             path: None,
             argv: None,
+            exact_argv: false,
+            summary: None,
             ssh_target: None,
             skill_script: None,
             toolchain_env: Vec::new(),
@@ -574,5 +613,53 @@ mod tests {
         );
         assert!(truncated.contains("Rule details exceed the summary limit."));
         assert!(truncated.len() < MAX_SUMMARY_BYTES);
+    }
+
+    #[test]
+    fn capability_details_renders_exact_argv_and_compacts_short_probe_aliases() {
+        let mut long_help = rule(
+            "help",
+            ActionKind::Command,
+            &[COMMAND_TOOL],
+            Effect::Approve,
+            false,
+        );
+        long_help.argv = Some(vec!["cargo".into(), "--help".into()]);
+        long_help.exact_argv = true;
+
+        let mut short_help = rule(
+            "help-short",
+            ActionKind::Command,
+            &[COMMAND_TOOL],
+            Effect::Approve,
+            false,
+        );
+        short_help.argv = Some(vec!["cargo".into(), "-h".into()]);
+        short_help.exact_argv = true;
+
+        let mut lone_short_version = rule(
+            "ver-short",
+            ActionKind::Command,
+            &[COMMAND_TOOL],
+            Effect::Approve,
+            false,
+        );
+        lone_short_version.argv = Some(vec!["cargo".into(), "-V".into()]);
+        lone_short_version.exact_argv = true;
+
+        let policy = ActionPolicy {
+            rules: vec![long_help, short_help, lone_short_version],
+            ..Default::default()
+        };
+        let catalog = CommandCatalog {
+            argv: true,
+            ssh_targets: Vec::new(),
+            scripts: BTreeMap::new(),
+        };
+        let details =
+            policy.capability_details(&ExecutionMode::Policy, &[COMMAND_TOOL], &[], &catalog);
+        assert!(details.contains("\"argv_exact\":[\"cargo\",\"--help\"]"));
+        assert!(!details.contains("\"argv_exact\":[\"cargo\",\"-h\"]"));
+        assert!(details.contains("\"argv_exact\":[\"cargo\",\"-V\"]"));
     }
 }
