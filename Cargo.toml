@@ -39,8 +39,8 @@ ahi-policy = { path = "crates/ahi-policy", version = "=0.4.0" }
 ahi-agent = { path = "crates/ahi-agent", version = "=0.7.0" }
 clap = { version = "=4.6.10", features = ["derive"] }
 crossterm = "=0.29.0"
-flate2 = "=1.1.11"
-getrandom = "=0.4.3"
+flate2 = "=1.2.0"
+getrandom = "=0.4.4"
 quick-xml = "=0.42.0"
 percent-encoding = "=2.3.2"
 # 0.30.0 is the release that no longer depends on the unmaintained paste crate.
@@ -52,22 +52,22 @@ ratatui-crossterm = { version = "=0.1.2", default-features = false, features = [
 ahi-widgets = { path = "crates/ahi-widgets", version = "=0.1.1" }
 # In-repo POSIX signal and process-group calls; stubs on other platforms.
 ahi-unix = { path = "crates/ahi-unix", version = "=0.4.1" }
-memchr = "=2.8.3"
+memchr = "=2.8.4"
 regex = "=1.13.2"
-rustls = { version = "=0.23.48", default-features = false, features = ["std"] }
+rustls = { version = "=0.23.49", default-features = false, features = ["std"] }
 serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = { version = "=1.0.157", features = ["preserve_order"] }
 sha2 = "=0.11.3"
 shlex = "=2.0.1"
-tar = { version = "=0.4.46", default-features = false }
+tar = { version = "=0.4.47", default-features = false }
 toml = "=1.2.3"
-unicode-segmentation = "=1.13.3"
+unicode-segmentation = "=1.14.0"
 unicode-width = "=0.2.3"
-ureq = { version = "=3.5.2", default-features = false, features = ["rustls"] }
+ureq = { version = "=3.6.1", default-features = false, features = ["rustls"] }
 yaml-rust2 = { version = "=0.13.2", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "=1.1.6", features = ["fs", "system"] }
+rustix = { version = "=1.1.7", features = ["fs", "system"] }
 
 # In-repo Win32 clipboard; with ahi-unix, the only unsafe code in the workspace.
 [target.'cfg(windows)'.dependencies]
@@ -75,9 +75,9 @@ ahi-win32 = { path = "crates/ahi-win32", version = "=0.1.1" }
 
 
 [dev-dependencies]
-proc-macro2 = { version = "=1.0.107", default-features = false, features = ["span-locations"] }
+proc-macro2 = { version = "=1.0.113", default-features = false, features = ["span-locations"] }
 proptest = "=1.12.0"
-syn = { version = "=3.0.10", default-features = false, features = ["full", "parsing", "printing", "clone-impls"] }
+syn = { version = "=3.0.11", default-features = false, features = ["full", "parsing", "printing", "clone-impls"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
