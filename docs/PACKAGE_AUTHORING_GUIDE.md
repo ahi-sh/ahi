@@ -17,7 +17,7 @@ Classify every other workflow using this three-way boundary:
 
 | Pattern | When to Choose | Canonical Example |
 |---|---|---|
-| **Pure `crates/ahi-<domain>` library + standalone `crates/ahi-cli-<domain>` binary + CLI pack manifest** | The domain requires non-trivial parsing, math, or static analysis over local artifacts (with zero network/UI/unsafe code) and should remain loadable on demand without bloating base `ahi` or every-turn schemas. | `crates/ahi-tools-signal` + `ahi-signal` (`examples/clis/ahi-signal.yaml`), `crates/ahi-tools-hdl` + `ahi-hdl`, `crates/ahi-ip` + `ahi-ip`, `ahi-pdf` |
+| **Out-of-repo standalone CLI package (`ahi-sh/tools` or a private repo)** | The domain requires non-trivial parsing, math, static analysis, or team-specific workflows and should remain loadable on demand without compiling into base `ahi` or depending on any `ahi` crate. | `ahi-sh/tools`: `ahi-pdf`, `ahi-signal`, `ahi-hdl`, `ahi-ip` |
 | **Agent-friendly CLI (existing or self-made) + `cli_packs` / `cli_tools` policy** | The workflow wraps external binaries (`cargo`, `ast-grep`, `rust-analyzer`, `ty`, `verilator`, `pytest`, custom ops scripts) or needs deterministic validation, previews, and structured output without bloating `SKILL.md`. | `examples/clis/*.yaml`, `examples/modes/cli-inspect.yaml`, `examples/modes/cli-tools.yaml` |
 | **Thin skill (`SKILL.md`, no crate)** | The workflow needs judgment, routing, repository-specific tradeoffs, or human-authorization reminders that a CLI cannot own. Point to a self-describing CLI instead of duplicating its manual. | `.agents/skills/*` |
 
@@ -46,22 +46,22 @@ You do not need to memorize most guardrails — the compiler and `tests/architec
    - Declare `#![forbid(unsafe_code)]` and `#![cfg_attr(not(test), deny(clippy::unwrap_used))]` in `src/lib.rs`.
    - Never depend on UI, HTTP, Git, CLI, or OS-unsafe crates (`ureq`, `git2`, `ratatui-core`, `crossterm`, `clap`, `rustix`, `rustls`, `ahi-unix`, `ahi-win32`).
 4. **Automatic workspace publish ordering:** `scripts/publish-workspace.sh` and `scripts/check-published-members.sh` derive topological publish order directly from `cargo metadata` via `scripts/workspace_members.py`. Never hardcode crate arrays in shell scripts.
-5. **Bounded IO & output caps:** Standalone CLI binaries under `crates/ahi-cli-*` cap local artifact reads (32 MiB, or 64 MiB for PDFs) and emit compact JSON/text naturally within `run_command`'s 32 KiB/stream cap.
+5. **Bounded IO & output caps:** Standalone CLI binaries cap local artifact reads and emit compact JSON/text (or `envelope_v1` JSON when `AHI_TOOL_PROTOCOL=1`) naturally within `run_command`'s 32 KiB/stream cap.
 
 ---
 
 ## 3. Step-by-Step Recipe for a New Loadable CLI Package
 
-1. **Create the pure library crate (if non-trivial parsing/math):** Add `crates/ahi-tools-<domain>/{Cargo.toml,README.md,src/lib.rs}` reusing only existing workspace-pinned dependencies wherever possible.
-2. **Create the standalone CLI binary:** Add `crates/ahi-cli-<domain>/{Cargo.toml,README.md,src/lib.rs,src/main.rs}` with `#![forbid(unsafe_code)]`, `rust-version = "1.88"`, `license = "MIT"`, `[lints] workspace = true`, exact `=x.y.z` pins, and the Agent-Friendly CLI Checklist (`--help`, `<subcmd> --help`, `--version`, `--json`, bounded stdout, fail-fast stderr).
-3. **Add a shipped CLI pack manifest (or `--ahi-manifest`):** Add
-   `examples/clis/ahi-<domain>.yaml` (or implement `--ahi-manifest` and optional
-   `AHI_TOOL_PROTOCOL=1` `envelope_v1` per [CLI_TOOL_INTERFACE.md](CLI_TOOL_INTERFACE.md)
-   so external tool repositories can be installed via `ahi tools pack install <bin> --write`
-   and optionally projected with `expose: tools`).
-4. **Add golden fixtures, fuzz coverage, and offline tests:**
-   - Add unit tests in `crates/ahi-cli-<domain>/src/lib.rs`, golden fixtures in `tests/domain_golden.rs`, and parser fuzz coverage in `tests/fuzz_corpus.rs`.
-5. **Verify before pushing:**
+Author new standalone CLIs in `ahi-sh/tools` or any private repository following [CLI_TOOL_INTERFACE.md](CLI_TOOL_INTERFACE.md):
+
+1. **Create `tools/<name>/`** in your tool repository (Rust, Python, Go, Zig, or shell — zero dependency on `ahi` crates).
+2. **Implement the `ahi-tool` Interface v1 contract:**
+   - Offline `--help`, `<subcmd> --help`, `--version`, direct `argv`, no-TTY assumptions.
+   - Offline `--ahi-manifest` emitting a valid `version: 2` YAML manifest (≤ 32 KiB).
+   - Optional `AHI_TOOL_PROTOCOL=1` `envelope_v1` JSON output separating model `content` from human `summary`/`details`.
+3. **Snapshot and verify conformance:** Run `ahi tools pack inspect <bin>` (and `scripts/verify-interface.py` in `ahi-sh/tools`) inside `ahi dev`.
+4. **Install and enable explicitly:** Run `ahi tools pack install <bin> --write` (or `--pin --write` for workspace-relative binaries) and opt into `operator/<name>` in `ahi.modes.yaml` under `cli_packs:`.
+5. **Verify `ahi` before pushing changes to `ahi-sh/ahi`:**
    ```sh
    just fmt-check
    just lint
@@ -71,5 +71,4 @@ You do not need to memorize most guardrails — the compiler and `tests/architec
    just check-links
    just eval-cli-tools
    cargo test --workspace --all-features --locked
-   cargo +1.88.0 check --workspace --all-features --locked
    ```

@@ -17,9 +17,10 @@ reference a pack under `cli_packs:` by scoped ID (`operator/<name>` or
 `run_command`) and may opt into `expose: tools` or `expose: [tool_a, ...]` for
 `version: 2` manifests. See [CLI_TOOL_INTERFACE.md](../../docs/CLI_TOOL_INTERFACE.md).
 
-## First-Party Standalone Binaries (in this workspace)
+## First-Party Standalone Binaries (`ahi-sh/tools`)
 
-Build and install from this repository (`cargo install --path crates/ahi-cli-<name> --locked`):
+First-party domain CLIs live in the companion `ahi-sh/tools` repository (built
+deterministically with `ahi dev` and registered via `ahi tools pack install <bin> --write`):
 
 - `ahi-signal.yaml` — `ahi-signal`: DSP captures, FFT peaks, fixed-point checks, PCAP/bit frames
 - `ahi-hdl.yaml` — `ahi-hdl`: VCD waveforms, netlists/CDC, SVD/YAML register maps, synthesis reports, SV units, read-only IP inspection
