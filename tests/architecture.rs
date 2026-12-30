@@ -344,8 +344,7 @@ const UNSAFE_ALLOWED_CRATES: &[&str] = &["ahi-unix", "ahi-win32"];
 /// Pure domain / tool / policy / runtime crates that must stay zero-UI, zero-HTTP,
 /// zero-Git, zero-CLI, and enforce workspace lints + `deny(clippy::unwrap_used)`.
 fn is_pure_domain_crate(crate_name: &str) -> bool {
-    matches!(crate_name, "ahi-policy" | "ahi-agent" | "ahi-ip")
-        || crate_name.starts_with("ahi-tools-")
+    matches!(crate_name, "ahi-policy" | "ahi-agent")
 }
 
 #[test]

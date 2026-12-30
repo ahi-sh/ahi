@@ -20,14 +20,6 @@ members = [
     "crates/ahi-durable",
     "crates/ahi-policy",
     "crates/ahi-agent",
-    "crates/ahi-tools-signal",
-    "crates/ahi-tools-hdl",
-    "crates/ahi-ip",
-    "crates/ahi-tools-ip",
-    "crates/ahi-cli-signal",
-    "crates/ahi-cli-hdl",
-    "crates/ahi-cli-ip",
-    "crates/ahi-cli-pdf",
 ]
 
 [lib]
@@ -83,10 +75,6 @@ ahi-win32 = { path = "crates/ahi-win32", version = "=0.1.1" }
 
 
 [dev-dependencies]
-ahi-cli-pdf = { path = "crates/ahi-cli-pdf", version = "=0.1.0" }
-ahi-ip = { path = "crates/ahi-ip", version = "=0.1.1" }
-ahi-tools-hdl = { path = "crates/ahi-tools-hdl", version = "=0.1.1" }
-ahi-tools-signal = { path = "crates/ahi-tools-signal", version = "=0.1.1" }
 proc-macro2 = { version = "=1.0.107", default-features = false, features = ["span-locations"] }
 proptest = "=1.12.0"
 syn = { version = "=3.0.10", default-features = false, features = ["full", "parsing", "printing", "clone-impls"] }

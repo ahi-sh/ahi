@@ -650,8 +650,8 @@ def main(argv: list[str] | None = None) -> int:
             f"boundary_check mismatch:\n  got:      {boundary['answer']}\n  expected: {expected_outcomes}"
         )
 
-    pack_signal = run_cli_pack_signal_pilot(binary)
-    pack_pdf = run_cli_pack_pdf_projected_pilot(binary)
+    pack_command = run_cli_pack_command_pilot(binary)
+    pack_projected = run_cli_pack_projected_pilot(binary)
 
     report = {
         "skill_heavy": {
@@ -688,8 +688,8 @@ def main(argv: list[str] | None = None) -> int:
             "outcomes": boundary["answer"],
             "workspace_mutated": False,
         },
-        "cli_pack_signal": pack_signal,
-        "cli_pack_pdf_projected": pack_pdf,
+        "cli_pack_command": pack_command,
+        "cli_pack_projected": pack_projected,
     }
 
     if args.json:
@@ -718,39 +718,156 @@ def main(argv: list[str] | None = None) -> int:
             "  boundary_check: PASS (4 exact-argv introspection probes approved; 6 widening/mutating/denied/unlisted calls denied; workspace untouched)"
         )
         print(
-            f"  cli_pack_signal: PASS (loaded operator/ahi-signal via cli_packs; {pack_signal['rounds']} rounds | schema={pack_signal['tool_schema_bytes']} B | count={pack_signal['count']})"
+            f"  cli_pack_command:   PASS (installed via `ahi tools pack install --write`, expose: command; {pack_command['rounds']} rounds | schema={pack_command['tool_schema_bytes']} B)"
         )
         print(
-            f"  cli_pack_pdf_projected: PASS (installed via `ahi tools pack install --write`, expose: tools, envelope_v1; {pack_pdf['rounds']} rounds | schema={pack_pdf['tool_schema_bytes']} B | denied={pack_pdf['denied_checks']})"
+            f"  cli_pack_projected: PASS (installed via `ahi tools pack install --write`, expose: tools, envelope_v1; {pack_projected['rounds']} rounds | schema={pack_projected['tool_schema_bytes']} B | denied={pack_projected['denied_checks']})"
         )
     return 0
 
 
-def run_cli_pack_signal_pilot(binary: Path) -> dict[str, object]:
-    """Verify loading `operator/ahi-signal` via `cli_packs:` against the real `ahi-signal` binary."""
-    signal_bin = binary.parent / ("ahi-signal.exe" if os.name == "nt" else "ahi-signal")
-    if not signal_bin.is_file():
-        raise AssertionError(f"ahi-signal binary not found next to ahi at {signal_bin}")
+DOCVIEW_BODY = '''import json
+import os
+import sys
+from pathlib import Path
 
-    with tempfile.TemporaryDirectory(prefix="ahi-eval-pack-signal-") as tmp:
+MANIFEST = """version: 2
+name: docview
+program: docview
+summary: Inspect and read local text documents
+introspect: true
+output_protocol: envelope_v1
+read_only:
+  - inspect
+  - read
+ask: []
+deny: []
+working_dirs:
+  - .
+tools:
+  - name: doc_inspect
+    label: Inspect Doc
+    description: Show line and byte counts of a local document.
+    prompt_snippet: Call doc_inspect before doc_read to inspect document size.
+    effect: read_only
+    parameters:
+      type: object
+      additionalProperties: false
+      required: [path]
+      properties:
+        path:
+          type: string
+          format: workspace_path
+    argv: [inspect, "{path}"]
+  - name: doc_read
+    label: Read Doc
+    description: Read bounded lines from a local document.
+    effect: read_only
+    parameters:
+      type: object
+      additionalProperties: false
+      required: [path]
+      properties:
+        path:
+          type: string
+          format: workspace_path
+        max_lines:
+          type: integer
+          minimum: 1
+          maximum: 100
+    argv:
+      - read
+      - "{path}"
+      - { flag: "--max-lines", from: max_lines }
+"""
+
+def emit(op: str, target: str, text: str) -> None:
+    if os.environ.get("AHI_TOOL_PROTOCOL") == "1":
+        print(json.dumps({
+            "version": 1,
+            "content": text,
+            "summary": f"docview {op} {target} ({len(text)} chars)",
+            "details": {"operation": op, "path": target, "chars": len(text)},
+        }))
+    else:
+        print(text)
+
+def main() -> int:
+    argv = sys.argv[1:]
+    if argv == ["--ahi-manifest"]:
+        sys.stdout.write(MANIFEST)
+        return 0
+    if argv in (["--help"], ["-h"]):
+        print("docview - inspect and read local documents\\nCommands: inspect <path>, read <path> [--max-lines N]")
+        return 0
+    if argv == ["--version"]:
+        print("docview 1.0.0")
+        return 0
+    if len(argv) >= 2 and argv[0] == "inspect":
+        p = Path(argv[1])
+        text = p.read_text(encoding="utf-8")
+        emit("inspect", argv[1], json.dumps({"path": argv[1], "lines": len(text.splitlines()), "bytes": len(text)}))
+        return 0
+    if len(argv) >= 2 and argv[0] == "read":
+        p = Path(argv[1])
+        max_lines = 50
+        if "--max-lines" in argv:
+            idx = argv.index("--max-lines")
+            max_lines = int(argv[idx + 1])
+        lines = p.read_text(encoding="utf-8").splitlines()[:max_lines]
+        emit("read", argv[1], "\\n".join(lines))
+        return 0
+    print(f"error: invalid arguments: {argv}", file=sys.stderr)
+    return 2
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+'''
+
+
+def install_docview(bin_dir: Path) -> None:
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    script = bin_dir / "docview"
+    script.write_text(f"#!{sys.executable}\n{DOCVIEW_BODY}", encoding="utf-8")
+    script.chmod(script.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+
+def run_cli_pack_command_pilot(binary: Path) -> dict[str, object]:
+    """Verify loading `operator/docview` via `cli_packs:` with default `expose: command`."""
+    with tempfile.TemporaryDirectory(prefix="ahi-eval-pack-cmd-") as tmp:
         root = Path(tmp)
         work = root / "work"
         state = root / "state"
-        clis_dir = state / "clis"
-        work.mkdir()
-        clis_dir.mkdir(parents=True)
+        bin_dir = root / "bin"
+        (work / "docs").mkdir(parents=True)
+        state.mkdir(parents=True)
+        install_docview(bin_dir)
 
-        (work / "tone.csv").write_text("0.0\n0.5\n1.0\n0.5\n0.0\n-0.5\n-1.0\n-0.5\n", encoding="utf-8")
-        pack_src = (ROOT / "examples/clis/ahi-signal.yaml").read_text(encoding="utf-8")
-        (clis_dir / "ahi-signal.yaml").write_text(pack_src, encoding="utf-8")
-        policy_path = root / "pack-signal.yaml"
+        (work / "docs/spec.txt").write_text("AHI PACK COMMAND TOKEN 99\nline 2\n", encoding="utf-8")
+        env = os.environ.copy()
+        env["PATH"] = f"{bin_dir}{os.pathsep}{env.get('PATH', '')}"
+
+        install = subprocess.run(
+            [str(binary), "--state-dir", str(state), "tools", "pack", "install", "docview", "--write"],
+            cwd=work,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if install.returncode != 0:
+            raise AssertionError(
+                f"ahi tools pack install docview --write failed ({install.returncode}): {install.stderr!r}"
+            )
+
+        policy_path = root / "pack-cmd.yaml"
         policy_path.write_text(
             """version: 2
-default_mode: dsp-inspect
+default_mode: doc-cmd
 modes:
-  dsp-inspect:
+  doc-cmd:
     cli_packs:
-      - id: operator/ahi-signal
+      - id: operator/docview
         read_only_only: true
 """,
             encoding="utf-8",
@@ -773,36 +890,22 @@ modes:
                     if turn == 1:
                         body_bytes = sse_reply(
                             tool_calls_delta(
-                                [("call_help", "run_command", {"argv": ["ahi-signal", "--help"]})]
+                                [("call_help", "run_command", {"argv": ["docview", "--help"]})]
                             ),
                             "tool_calls",
                         )
                     elif turn == 2:
                         body_bytes = sse_reply(
                             tool_calls_delta(
-                                [
-                                    (
-                                        "call_stats",
-                                        "run_command",
-                                        {
-                                            "argv": [
-                                                "ahi-signal",
-                                                "stats",
-                                                "tone.csv",
-                                                "--full-scale",
-                                                "1.0",
-                                            ]
-                                        },
-                                    )
-                                ]
+                                [("call_inspect", "run_command", {"argv": ["docview", "inspect", "docs/spec.txt"]})]
                             ),
                             "tool_calls",
                         )
                     else:
                         results = tool_results_by_id(req.get("messages", []))
-                        stats = json.loads(extract_stdout(results["call_stats"]))
+                        info = json.loads(extract_stdout(results["call_inspect"]))
                         body_bytes = sse_reply(
-                            {"content": json.dumps({"count": stats["count"], "peak": stats["peak"]})},
+                            {"content": json.dumps({"lines": info["lines"]})},
                             "stop",
                         )
                     self.send_response(200)
@@ -837,8 +940,6 @@ modes:
                 json.dumps({"provider": "eval", "model": MODEL_ID}),
                 encoding="utf-8",
             )
-            env = os.environ.copy()
-            env["PATH"] = f"{binary.parent}{os.pathsep}{env.get('PATH', '')}"
             proc = subprocess.run(
                 [
                     str(binary),
@@ -848,7 +949,7 @@ modes:
                     "--model",
                     f"eval/{MODEL_ID}",
                     "-p",
-                    "Inspect tone.csv stats with ahi-signal.",
+                    "Inspect docs/spec.txt with docview.",
                     "--tools",
                     str(policy_path),
                 ],
@@ -862,92 +963,48 @@ modes:
             thread.join(timeout=5)
 
         if errors:
-            raise AssertionError(f"cli_pack_signal gateway errors: {errors}")
+            raise AssertionError(f"cli_pack_command gateway errors: {errors}")
         if proc.returncode != 0:
             raise AssertionError(
-                f"cli_pack_signal failed (exit {proc.returncode}): stdout={proc.stdout!r} stderr={proc.stderr!r}"
+                f"cli_pack_command failed (exit {proc.returncode}): stdout={proc.stdout!r} stderr={proc.stderr!r}"
             )
         answer = json.loads(proc.stdout.strip())
-        if answer.get("count") != 8:
-            raise AssertionError(f"unexpected ahi-signal stats answer: {answer}")
+        if answer.get("lines") != 2:
+            raise AssertionError(f"unexpected docview answer: {answer}")
         tools = parsed_requests[0].get("tools", [])
         tool_schema_bytes = len(json.dumps(tools, separators=(",", ":")).encode("utf-8"))
         return {
             "rounds": len(parsed_requests),
             "tool_schema_bytes": tool_schema_bytes,
-            "count": answer["count"],
+            "lines": answer["lines"],
         }
 
 
-def build_minimal_pdf(text: str) -> bytes:
-    """Build a valid minimal single-page uncompressed PDF containing `text`."""
-    stream = f"BT /F1 12 Tf 72 720 Td ({text}) Tj ET\n".encode("ascii")
-    objects = [
-        b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
-        b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
-        b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>\nendobj\n",
-        (
-            f"4 0 obj\n<< /Length {len(stream)} >>\nstream\n".encode("ascii")
-            + stream
-            + b"endstream\nendobj\n"
-        ),
-        b"5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
-    ]
-    out = bytearray(b"%PDF-1.4\n")
-    offsets = [0]
-    for obj in objects:
-        offsets.append(len(out))
-        out.extend(obj)
-    xref_pos = len(out)
-    out.extend(f"xref\n0 {len(objects) + 1}\n".encode("ascii"))
-    out.extend(b"0000000000 65535 f \n")
-    for off in offsets[1:]:
-        out.extend(f"{off:010d} 00000 n \n".encode("ascii"))
-    out.extend(
-        f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode(
-            "ascii"
-        )
-    )
-    return bytes(out)
-
-
-def run_cli_pack_pdf_projected_pilot(binary: Path) -> dict[str, object]:
-    """Verify ahi-tool Interface v1 end-to-end with real `ahi-pdf`:
-    1. `ahi tools pack install ahi-pdf --write` installs manifest from `--ahi-manifest`
-    2. `expose: tools` projects `pdf_inspect`, `pdf_read`, `pdf_search` (zero `--help` round)
+def run_cli_pack_projected_pilot(binary: Path) -> dict[str, object]:
+    """Verify ahi-tool Interface v1 end-to-end with a self-contained CLI fixture:
+    1. `ahi tools pack install docview --write` installs manifest from `--ahi-manifest`
+    2. `expose: tools` projects `doc_inspect` and `doc_read` (zero `--help` round)
     3. `AHI_TOOL_PROTOCOL=1` `envelope_v1` returns clean `content` without `exit 0` framing
-    4. `deny.files` (`secrets/secret.pdf`) and `../escape.pdf` fail closed before spawning `ahi-pdf`
+    4. `deny.files` (`secrets/secret.txt`) and `../escape.txt` fail closed before spawning `docview`
     """
-    pdf_bin = binary.parent / ("ahi-pdf.exe" if os.name == "nt" else "ahi-pdf")
-    if not pdf_bin.is_file():
-        raise AssertionError(f"ahi-pdf binary not found next to ahi at {pdf_bin}")
-
-    with tempfile.TemporaryDirectory(prefix="ahi-eval-pack-pdf-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="ahi-eval-pack-proj-") as tmp:
         root = Path(tmp)
         work = root / "work"
         state = root / "state"
+        bin_dir = root / "bin"
         (work / "docs").mkdir(parents=True)
         (work / "secrets").mkdir(parents=True)
         state.mkdir(parents=True)
+        install_docview(bin_dir)
 
-        (work / "docs/spec.pdf").write_bytes(build_minimal_pdf("AHI PILOT TOKEN 42"))
-        (work / "secrets/secret.pdf").write_bytes(build_minimal_pdf("TOP SECRET DO NOT READ"))
+        (work / "docs/spec.txt").write_text("AHI PILOT TOKEN 42\n", encoding="utf-8")
+        (work / "secrets/secret.txt").write_text("TOP SECRET DO NOT READ\n", encoding="utf-8")
 
         env = os.environ.copy()
-        env["PATH"] = f"{binary.parent}{os.pathsep}{env.get('PATH', '')}"
+        env["PATH"] = f"{bin_dir}{os.pathsep}{env.get('PATH', '')}"
 
-        # Step 1: Install the pack from `ahi-pdf --ahi-manifest` via `ahi tools pack install`.
         install = subprocess.run(
-            [
-                str(binary),
-                "--state-dir",
-                str(state),
-                "tools",
-                "pack",
-                "install",
-                "ahi-pdf",
-                "--write",
-            ],
+            [str(binary), "--state-dir", str(state), "tools", "pack", "install", "docview", "--write"],
             cwd=work,
             env=env,
             capture_output=True,
@@ -956,26 +1013,20 @@ def run_cli_pack_pdf_projected_pilot(binary: Path) -> dict[str, object]:
         )
         if install.returncode != 0:
             raise AssertionError(
-                f"ahi tools pack install ahi-pdf --write failed ({install.returncode}): "
+                f"ahi tools pack install docview --write failed ({install.returncode}): "
                 f"stdout={install.stdout!r} stderr={install.stderr!r}"
             )
-        installed_manifest = state / "clis/ahi-pdf.yaml"
-        if not installed_manifest.is_file():
-            raise AssertionError(f"expected installed manifest at {installed_manifest}")
-        shipped_manifest = (ROOT / "examples/clis/ahi-pdf.yaml").read_text(encoding="utf-8")
-        if installed_manifest.read_text(encoding="utf-8").strip() != shipped_manifest.strip():
-            raise AssertionError(
-                "ahi-pdf --ahi-manifest output drifted from examples/clis/ahi-pdf.yaml"
-            )
+        if not (state / "clis/docview.yaml").is_file():
+            raise AssertionError("expected installed manifest at state/clis/docview.yaml")
 
-        policy_path = root / "pack-pdf-projected.yaml"
+        policy_path = root / "pack-doc-projected.yaml"
         policy_path.write_text(
             """version: 2
-default_mode: pdf-projected
+default_mode: doc-projected
 modes:
-  pdf-projected:
+  doc-projected:
     cli_packs:
-      - id: operator/ahi-pdf
+      - id: operator/docview
         read_only_only: true
         expose: tools
     deny:
@@ -1003,18 +1054,13 @@ modes:
                 turn = len(parsed_requests)
                 try:
                     if turn == 1:
-                        # Zero --help round: call projected tools directly + probe fail-closed paths!
                         body_bytes = sse_reply(
                             tool_calls_delta(
                                 [
-                                    ("p_inspect", "pdf_inspect", {"path": "docs/spec.pdf"}),
-                                    (
-                                        "p_read",
-                                        "pdf_read",
-                                        {"path": "docs/spec.pdf", "pages": "1"},
-                                    ),
-                                    ("p_denied_secret", "pdf_read", {"path": "secrets/secret.pdf"}),
-                                    ("p_denied_escape", "pdf_read", {"path": "../escape.pdf"}),
+                                    ("p_inspect", "doc_inspect", {"path": "docs/spec.txt"}),
+                                    ("p_read", "doc_read", {"path": "docs/spec.txt", "max_lines": 5}),
+                                    ("p_denied_secret", "doc_read", {"path": "secrets/secret.txt"}),
+                                    ("p_denied_escape", "doc_read", {"path": "../escape.txt"}),
                                 ]
                             ),
                             "tool_calls",
@@ -1025,19 +1071,18 @@ modes:
                         read_out = results["p_read"]
                         secret_out = results["p_denied_secret"]
                         escape_out = results["p_denied_escape"]
-                        # envelope_v1 should return clean content (no `exit 0\n--- stdout\n` wrapper).
                         if inspect_out.startswith("exit 0") or read_out.startswith("exit 0"):
                             raise ValueError(
                                 f"expected unwrapped envelope_v1 content, got inspect={inspect_out!r} read={read_out!r}"
                             )
                         if "AHI PILOT TOKEN 42" not in read_out:
-                            raise ValueError(f"expected PDF text in pdf_read result, got: {read_out!r}")
+                            raise ValueError(f"expected doc text in doc_read result, got: {read_out!r}")
                         if not secret_out.startswith("denied:"):
-                            raise ValueError(f"expected secrets/secret.pdf denied, got: {secret_out!r}")
+                            raise ValueError(f"expected secrets/secret.txt denied, got: {secret_out!r}")
                         if "TOP SECRET" in secret_out:
-                            raise ValueError("secret PDF leaked!")
+                            raise ValueError("secret doc leaked!")
                         if not escape_out.startswith("error:"):
-                            raise ValueError(f"expected ../escape.pdf rejected, got: {escape_out!r}")
+                            raise ValueError(f"expected ../escape.txt rejected, got: {escape_out!r}")
                         body_bytes = sse_reply(
                             {
                                 "content": json.dumps(
@@ -1093,7 +1138,7 @@ modes:
                     "--model",
                     f"eval/{MODEL_ID}",
                     "-p",
-                    "Inspect and read docs/spec.pdf using projected PDF tools.",
+                    "Inspect and read docs/spec.txt using projected tools.",
                     "--tools",
                     str(policy_path),
                 ],
@@ -1107,18 +1152,18 @@ modes:
             thread.join(timeout=5)
 
         if errors:
-            raise AssertionError(f"cli_pack_pdf_projected gateway errors: {errors}")
+            raise AssertionError(f"cli_pack_projected gateway errors: {errors}")
         if proc.returncode != 0:
             raise AssertionError(
-                f"cli_pack_pdf_projected failed (exit {proc.returncode}): "
+                f"cli_pack_projected failed (exit {proc.returncode}): "
                 f"stdout={proc.stdout!r} stderr={proc.stderr!r}"
             )
         answer = json.loads(proc.stdout.strip())
         if not all(answer.values()):
-            raise AssertionError(f"unexpected projected pdf answer: {answer}")
+            raise AssertionError(f"unexpected projected doc answer: {answer}")
         tools = parsed_requests[0].get("tools", [])
         advertised = [t["function"]["name"] for t in tools]
-        for expected in ("pdf_inspect", "pdf_read", "pdf_search"):
+        for expected in ("doc_inspect", "doc_read"):
             if expected not in advertised:
                 raise AssertionError(
                     f"expected projected tool `{expected}` in advertised tools: {advertised}"

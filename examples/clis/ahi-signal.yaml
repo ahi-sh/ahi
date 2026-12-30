@@ -1,8 +1,9 @@
-version: 1
+version: 2
 name: ahi-signal
 program: ahi-signal
 summary: Inspect DSP captures (.npy/.csv/.cf32/.cs16/.hex), FFT peaks, fixed-point checks, and PCAP/bit frames
 introspect: true
+output_protocol: envelope_v1
 read_only:
   - stats
   - compare-golden
@@ -15,3 +16,128 @@ ask: []
 deny: []
 working_dirs:
   - .
+tools:
+  - name: signal_stats
+    label: Signal Stats
+    description: Compute RMS, peak, DC, Crest/PAPR, and saturation statistics on a DSP capture file.
+    prompt_snippet: Use signal_stats first to inspect capture sample count, range, and saturation before FFT or comparison.
+    effect: read_only
+    parameters:
+      type: object
+      additionalProperties: false
+      required: [path]
+      properties:
+        path:
+          type: string
+          format: workspace_path
+          description: Workspace-relative capture file (.npy, .csv, .cf32, .cs16, .f32, .i16, .hex).
+        format:
+          type: string
+          enum: [npy, csv, cf32, cs16, f32, i16, hex]
+          description: Optional explicit capture format override.
+        full_scale:
+          type: number
+          description: Optional full-scale threshold for saturation counting.
+    argv:
+      - stats
+      - "{path}"
+      - { flag: "--format", from: format }
+      - { flag: "--full-scale", from: full_scale }
+  - name: signal_fft_peaks
+    label: Signal FFT Peaks
+    description: Compute Hann-windowed FFT spectral peaks, SFDR, and SINAD on a DSP capture file.
+    effect: read_only
+    parameters:
+      type: object
+      additionalProperties: false
+      required: [path, sample_rate_hz]
+      properties:
+        path:
+          type: string
+          format: workspace_path
+          description: Workspace-relative capture file.
+        sample_rate_hz:
+          type: number
+          description: Sample rate in Hz for frequency labeling.
+        format:
+          type: string
+          enum: [npy, csv, cf32, cs16, f32, i16, hex]
+        nfft:
+          type: integer
+          minimum: 16
+          maximum: 65536
+        top_k:
+          type: integer
+          minimum: 1
+          maximum: 32
+    argv:
+      - fft-peaks
+      - "{path}"
+      - { flag: "--sample-rate-hz", from: sample_rate_hz }
+      - { flag: "--format", from: format }
+      - { flag: "--nfft", from: nfft }
+      - { flag: "--top-k", from: top_k }
+  - name: signal_compare_golden
+    label: Compare Golden Capture
+    description: Align a candidate capture to a golden reference and report integer lag, SQNR, and EVM.
+    effect: read_only
+    parameters:
+      type: object
+      additionalProperties: false
+      required: [golden, candidate]
+      properties:
+        golden:
+          type: string
+          format: workspace_path
+        candidate:
+          type: string
+          format: workspace_path
+        max_lag:
+          type: integer
+          minimum: 0
+          maximum: 4096
+        tol:
+          type: number
+    argv:
+      - compare-golden
+      - "{golden}"
+      - "{candidate}"
+      - { flag: "--max-lag", from: max_lag }
+      - { flag: "--tol", from: tol }
+  - name: signal_pcap_summary
+    label: PCAP Summary
+    description: Summarize packets, protocols, and endpoints in a .pcap or .pcapng capture file.
+    effect: read_only
+    parameters:
+      type: object
+      additionalProperties: false
+      required: [path]
+      properties:
+        path:
+          type: string
+          format: workspace_path
+        limit:
+          type: integer
+          minimum: 1
+          maximum: 500
+    argv:
+      - pcap-summary
+      - "{path}"
+      - { flag: "--limit", from: limit }
+  - name: signal_diff_frames
+    label: Diff Hex Frames
+    description: Bit-level diff of expected vs actual hex frames with byte-swap and bit-slip detection.
+    effect: read_only
+    parameters:
+      type: object
+      additionalProperties: false
+      required: [expected_hex, actual_hex]
+      properties:
+        expected_hex:
+          type: string
+        actual_hex:
+          type: string
+    argv:
+      - diff-frames
+      - { flag: "--expected-hex", from: expected_hex }
+      - { flag: "--actual-hex", from: actual_hex }

@@ -1,8 +1,9 @@
-version: 1
+version: 2
 name: ahi-hdl
 program: ahi-hdl
 summary: Inspect VCD waveforms, Yosys/Verilator netlists & CDC, SVD/YAML register maps, synthesis reports, SV units, and IP graphs
 introspect: true
+output_protocol: envelope_v1
 read_only:
   - waveform-signals
   - waveform-sample
@@ -22,3 +23,188 @@ ask: []
 deny: []
 working_dirs:
   - .
+tools:
+  - name: hdl_waveform_signals
+    label: VCD Signals
+    description: List signals and hierarchy in a VCD waveform file.
+    prompt_snippet: Use hdl_waveform_signals before hdl_waveform_sample to discover exact signal paths.
+    effect: read_only
+    parameters:
+      type: object
+      additionalProperties: false
+      required: [path]
+      properties:
+        path:
+          type: string
+          format: workspace_path
+        scope:
+          type: string
+        limit:
+          type: integer
+          minimum: 1
+          maximum: 500
+    argv:
+      - waveform-signals
+      - "{path}"
+      - { flag: "--scope", from: scope }
+      - { flag: "--limit", from: limit }
+  - name: hdl_waveform_sample
+    label: VCD Sample
+    description: Sample selected signals from a VCD waveform file with optional clock gating and radix formatting.
+    effect: read_only
+    parameters:
+      type: object
+      additionalProperties: false
+      required: [path, signals]
+      properties:
+        path:
+          type: string
+          format: workspace_path
+        signals:
+          type: array
+          minItems: 1
+          maxItems: 32
+          items:
+            type: string
+        start_time:
+          type: integer
+          minimum: 0
+        end_time:
+          type: integer
+          minimum: 0
+        clock_signal:
+          type: string
+        radix:
+          type: string
+          enum: [hex, bin, dec, udec, sdec]
+        limit:
+          type: integer
+          minimum: 1
+          maximum: 500
+    argv:
+      - waveform-sample
+      - "{path}"
+      - { flag: "--signal", from: signals }
+      - { flag: "--start-time", from: start_time }
+      - { flag: "--end-time", from: end_time }
+      - { flag: "--clock-signal", from: clock_signal }
+      - { flag: "--radix", from: radix }
+      - { flag: "--limit", from: limit }
+  - name: hdl_clock_domains
+    label: Netlist Clock Domains
+    description: Summarize clock domains, resets, and potential CDC crossings in a Yosys/Verilator JSON netlist.
+    effect: read_only
+    parameters:
+      type: object
+      additionalProperties: false
+      required: [path]
+      properties:
+        path:
+          type: string
+          format: workspace_path
+        module:
+          type: string
+    argv:
+      - clock-domains
+      - "{path}"
+      - { flag: "--module", from: module }
+  - name: hdl_regmap_lookup
+    label: Regmap Lookup
+    description: Search registers by name or hex address in a CMSIS-SVD, YAML, or JSON register map.
+    effect: read_only
+    parameters:
+      type: object
+      additionalProperties: false
+      required: [path]
+      properties:
+        path:
+          type: string
+          format: workspace_path
+        query:
+          type: string
+        limit:
+          type: integer
+          minimum: 1
+          maximum: 100
+    argv:
+      - regmap-lookup
+      - "{path}"
+      - { flag: "--query", from: query }
+      - { flag: "--limit", from: limit }
+  - name: hdl_regmap_decode
+    label: Regmap Decode
+    description: Decode a raw register value into bitfields against a CMSIS-SVD, YAML, or JSON register map.
+    effect: read_only
+    parameters:
+      type: object
+      additionalProperties: false
+      required: [path, register, raw_value]
+      properties:
+        path:
+          type: string
+          format: workspace_path
+        register:
+          type: string
+        raw_value:
+          type: string
+    argv:
+      - regmap-decode
+      - "{path}"
+      - { flag: "--register", from: register }
+      - { flag: "--raw-value", from: raw_value }
+  - name: hdl_parse_report
+    label: Parse Synthesis Report
+    description: Parse timing, utilization, and warnings from a Vivado, Quartus, Yosys, or nextpnr report.
+    effect: read_only
+    parameters:
+      type: object
+      additionalProperties: false
+      required: [path]
+      properties:
+        path:
+          type: string
+          format: workspace_path
+        tool:
+          type: string
+          enum: [vivado, quartus, yosys, nextpnr]
+    argv:
+      - parse-report
+      - "{path}"
+      - { flag: "--tool", from: tool }
+  - name: hdl_sv_units
+    label: Scan SV Units
+    description: Scan SystemVerilog/Verilog top-level modules, packages, interfaces, and imports.
+    effect: read_only
+    parameters:
+      type: object
+      additionalProperties: false
+      required: [path]
+      properties:
+        path:
+          type: string
+          format: workspace_path
+    argv: [sv-units, "{path}"]
+  - name: hdl_ip_check
+    label: IP Check (Read-Only)
+    description: Verify ahi.ip.toml DAG, SystemVerilog namespace collisions, and optional lockfile.
+    effect: read_only
+    parameters:
+      type: object
+      additionalProperties: false
+      required: [manifest]
+      properties:
+        manifest:
+          type: string
+          format: workspace_path
+        lockfile:
+          type: string
+          format: workspace_path
+        features:
+          type: array
+          items:
+            type: string
+    argv:
+      - ip-check
+      - "{manifest}"
+      - { flag: "--lockfile", from: lockfile }
+      - { flag: "--feature", from: features }

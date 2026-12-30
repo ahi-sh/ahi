@@ -56,14 +56,9 @@ eval-offline baseline:
     cargo build --locked --bin ahi
     out="$(mktemp -d)" && echo "Offline results in $out/eval" && python3 scripts/eval-core-prompt.py --same-prompt --baseline {{quote(baseline)}} --candidate target/debug/ahi --out "$out/eval"
 
-# run deterministic offline domain-tool workflow eval (signal, HDL, IP, Plan boundary)
-eval-domain:
-    cargo build --locked --bin ahi
-    python3 scripts/eval-domain-tools.py --candidate target/debug/ahi
-
 # run deterministic offline eval comparing skill-heavy vs. cli_tools and loadable cli_packs workflows
 eval-cli-tools:
-    cargo build --workspace --bins --locked
+    cargo build --bin ahi --locked
     python3 scripts/eval-cli-tools.py --candidate target/debug/ahi
 
 # check documentation with rustdoc warnings denied

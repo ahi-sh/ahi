@@ -1,8 +1,9 @@
-version: 1
+version: 2
 name: ahi-ip
 program: ahi-ip
 summary: Manage Verilog/SystemVerilog IP cores (ahi.ip.toml, ahi.ip.lock, filelists, TCL)
 introspect: true
+output_protocol: envelope_v1
 read_only:
   - check
   - tree
@@ -13,3 +14,116 @@ ask:
 deny: []
 working_dirs:
   - .
+tools:
+  - name: ip_check
+    label: IP Check
+    description: Validate ahi.ip.toml manifest, dependency DAG, SystemVerilog global namespace, and optional lockfile.
+    prompt_snippet: Use ip_check with locked=true to verify offline file integrity before emitting build artifacts.
+    effect: read_only
+    parameters:
+      type: object
+      additionalProperties: false
+      properties:
+        manifest:
+          type: string
+          format: workspace_path
+          description: Workspace-relative path to ahi.ip.toml or its directory.
+        features:
+          type: array
+          items:
+            type: string
+        locked:
+          type: boolean
+        json:
+          type: boolean
+    argv:
+      - check
+      - { flag: "--manifest", from: manifest }
+      - { flag: "--feature", from: features }
+      - { flag: "--locked", from: locked }
+      - { flag: "--json", from: json }
+  - name: ip_tree
+    label: IP Dependency Tree
+    description: Print the resolved IP core dependency DAG and topological compilation file order.
+    effect: read_only
+    parameters:
+      type: object
+      additionalProperties: false
+      properties:
+        manifest:
+          type: string
+          format: workspace_path
+        features:
+          type: array
+          items:
+            type: string
+        sim:
+          type: boolean
+        formal:
+          type: boolean
+        json:
+          type: boolean
+    argv:
+      - tree
+      - { flag: "--manifest", from: manifest }
+      - { flag: "--feature", from: features }
+      - { flag: "--sim", from: sim }
+      - { flag: "--formal", from: formal }
+      - { flag: "--json", from: json }
+  - name: ip_lock
+    label: Generate IP Lockfile
+    description: Generate or update ahi.ip.lock with SHA-256 digests for all resolved IP core sources.
+    effect: mutate
+    parameters:
+      type: object
+      additionalProperties: false
+      properties:
+        manifest:
+          type: string
+          format: workspace_path
+        features:
+          type: array
+          items:
+            type: string
+        output:
+          type: string
+          format: workspace_write_path
+    argv:
+      - lock
+      - { flag: "--manifest", from: manifest }
+      - { flag: "--feature", from: features }
+      - { flag: "--output", from: output }
+  - name: ip_emit
+    label: Emit IP Build Files
+    description: Emit a deterministic build filelist, synthesis TCL script, or compile_ip.json for an IP core.
+    effect: mutate
+    parameters:
+      type: object
+      additionalProperties: false
+      required: [target]
+      properties:
+        target:
+          type: string
+          enum: [verilator-f, icarus-f, yosys-ys, vivado-tcl, quartus-tcl, compile-ip-json]
+        manifest:
+          type: string
+          format: workspace_path
+        features:
+          type: array
+          items:
+            type: string
+        sim:
+          type: boolean
+        formal:
+          type: boolean
+        output:
+          type: string
+          format: workspace_write_path
+    argv:
+      - emit
+      - { flag: "--target", from: target }
+      - { flag: "--manifest", from: manifest }
+      - { flag: "--feature", from: features }
+      - { flag: "--sim", from: sim }
+      - { flag: "--formal", from: formal }
+      - { flag: "--output", from: output }

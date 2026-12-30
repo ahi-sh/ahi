@@ -14,15 +14,16 @@ workspace/runtime tools (`read_file`, `list_dir`, `find_files`, `search_files`,
 `edit_file`, `edit_files`, `edit_lines`, `write_file`, `workspace_checkpoint`,
 `git_inspect`, `plan_scratch`, `run_command`, `delegate`, `load_skill`).
 
-Domain capabilities ship as standalone binaries paired with declarative CLI
-pack manifests under `examples/clis/`:
+Domain capabilities ship as standalone binaries in the companion `ahi-sh/tools`
+repository paired with `version: 2` CLI pack manifests (copies shown under
+`examples/clis/`):
 
-| Capability | Library crate(s) | Standalone CLI binary | Pack manifest |
-| --- | --- | --- | --- |
-| Signal | `crates/ahi-tools-signal` | `crates/ahi-cli-signal` (`ahi-signal`) | [ahi-signal.yaml](../examples/clis/ahi-signal.yaml) |
-| HDL | `crates/ahi-tools-hdl`, `crates/ahi-tools-ip` | `crates/ahi-cli-hdl` (`ahi-hdl`) | [ahi-hdl.yaml](../examples/clis/ahi-hdl.yaml) |
-| IP | `crates/ahi-ip` | `crates/ahi-cli-ip` (`ahi-ip`) | [ahi-ip.yaml](../examples/clis/ahi-ip.yaml) |
-| PDF | `crates/ahi-cli-pdf` | `crates/ahi-cli-pdf` (`ahi-pdf`) | [ahi-pdf.yaml](../examples/clis/ahi-pdf.yaml) |
+| Capability | Binary (`ahi-sh/tools`) | Pack manifest example |
+| --- | --- | --- |
+| Signal | `ahi-signal` (`tools/ahi-signal` + `crates/ahi-tools-signal`) | [ahi-signal.yaml](../examples/clis/ahi-signal.yaml) |
+| HDL | `ahi-hdl` (`tools/ahi-hdl` + `crates/ahi-tools-hdl`, `crates/ahi-tools-ip`) | [ahi-hdl.yaml](../examples/clis/ahi-hdl.yaml) |
+| IP | `ahi-ip` (`tools/ahi-ip` + `crates/ahi-ip`) | [ahi-ip.yaml](../examples/clis/ahi-ip.yaml) |
+| PDF | `ahi-pdf` (`tools/ahi-pdf`) | [ahi-pdf.yaml](../examples/clis/ahi-pdf.yaml) |
 
 Operator packs live under `<config>/clis/<name>.yaml` (`operator/<name>`) and
 repository packs under `<workspace>/.ahi/clis/<name>.yaml` (`repo/<name>`).
@@ -41,21 +42,26 @@ All library and CLI crates are `#![forbid(unsafe_code)]`, deny production
 workspace dependencies.
 
 ```text
+# ahi-sh/ahi (core harness workspace)
 crates/
 ├── ahi-policy/          # core: BuiltinTool (14 core tools), ExecutionMode, AuthorizedCall
 ├── ahi-durable/         # core: durable JSONL session store + ledger
 ├── ahi-agent/           # core: UI-free/HTTP-free runtime contracts, Clock, TraceSink
 ├── ahi-widgets/         # core: forked ratatui-core widgets
 ├── ahi-unix/            # core: POSIX unsafe wrappers
-├── ahi-win32/           # core: Win32 unsafe wrappers
+└── ahi-win32/           # core: Win32 unsafe wrappers
+
+# ahi-sh/tools (companion loadable Tier 2 CLI repository; zero ahi crate deps)
+crates/
 ├── ahi-tools-signal/    # library: pure DSP, IQ, fixed-point, PCAP/bit-frames/CRC
 ├── ahi-tools-hdl/       # library: pure SV syntax/index, VCD, netlist/CDC, regmaps, reports
 ├── ahi-ip/              # library: pure offline-first IP core manager
-├── ahi-tools-ip/        # library: bounded read-only inspection layer over ahi-ip
-├── ahi-cli-signal/      # standalone CLI binary: `ahi-signal`
-├── ahi-cli-hdl/         # standalone CLI binary: `ahi-hdl`
-├── ahi-cli-ip/          # standalone CLI binary: `ahi-ip`
-└── ahi-cli-pdf/         # standalone CLI binary: `ahi-pdf`
+└── ahi-tools-ip/        # library: bounded read-only inspection layer over ahi-ip
+tools/
+├── ahi-signal/          # standalone CLI binary: `ahi-signal`
+├── ahi-hdl/             # standalone CLI binary: `ahi-hdl`
+├── ahi-ip/              # standalone CLI binary: `ahi-ip`
+└── ahi-pdf/             # standalone CLI binary: `ahi-pdf`
 ```
 
 ## 2. Core Harness Tool Surface

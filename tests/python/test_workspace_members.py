@@ -92,14 +92,11 @@ class WorkspaceMembersTest(unittest.TestCase):
         )
         rows = [line.split("\t") for line in proc.stdout.splitlines() if line.strip()]
         names = [r[0] for r in rows]
+        self.assertIn("ahi-durable", names)
         self.assertIn("ahi-policy", names)
         self.assertIn("ahi-agent", names)
-        self.assertIn("ahi-tools-hdl", names)
-        self.assertIn("ahi-ip", names)
-        self.assertIn("ahi-tools-ip", names)
+        self.assertLess(names.index("ahi-durable"), names.index("ahi-agent"))
         self.assertLess(names.index("ahi-policy"), names.index("ahi-agent"))
-        self.assertLess(names.index("ahi-tools-hdl"), names.index("ahi-ip"))
-        self.assertLess(names.index("ahi-ip"), names.index("ahi-tools-ip"))
 
 
 if __name__ == "__main__":
