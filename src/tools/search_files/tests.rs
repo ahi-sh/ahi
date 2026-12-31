@@ -1,7 +1,9 @@
 use super::*;
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::symlink;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn discovered_names_cannot_be_replaced_by_file_or_ancestor_symlinks() {
     let root = crate::fixture_directory::create_unique_fixture_directory("search-open-races");
@@ -72,6 +74,7 @@ fn discovered_names_cannot_be_replaced_by_file_or_ancestor_symlinks() {
     fs::remove_dir_all(outside).unwrap();
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn anchored_reads_survive_root_path_replacement_and_reject_traversal() {
     let base = crate::fixture_directory::create_unique_fixture_directory("search-root-race");
@@ -101,4 +104,235 @@ fn anchored_reads_survive_root_path_replacement_and_reject_traversal() {
     }
     assert!(directory.open_file(Path::new(".")).is_err());
     fs::remove_dir_all(base).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn read_cursor_reuses_directories_rejects_swapped_symlinks_and_recovers() {
+    let root = crate::fixture_directory::create_unique_fixture_directory("cursor-reuse");
+    let outside = crate::fixture_directory::create_unique_fixture_directory("cursor-outside");
+    let state = crate::fixture_directory::create_unique_fixture_directory("cursor-state");
+    fs::create_dir_all(root.join("a/b/c/d/e/f/g/h")).unwrap();
+    fs::create_dir_all(root.join("a/b/d")).unwrap();
+    fs::write(root.join("top.txt"), "top\n").unwrap();
+    fs::write(root.join("a/b/c/1.txt"), "one\n").unwrap();
+    fs::write(root.join("a/b/c/2.txt"), "two\n").unwrap();
+    fs::write(root.join("a/b/c/d/e/f/g/h/deep.txt"), "deep\n").unwrap();
+    fs::write(root.join("a/b/d/3.txt"), "three\n").unwrap();
+    fs::write(outside.join("2.txt"), "SECRET\n").unwrap();
+
+    let workspace = Workspace::open(
+        &root,
+        &crate::directories::Directories::single_root(state.clone()),
+    )
+    .unwrap();
+    let mut cursor = workspace.read_cursor();
+    let mut stacked = workspace.read_cursor();
+    let read_both = |cursor: &mut ReadCursor<'_>, stacked: &mut ReadCursor<'_>, rel: &str| {
+        let mut a = cursor.open_walked(rel)?;
+        let mut buf_a = String::new();
+        a.file.read_to_string(&mut buf_a).unwrap();
+        let mut b = stacked.open_walked_stacked(rel)?;
+        let mut buf_b = String::new();
+        b.file.read_to_string(&mut buf_b).unwrap();
+        assert_eq!(buf_a, buf_b);
+        Ok::<String, &'static str>(buf_a)
+    };
+
+    assert_eq!(
+        read_both(&mut cursor, &mut stacked, "a/b/c/1.txt").unwrap(),
+        "one\n"
+    );
+    assert_eq!(
+        read_both(&mut cursor, &mut stacked, "a/b/c/2.txt").unwrap(),
+        "two\n"
+    );
+    // Deeper than MAX_CURSOR_DEPTH (6): must work seamlessly.
+    assert_eq!(
+        read_both(&mut cursor, &mut stacked, "a/b/c/d/e/f/g/h/deep.txt").unwrap(),
+        "deep\n"
+    );
+    // Diverging sibling branch + top-level file.
+    assert_eq!(
+        read_both(&mut cursor, &mut stacked, "a/b/d/3.txt").unwrap(),
+        "three\n"
+    );
+    assert_eq!(
+        read_both(&mut cursor, &mut stacked, "top.txt").unwrap(),
+        "top\n"
+    );
+
+    // Warm the cache on a/b/c, then swap a/b/c directly for a symlink to outside
+    // with no intervening failure. Must NOT read outside/2.txt.
+    assert_eq!(
+        read_both(&mut cursor, &mut stacked, "a/b/c/1.txt").unwrap(),
+        "one\n"
+    );
+    fs::remove_dir_all(root.join("a/b/c")).unwrap();
+    symlink(&outside, root.join("a/b/c")).unwrap();
+    assert!(cursor.open_walked("a/b/c/2.txt").is_err());
+    assert!(stacked.open_walked_stacked("a/b/c/2.txt").is_err());
+
+    // Replace symlink with a fresh real directory containing a new file.
+    fs::remove_file(root.join("a/b/c")).unwrap();
+    fs::create_dir(root.join("a/b/c")).unwrap();
+    fs::write(root.join("a/b/c/fresh.txt"), "fresh\n").unwrap();
+    assert_eq!(
+        read_both(&mut cursor, &mut stacked, "a/b/c/fresh.txt").unwrap(),
+        "fresh\n"
+    );
+
+    // Warm cache on a/b/c again, then replace the directory with a new real
+    // directory containing a different file (no intervening failure).
+    fs::remove_dir_all(root.join("a/b/c")).unwrap();
+    fs::create_dir(root.join("a/b/c")).unwrap();
+    fs::write(root.join("a/b/c/replaced.txt"), "replaced\n").unwrap();
+    assert_eq!(
+        read_both(&mut cursor, &mut stacked, "a/b/c/replaced.txt").unwrap(),
+        "replaced\n"
+    );
+
+    // Invalid paths and non-regular files are rejected.
+    for bad in [
+        "",
+        ".",
+        "..",
+        "a/../top.txt",
+        "a//b/d/3.txt",
+        "a/b/d",
+        "bad\0name",
+    ] {
+        assert!(cursor.open_walked(bad).is_err(), "{bad:?}");
+        assert!(stacked.open_walked_stacked(bad).is_err(), "{bad:?}");
+    }
+
+    fs::remove_dir_all(root).unwrap();
+    fs::remove_dir_all(outside).unwrap();
+    fs::remove_dir_all(state).unwrap();
+}
+
+#[test]
+fn read_cursor_reads_nested_and_deep_files_and_rejects_invalid_paths() {
+    let root = crate::fixture_directory::create_unique_fixture_directory("cursor-cross");
+    let state = crate::fixture_directory::create_unique_fixture_directory("cursor-cross-state");
+    fs::create_dir_all(root.join("a/b/c/d/e/f/g/h")).unwrap();
+    fs::create_dir_all(root.join("a/b/d")).unwrap();
+    fs::write(root.join("top.txt"), "top\n").unwrap();
+    fs::write(root.join("a/b/c/1.txt"), "one\n").unwrap();
+    fs::write(root.join("a/b/c/2.txt"), "two\n").unwrap();
+    fs::write(root.join("a/b/c/d/e/f/g/h/deep.txt"), "deep\n").unwrap();
+    fs::write(root.join("a/b/d/3.txt"), "three\n").unwrap();
+
+    let workspace = Workspace::open(
+        &root,
+        &crate::directories::Directories::single_root(state.clone()),
+    )
+    .unwrap();
+    let mut cursor = workspace.read_cursor();
+    for (rel, expected) in [
+        ("a/b/c/1.txt", "one\n"),
+        ("a/b/c/2.txt", "two\n"),
+        ("a/b/c/d/e/f/g/h/deep.txt", "deep\n"),
+        ("a/b/d/3.txt", "three\n"),
+        ("top.txt", "top\n"),
+    ] {
+        let mut opened = cursor.open_walked(rel).unwrap();
+        let mut buf = String::new();
+        opened.file.read_to_string(&mut buf).unwrap();
+        assert_eq!(buf, expected);
+    }
+    for bad in [
+        "",
+        ".",
+        "..",
+        "a/../top.txt",
+        "a//b/d/3.txt",
+        "a/b/d",
+        "bad\0name",
+    ] {
+        assert!(cursor.open_walked(bad).is_err(), "{bad:?}");
+    }
+
+    fs::remove_dir_all(root).unwrap();
+    fs::remove_dir_all(state).unwrap();
+}
+
+#[test]
+fn read_cursor_enforces_excluded_state_dirs_including_case_and_whole_root() {
+    let root = crate::fixture_directory::create_unique_fixture_directory("cursor-excluded");
+    fs::create_dir(root.join("state")).unwrap();
+    fs::write(root.join("state/secret.txt"), "secret\n").unwrap();
+    fs::write(root.join("ok.txt"), "ok\n").unwrap();
+
+    let workspace = Workspace::open(
+        &root,
+        &crate::directories::Directories::single_root(root.join("state")),
+    )
+    .unwrap();
+    let mut cursor = workspace.read_cursor();
+    assert!(cursor.open_walked("ok.txt").is_ok());
+    assert!(cursor.open_walked("state/secret.txt").is_err());
+    #[cfg(any(target_os = "macos", windows))]
+    assert!(cursor.open_walked("STATE/secret.txt").is_err());
+
+    // Workspace root itself inside excluded state directory must block everything.
+    let inside = Workspace::open(
+        &root.join("state"),
+        &crate::directories::Directories::single_root(root.join("state")),
+    )
+    .unwrap();
+    let mut inside_cursor = inside.read_cursor();
+    assert!(inside_cursor.open_walked("secret.txt").is_err());
+
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn read_cursor_supports_absolute_host_paths_when_enabled() {
+    let root = crate::fixture_directory::create_unique_fixture_directory("cursor-host-root");
+    let other = crate::fixture_directory::create_unique_fixture_directory("cursor-host-other");
+    let state = crate::fixture_directory::create_unique_fixture_directory("cursor-host-state");
+    fs::create_dir(other.join("sub")).unwrap();
+    fs::write(other.join("sub/a.txt"), "alpha\n").unwrap();
+    fs::write(other.join("sub/b.txt"), "beta\n").unwrap();
+    let a = crate::tool_policy::normalize_host_path(
+        other
+            .join("sub/a.txt")
+            .canonicalize()
+            .unwrap()
+            .to_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let b = crate::tool_policy::normalize_host_path(
+        other
+            .join("sub/b.txt")
+            .canonicalize()
+            .unwrap()
+            .to_str()
+            .unwrap(),
+    )
+    .unwrap();
+
+    let mut workspace = Workspace::open(
+        &root,
+        &crate::directories::Directories::single_root(state.clone()),
+    )
+    .unwrap();
+    // Denied before allow_host_paths.
+    let mut cursor = workspace.read_cursor();
+    assert!(cursor.open_walked(&a).is_err());
+
+    workspace.allow_host_paths();
+    let mut cursor = workspace.read_cursor();
+    for (path, expected) in [(&a, "alpha\n"), (&b, "beta\n")] {
+        let mut opened = cursor.open_walked(path).unwrap();
+        let mut buf = String::new();
+        opened.file.read_to_string(&mut buf).unwrap();
+        assert_eq!(buf, expected);
+    }
+
+    fs::remove_dir_all(root).unwrap();
+    fs::remove_dir_all(other).unwrap();
+    fs::remove_dir_all(state).unwrap();
 }

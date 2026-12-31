@@ -7,6 +7,7 @@ mod workspace;
 
 use std::path::{Path, PathBuf};
 
+pub(super) use workspace::ReadCursor;
 pub(crate) use workspace::Workspace;
 
 pub(super) fn analysis_program(workspace_root: &Path, program: &str) -> Option<PathBuf> {
