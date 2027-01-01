@@ -32,7 +32,7 @@ fn lock(_file: &File) -> io::Result<bool> {
     ))
 }
 
-pub(super) fn check_path(_file: &File, path: &Path) -> Result<(), StoreError> {
+pub(super) fn check_path(file: &File, path: &Path) -> Result<u64, StoreError> {
     let metadata =
         fs::symlink_metadata(path).map_err(|err| failure(path, "cannot inspect", err))?;
     if !metadata.is_file() {
@@ -41,12 +41,12 @@ pub(super) fn check_path(_file: &File, path: &Path) -> Result<(), StoreError> {
             path.display()
         )));
     }
+    let held = file
+        .metadata()
+        .map_err(|err| failure(path, "cannot stat", err))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        let held = _file
-            .metadata()
-            .map_err(|err| failure(path, "cannot stat", err))?;
         if (held.dev(), held.ino()) != (metadata.dev(), metadata.ino()) {
             return Err(StoreError::Conflict(format!(
                 "{} was replaced during writer acquisition",
@@ -54,7 +54,7 @@ pub(super) fn check_path(_file: &File, path: &Path) -> Result<(), StoreError> {
             )));
         }
     }
-    Ok(())
+    Ok(held.len())
 }
 
 pub(super) fn acquire(path: &Path) -> Result<File, StoreError> {
