@@ -15,9 +15,9 @@ use std::thread;
 
 use regex::bytes::{Regex, RegexBuilder};
 
-use super::helpers::{glob::Glob, walk, Workspace};
+use super::helpers::{glob::Glob, walk, ReadCursor, Workspace};
 
-#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[cfg(test)]
 mod tests;
 
 pub(super) const DEFAULT_LIMIT: usize = 100;
@@ -302,9 +302,10 @@ enum FileResult {
     Hits(Hits),
 }
 
-/// Per-thread scanner: the file buffer is reused across files.
+/// Per-thread scanner: the file buffer and open directory-handle cursor are
+/// reused across sorted candidate files.
 struct Scanner<'a> {
-    workspace: &'a Workspace,
+    cursor: ReadCursor<'a>,
     regex: &'a Regex,
     budget: &'a AtomicU64,
     context: usize,
@@ -319,7 +320,7 @@ impl<'a> Scanner<'a> {
         context: usize,
     ) -> Self {
         Self {
-            workspace,
+            cursor: workspace.read_cursor(),
             regex,
             budget,
             context,
@@ -328,7 +329,7 @@ impl<'a> Scanner<'a> {
     }
 
     fn load(&mut self, relative: &str) -> Result<(), FileResult> {
-        let Ok(opened) = self.workspace.open_read(relative) else {
+        let Ok(opened) = self.cursor.open_walked(relative) else {
             return Err(FileResult::Skipped);
         };
         let mut file = opened.file;
