@@ -26,7 +26,7 @@ fn discovered_names_cannot_be_replaced_by_file_or_ancestor_symlinks() {
         .unwrap();
     let regex = Regex::new("needle").unwrap();
     let budget = AtomicU64::new(SCAN_BUDGET);
-    let mut scanner = Scanner::new(&workspace, &regex, &budget, 0);
+    let mut scanner = Scanner::new(&workspace, &regex, &budget, 0, DEFAULT_LIMIT);
     match scanner.scan(candidate) {
         FileResult::Hits(hits) => assert_eq!(hits.rendered, "nested/data.txt:1:needle inside"),
         _ => panic!("ordinary descendant must be readable"),
@@ -334,5 +334,45 @@ fn read_cursor_supports_absolute_host_paths_when_enabled() {
 
     fs::remove_dir_all(root).unwrap();
     fs::remove_dir_all(other).unwrap();
+    fs::remove_dir_all(state).unwrap();
+}
+
+#[test]
+fn search_counts_matches_past_limit_handles_multi_hit_lines_and_respects_cancel() {
+    let root = crate::fixture_directory::create_unique_fixture_directory("search-fast-paths");
+    let state = crate::fixture_directory::create_unique_fixture_directory("search-fast-state");
+    let mut body = String::new();
+    for line in 1..=25 {
+        body.push_str(&format!("hit hit line {line}\n"));
+    }
+    fs::write(root.join("many.txt"), &body).unwrap();
+    let workspace = Workspace::open(
+        &root,
+        &crate::directories::Directories::single_root(state.clone()),
+    )
+    .unwrap();
+    let cancel = AtomicBool::new(false);
+    let query = Query {
+        extract: None,
+        cancel: &cancel,
+        pattern: "hit",
+        literal: true,
+        ignore_case: false,
+        glob: None,
+        limit: 3,
+        context: 1,
+    };
+    let (out, shown) = run(&workspace, workspace.root(), "", &query).unwrap();
+    assert_eq!(shown, 3);
+    assert_eq!(
+        out,
+        "many.txt:1:hit hit line 1\nmany.txt:2:hit hit line 2\nmany.txt:3:hit hit line 3\nmany.txt:4-hit hit line 4\n[22 more matches not shown; raise limit or narrow the path, glob, or pattern]"
+    );
+
+    cancel.store(true, Ordering::Relaxed);
+    let cancelled = run(&workspace, workspace.root(), "", &query);
+    assert_eq!(cancelled, Err("cancelled"));
+
+    fs::remove_dir_all(root).unwrap();
     fs::remove_dir_all(state).unwrap();
 }
