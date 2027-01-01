@@ -143,13 +143,12 @@ fn valid_rev(rev: &str) -> bool {
 }
 
 pub(super) fn prepare(call: &ToolCall) -> Result<PreparedCall, &'static str> {
-    let mut raw = call.arguments.clone();
-    let path = match raw.remove("path") {
+    let path = match call.arguments.get("path") {
         None => String::new(),
-        Some(Value::String(s)) => normalize_relative_path(&s).ok_or(INVALID)?,
+        Some(Value::String(s)) => normalize_relative_path(s).ok_or(INVALID)?,
         _ => return Err(INVALID),
     };
-    let mut op: Operation = serde_json::from_value(Value::Object(raw)).map_err(|_| INVALID)?;
+    let mut op: Operation = super::deserialize_arguments_without(&call.arguments, "path")?;
 
     if let Some(paths) = op.extra_paths_mut() {
         if paths.len() > MAX_PATHS {

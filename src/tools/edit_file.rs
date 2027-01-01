@@ -17,7 +17,7 @@ pub(super) fn run(
     if old.is_empty() {
         return Err("old must not be empty".into());
     }
-    let (text, before) = read_text(path)?;
+    let text = read_text(path)?;
     let count = text.matches(old).count();
     let replaced = match (count, replace_all) {
         (0, _) => return Err("old text not found in the file (0 occurrences)".into()),
@@ -29,7 +29,7 @@ pub(super) fn run(
     };
     let removed = line_count(old) * count;
     let added = line_count(new) * count;
-    let report = WriteReport::replace(path, &before, replaced.as_bytes(), added, removed)?;
+    let report = WriteReport::replace(path, text.as_bytes(), replaced.as_bytes(), added, removed)?;
     let content = format!(
         "edited {}: {count} replacement{}, +{added} -{removed} lines",
         path.file_name()

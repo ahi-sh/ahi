@@ -287,6 +287,7 @@ impl ToolRuntime {
             messages,
             sender,
             "an explicitly requested skill could not be loaded; no model request was sent",
+            false,
         )
     }
 
@@ -315,6 +316,7 @@ impl ToolRuntime {
             messages,
             sender,
             "an explicit read failed before inference",
+            false,
         )
     }
 
@@ -334,6 +336,7 @@ impl ToolRuntime {
             messages,
             sender,
             "task command failed before inference",
+            true,
         )?;
         match messages.last().and_then(|m| m.detail.as_ref()) {
             Some(ahi_durable::ToolDetail::Command {
@@ -353,6 +356,7 @@ impl ToolRuntime {
         messages: &mut Vec<ChatMessage>,
         sender: &Sender<ResponseEvent>,
         failure: &'static str,
+        keep_command_detail: bool,
     ) -> Result<()> {
         emit(
             sender,
@@ -367,7 +371,7 @@ impl ToolRuntime {
             native: None,
         });
         messages.push(request);
-        let results = self.run_round(&calls, sender)?;
+        let results = self.run_round_inner(&calls, sender, keep_command_detail)?;
         let failed = results
             .iter()
             .any(|message| message.role != (TranscriptRole::Tool { exit_code: EXIT_OK }));
@@ -384,6 +388,15 @@ impl ToolRuntime {
         &mut self,
         calls: &[ToolCall],
         sender: &Sender<ResponseEvent>,
+    ) -> Result<Vec<ChatMessage>> {
+        self.run_round_inner(calls, sender, false)
+    }
+
+    fn run_round_inner(
+        &mut self,
+        calls: &[ToolCall],
+        sender: &Sender<ResponseEvent>,
+        keep_command_detail: bool,
     ) -> Result<Vec<ChatMessage>> {
         let mut plans: Vec<Plan> = calls
             .iter()
@@ -431,7 +444,7 @@ impl ToolRuntime {
                     });
                 }),
             };
-            messages.push(deliver(call, outcome, sender)?);
+            messages.push(deliver(call, outcome, sender, keep_command_detail)?);
             self.confirm_recording(sender)?;
         }
         self.finish_reads(&mut reads, sender, &mut messages)?;
@@ -469,7 +482,12 @@ impl ToolRuntime {
                             .spawn_scoped(scope, || self.run(prepared, rule, |_| {}))
                     })
                     .collect();
-                messages.push(deliver(first, self.run(prepared, rule, |_| {}), sender)?);
+                messages.push(deliver(
+                    first,
+                    self.run(prepared, rule, |_| {}),
+                    sender,
+                    false,
+                )?);
                 for ((call, prepared, rule), worker) in remaining.iter().zip(workers) {
                     let outcome = match worker {
                         Ok(handle) => handle.join().unwrap_or_else(|_| {
@@ -477,7 +495,7 @@ impl ToolRuntime {
                         }),
                         Err(_) => self.run(prepared, rule, |_| {}),
                     };
-                    messages.push(deliver(call, outcome, sender)?);
+                    messages.push(deliver(call, outcome, sender, false)?);
                 }
                 Ok(())
             });
@@ -1120,6 +1138,7 @@ fn deliver(
     call: &ToolCall,
     outcome: Outcome,
     sender: &Sender<ResponseEvent>,
+    keep_command_detail: bool,
 ) -> Result<ChatMessage> {
     let mut message = ChatMessage::new(
         TranscriptRole::Tool {
@@ -1132,7 +1151,16 @@ fn deliver(
         name: call.name.clone(),
         content: outcome.content.clone(),
     });
-    message.detail = outcome.detail.clone();
+    // Only keep lightweight metadata that the turn loop itself inspects on
+    // `results` (`ToolDetail::Read` for consecutive-page hints, and
+    // `ToolDetail::Command` during task preloads). Never clone multi-megabyte
+    // `ToolDetail::Write` before/after buffers into `ContextManager.messages`;
+    // the full `outcome.detail` moves directly into `ResponseEvent::ToolResult`.
+    message.detail = match &outcome.detail {
+        Some(detail @ ToolDetail::Read { .. }) => Some(detail.clone()),
+        Some(detail @ ToolDetail::Command { .. }) if keep_command_detail => Some(detail.clone()),
+        _ => None,
+    };
     message.elapsed = Some(outcome.elapsed);
     emit(
         sender,

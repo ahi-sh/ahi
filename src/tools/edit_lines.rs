@@ -161,7 +161,7 @@ pub(super) fn run(
     path: &Path,
     hunks: &[Hunk],
 ) -> Result<(String, WriteReport, WriteTexts), ToolFailure> {
-    let (text, before) = read_text(path)?;
+    let text = read_text(path)?;
     let (after, headers, added, removed) = apply_in_memory(&text, hunks)?;
     let name = path
         .file_name()
@@ -173,7 +173,7 @@ pub(super) fn run(
         if hunks.len() == 1 { "" } else { "s" }
     );
     content.push_str(&headers);
-    let report = WriteReport::replace(path, &before, after.as_bytes(), added, removed)?;
+    let report = WriteReport::replace(path, text.as_bytes(), after.as_bytes(), added, removed)?;
     Ok((
         content,
         report,

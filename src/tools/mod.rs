@@ -730,6 +730,55 @@ struct RawArguments {
 
 const INVALID: &str = "invalid tool arguments";
 
+/// Deserialize a typed tool argument struct directly from a borrowed JSON
+/// object map without cloning the entire `serde_json::Map` (which can carry
+/// multi-megabyte `content`/`old`/`new` strings).
+pub(super) fn deserialize_arguments<T: serde::de::DeserializeOwned>(
+    map: &serde_json::Map<String, Value>,
+) -> Result<T, &'static str> {
+    T::deserialize(BorrowedMapDeserializer { map, skip: None }).map_err(|_| INVALID)
+}
+
+/// Like [`deserialize_arguments`], skipping one top-level key already
+/// extracted by the caller (e.g. `path` in `git_inspect`).
+pub(super) fn deserialize_arguments_without<T: serde::de::DeserializeOwned>(
+    map: &serde_json::Map<String, Value>,
+    skip: &str,
+) -> Result<T, &'static str> {
+    T::deserialize(BorrowedMapDeserializer {
+        map,
+        skip: Some(skip),
+    })
+    .map_err(|_| INVALID)
+}
+
+struct BorrowedMapDeserializer<'a> {
+    map: &'a serde_json::Map<String, Value>,
+    skip: Option<&'a str>,
+}
+
+impl<'de> serde::Deserializer<'de> for BorrowedMapDeserializer<'de> {
+    type Error = serde_json::Error;
+
+    fn deserialize_any<V>(self, visitor: V) -> Result<V::Value, Self::Error>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        let iter = self
+            .map
+            .iter()
+            .filter(move |(k, _)| self.skip.is_none_or(|skip| k.as_str() != skip))
+            .map(|(k, v)| (k.as_str(), v));
+        visitor.visit_map(serde::de::value::MapDeserializer::new(iter))
+    }
+
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+        bytes byte_buf option unit unit_struct newtype_struct seq tuple
+        tuple_struct map struct enum identifier ignored_any
+    }
+}
+
 /// Parse a call's arguments with the workspace-relative path contract every
 /// mode but Full Access uses. Errors never repeat the arguments.
 #[cfg(test)]
@@ -786,8 +835,7 @@ pub(super) fn prepare_with_targets(
         | BuiltinTool::Delegate
         | BuiltinTool::LoadSkill => {}
     }
-    let raw: RawArguments =
-        serde_json::from_value(Value::Object(call.arguments.clone())).map_err(|_| INVALID)?;
+    let raw: RawArguments = deserialize_arguments(&call.arguments)?;
     if raw.extract.is_some() && tool != SEARCH_FILES {
         return Err(INVALID);
     }
