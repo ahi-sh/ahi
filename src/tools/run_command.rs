@@ -226,7 +226,7 @@ pub(super) fn collect<O: Send, E: Send>(
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run(
     argv: &[String],
