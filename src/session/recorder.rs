@@ -89,6 +89,18 @@ impl AttachedSession {
         self.record_batch(vec![kind]);
     }
 
+    fn record_unsynced(&mut self, kind: Kind) {
+        if self.failure.is_some() {
+            return;
+        }
+        match super::append_now_unsynced(&mut self.session, self.parent, vec![kind]) {
+            Ok(entries) => {
+                self.parent = entries.last().map(|entry| entry.seq);
+            }
+            Err(err) => self.failure = Some(err.to_string()),
+        }
+    }
+
     fn record_batch(&mut self, kinds: Vec<Kind>) {
         if self.failure.is_some() {
             return;
@@ -396,7 +408,9 @@ impl Recorder {
         presentation: ahi_durable::ToolPresentation,
     ) {
         if let Some(attached) = self.attached_mut().filter(|a| a.turn.is_some()) {
-            attached.record(Kind::Message(StoredMessage {
+            // Defer `sync_data()` until `confirm()` so a batch of parallel read
+            // results commits with a single fsync before dependent work runs.
+            attached.record_unsynced(Kind::Message(StoredMessage {
                 role: Role::Tool { exit_code },
                 text: output.to_string(),
                 tool: Some(super::StoredToolPayload::Result {
@@ -432,7 +446,7 @@ impl Recorder {
             if outcome != "ok" {
                 return;
             }
-            attached.record(Kind::SkillLoad {
+            attached.record_unsynced(Kind::SkillLoad {
                 name: name.clone(),
                 root: root.clone(),
                 file: file.clone(),

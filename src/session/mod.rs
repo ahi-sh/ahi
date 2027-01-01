@@ -69,6 +69,16 @@ pub(crate) fn append_now(
     session.append_at(parent, crate::util::rfc3339::now(), kinds)
 }
 
+/// Append `kinds` without calling `sync_data()` yet; callers must follow up
+/// with `HeldSession::sync_data()` before releasing dependent work.
+pub(crate) fn append_now_unsynced(
+    session: &mut HeldSession,
+    parent: Option<u64>,
+    kinds: Vec<Kind>,
+) -> Result<&[Entry], StoreError> {
+    session.append_at_unsynced(parent, crate::util::rfc3339::now(), kinds)
+}
+
 /// Convert a durable [`StoredMessage`] back to a runtime [`ChatMessage`],
 /// keeping provider-native replay blocks only for `protocol`.
 pub(crate) fn stored_to_chat(message: &StoredMessage, protocol: Option<Protocol>) -> ChatMessage {

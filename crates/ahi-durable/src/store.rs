@@ -391,7 +391,7 @@ impl HeldSession {
             tool: None,
             presentation: None,
         });
-        self.commit(parent, timestamp, vec![operator], Some(submission))
+        self.commit(parent, timestamp, vec![operator], Some(submission), true)
     }
 
     /// Append one transaction. Text checkpoints may wait for the next synchronization.
@@ -401,7 +401,18 @@ impl HeldSession {
         timestamp: String,
         kinds: Vec<Kind>,
     ) -> Result<&[Entry], StoreError> {
-        self.commit(parent, timestamp, kinds, None)
+        self.commit(parent, timestamp, kinds, None, true)
+    }
+
+    /// Append one transaction without calling `sync_data()` yet. Callers must
+    /// invoke [`Self::sync_data`] before releasing dependent work.
+    pub fn append_at_unsynced(
+        &mut self,
+        parent: Option<u64>,
+        timestamp: String,
+        kinds: Vec<Kind>,
+    ) -> Result<&[Entry], StoreError> {
+        self.commit(parent, timestamp, kinds, None, false)
     }
 
     fn commit(
@@ -410,6 +421,7 @@ impl HeldSession {
         timestamp: String,
         kinds: Vec<Kind>,
         submission: Option<Submission>,
+        sync: bool,
     ) -> Result<&[Entry], StoreError> {
         let first = self.session.entries.len();
         if kinds.is_empty() {
@@ -440,13 +452,17 @@ impl HeldSession {
             .seek(SeekFrom::End(0))
             .and_then(|_| self.writer.write_all(&bytes))
             .map_err(|err| io(self.path(), "cannot write", err))?;
-        self.unsynced = new
-            .iter()
-            .all(|e| matches!(e.kind, Kind::TextCheckpoint { .. }));
-        if !self.unsynced {
+        let should_sync = sync
+            && !new
+                .iter()
+                .all(|e| matches!(e.kind, Kind::TextCheckpoint { .. }));
+        if should_sync {
             self.writer
                 .sync_data()
                 .map_err(|err| io(self.path(), "cannot sync", err))?;
+            self.unsynced = false;
+        } else {
+            self.unsynced = true;
         }
         self.session.complete += bytes.len() as u64;
         self.session.checksum = checksum;
@@ -462,12 +478,7 @@ impl HeldSession {
                 "previous write failed, reopen the session".into(),
             ));
         }
-        ownership::check_path(&self.writer, self.path())?;
-        let length = self
-            .writer
-            .metadata()
-            .map_err(|err| io(&self.session.path, "cannot stat", err))?
-            .len();
+        let length = ownership::check_path(&self.writer, self.path())?;
         if length != self.session.complete {
             return Err(StoreError::Conflict(format!(
                 "{} changed under its writer; nothing was written",
@@ -1071,6 +1082,50 @@ mod tests {
             .collect();
         assert_eq!(displayed_tasks, vec![&task_done]);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn append_at_unsynced_marks_session_unsynced_until_sync_data() {
+        let dir = temp_store_dir("unsynced");
+        let store = Store::open_dir(&dir);
+        let id = "00000000-0000-4000-8000-0000000000bb";
+        let mut held = store.create(header(id)).unwrap();
+        assert!(!held.unsynced);
+        let first = held
+            .append_at_unsynced(
+                None,
+                "2026-01-01T00:00:01Z".into(),
+                vec![Kind::Message(StoredMessage {
+                    role: Role::Operator,
+                    text: "hi".into(),
+                    tool: None,
+                    presentation: None,
+                })],
+            )
+            .unwrap()[0]
+            .seq;
+        assert!(held.unsynced);
+        held.sync_data().unwrap();
+        assert!(!held.unsynced);
+        held.append_at_unsynced(
+            Some(first),
+            "2026-01-01T00:00:02Z".into(),
+            vec![Kind::Message(StoredMessage {
+                role: Role::Assistant,
+                text: "hello".into(),
+                tool: None,
+                presentation: None,
+            })],
+        )
+        .unwrap();
+        assert!(held.unsynced);
+        held.sync_data().unwrap();
+        assert!(!held.unsynced);
+        drop(held);
+
+        let read = store.open(id).unwrap();
+        assert_eq!(read.entries().len(), 2);
         let _ = fs::remove_dir_all(&dir);
     }
 }

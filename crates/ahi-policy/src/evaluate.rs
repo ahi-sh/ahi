@@ -2,6 +2,21 @@
 
 use super::{path_within, ActionKind, ActionPolicy, Effect, ToolRule, Verdict, COMMAND_TOOL};
 
+fn path_within_case_insensitive(prefix: &str, path: &str) -> bool {
+    if prefix.is_empty() {
+        return true;
+    }
+    if prefix.is_ascii() && path.is_ascii() {
+        if path.len() < prefix.len() {
+            return false;
+        }
+        let (head, rest) = path.as_bytes().split_at(prefix.len());
+        head.eq_ignore_ascii_case(prefix.as_bytes()) && (rest.is_empty() || rest[0] == b'/')
+    } else {
+        path_within(&prefix.to_lowercase(), &path.to_lowercase())
+    }
+}
+
 impl ToolRule {
     fn governs(&self, tool: &str) -> bool {
         self.tools.iter().any(|t| t == tool)
@@ -73,35 +88,51 @@ impl ActionPolicy {
     /// without regard to case (`Deploy` is `deploy` to a deny), an approval
     /// only exactly, and a name no rule approves is denied.
     pub fn evaluate_skill(&self, name: &str) -> Verdict {
-        let skill_rules = || {
-            self.rules
-                .iter()
-                .filter(|rule| rule.action == ActionKind::Skill)
-        };
-        let matches = |rule: &ToolRule| {
-            rule.argv
-                .as_ref()
-                .and_then(|argv| argv.first())
-                .is_some_and(|selector| rule.selects_skill(selector, name))
-        };
-        if let Some(rule) = skill_rules().find(|rule| rule.effect == Effect::Deny && matches(rule))
-        {
-            return Verdict::Deny {
-                rule_id: Some(rule.id.clone()),
+        let mut first_approve: Option<&str> = None;
+        let mut first_ask: Option<&str> = None;
+        for rule in &self.rules {
+            if rule.action != ActionKind::Skill {
+                continue;
+            }
+            let Some(selector) = rule.argv.as_ref().and_then(|argv| argv.first()) else {
+                continue;
             };
+            match rule.effect {
+                Effect::Deny => {
+                    if rule.selects_skill(selector, name) {
+                        return Verdict::Deny {
+                            rule_id: Some(rule.id.clone()),
+                        };
+                    }
+                }
+                Effect::Approve => {
+                    if !rule.ask && first_approve.is_some() {
+                        continue;
+                    }
+                    if rule.ask && (first_approve.is_some() || first_ask.is_some()) {
+                        continue;
+                    }
+                    if rule.selects_skill(selector, name) {
+                        if !rule.ask {
+                            first_approve = Some(rule.id.as_str());
+                        } else if first_ask.is_none() {
+                            first_ask = Some(rule.id.as_str());
+                        }
+                    }
+                }
+            }
         }
-        let approving = |rule: &&ToolRule| rule.effect == Effect::Approve && matches(rule);
-        if let Some(rule) = skill_rules().find(|rule| approving(rule) && !rule.ask) {
-            return Verdict::Approve {
-                rule_id: rule.id.clone(),
-            };
+        if let Some(id) = first_approve {
+            Verdict::Approve {
+                rule_id: id.to_owned(),
+            }
+        } else if let Some(id) = first_ask {
+            Verdict::Ask {
+                rule_id: id.to_owned(),
+            }
+        } else {
+            Verdict::Deny { rule_id: None }
         }
-        if let Some(rule) = skill_rules().find(approving) {
-            return Verdict::Ask {
-                rule_id: rule.id.clone(),
-            };
-        }
-        Verdict::Deny { rule_id: None }
     }
 
     pub fn evaluate_skill_command(
@@ -111,45 +142,56 @@ impl ActionPolicy {
         path: &str,
         args: &[String],
     ) -> Verdict {
-        let matching = |rule: &ToolRule| {
-            let deny = rule.effect == Effect::Deny;
-            rule.selects_script(skill, script)
-                && rule.argv_matches(args)
-                && rule.path.as_deref().is_none_or(|prefix| {
-                    if deny {
-                        path_within(&prefix.to_lowercase(), &path.to_lowercase())
-                    } else {
-                        path_within(prefix, path)
+        let mut first_approve: Option<&str> = None;
+        let mut first_ask: Option<&str> = None;
+        for rule in &self.rules {
+            if !rule.selects_script(skill, script) || !rule.argv_matches(args) {
+                continue;
+            }
+            match rule.effect {
+                Effect::Deny => {
+                    if rule
+                        .path
+                        .as_deref()
+                        .is_none_or(|prefix| path_within_case_insensitive(prefix, path))
+                    {
+                        return Verdict::Deny {
+                            rule_id: Some(rule.id.clone()),
+                        };
                     }
-                })
-        };
-        if let Some(rule) = self
-            .rules
-            .iter()
-            .find(|rule| rule.effect == Effect::Deny && matching(rule))
-        {
-            return Verdict::Deny {
-                rule_id: Some(rule.id.clone()),
-            };
-        }
-        for ask in [false, true] {
-            if let Some(rule) = self
-                .rules
-                .iter()
-                .find(|rule| rule.effect == Effect::Approve && rule.ask == ask && matching(rule))
-            {
-                return if ask {
-                    Verdict::Ask {
-                        rule_id: rule.id.clone(),
+                }
+                Effect::Approve => {
+                    if !rule.ask && first_approve.is_some() {
+                        continue;
                     }
-                } else {
-                    Verdict::Approve {
-                        rule_id: rule.id.clone(),
+                    if rule.ask && (first_approve.is_some() || first_ask.is_some()) {
+                        continue;
                     }
-                };
+                    if rule
+                        .path
+                        .as_deref()
+                        .is_none_or(|prefix| path_within(prefix, path))
+                    {
+                        if !rule.ask {
+                            first_approve = Some(rule.id.as_str());
+                        } else if first_ask.is_none() {
+                            first_ask = Some(rule.id.as_str());
+                        }
+                    }
+                }
             }
         }
-        Verdict::Deny { rule_id: None }
+        if let Some(id) = first_approve {
+            Verdict::Approve {
+                rule_id: id.to_owned(),
+            }
+        } else if let Some(id) = first_ask {
+            Verdict::Ask {
+                rule_id: id.to_owned(),
+            }
+        } else {
+            Verdict::Deny { rule_id: None }
+        }
     }
 
     /// `path` is the file, directory, or working directory the call names;
@@ -169,45 +211,60 @@ impl ActionPolicy {
         path: &str,
         argv: &[String],
     ) -> Verdict {
-        let matching = || {
-            self.rules.iter().filter(move |rule| {
-                rule.ssh_target.as_deref() == target
-                    && rule.skill_script.is_none()
-                    && rule.governs(tool)
-                    && rule.argv_matches(argv)
-                    && rule
+        let mut first_approve: Option<&str> = None;
+        let mut first_ask: Option<&str> = None;
+        for rule in &self.rules {
+            if rule.ssh_target.as_deref() != target
+                || rule.skill_script.is_some()
+                || !rule.governs(tool)
+                || !rule.argv_matches(argv)
+            {
+                continue;
+            }
+            match rule.effect {
+                Effect::Deny => {
+                    if rule
+                        .path
+                        .as_deref()
+                        .is_none_or(|prefix| path_within_case_insensitive(prefix, path))
+                    {
+                        return Verdict::Deny {
+                            rule_id: Some(rule.id.clone()),
+                        };
+                    }
+                }
+                Effect::Approve => {
+                    if !rule.ask && first_approve.is_some() {
+                        continue;
+                    }
+                    if rule.ask && (first_approve.is_some() || first_ask.is_some()) {
+                        continue;
+                    }
+                    if rule
                         .path
                         .as_deref()
                         .is_none_or(|prefix| path_within(prefix, path))
-            })
-        };
-        let folded = path.to_lowercase();
-        if let Some(rule) = self.rules.iter().find(|rule| {
-            rule.effect == Effect::Deny
-                && rule.ssh_target.as_deref() == target
-                && rule.skill_script.is_none()
-                && rule.governs(tool)
-                && rule.argv_matches(argv)
-                && rule
-                    .path
-                    .as_deref()
-                    .is_none_or(|prefix| path_within(&prefix.to_lowercase(), &folded))
-        }) {
-            return Verdict::Deny {
-                rule_id: Some(rule.id.clone()),
-            };
+                    {
+                        if !rule.ask {
+                            first_approve = Some(rule.id.as_str());
+                        } else if first_ask.is_none() {
+                            first_ask = Some(rule.id.as_str());
+                        }
+                    }
+                }
+            }
         }
-        if let Some(rule) = matching().find(|rule| rule.effect == Effect::Approve && !rule.ask) {
-            return Verdict::Approve {
-                rule_id: rule.id.clone(),
-            };
+        if let Some(id) = first_approve {
+            Verdict::Approve {
+                rule_id: id.to_owned(),
+            }
+        } else if let Some(id) = first_ask {
+            Verdict::Ask {
+                rule_id: id.to_owned(),
+            }
+        } else {
+            Verdict::Deny { rule_id: None }
         }
-        if let Some(rule) = matching().find(|rule| rule.effect == Effect::Approve) {
-            return Verdict::Ask {
-                rule_id: rule.id.clone(),
-            };
-        }
-        Verdict::Deny { rule_id: None }
     }
 
     /// Evaluate a multi-path tool call (such as `edit_files` or multi-path
