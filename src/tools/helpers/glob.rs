@@ -10,8 +10,34 @@
 use regex::Regex;
 
 #[derive(Debug, Clone)]
-pub(in crate::tools) struct Glob {
-    regex: Regex,
+enum Matcher {
+    /// Exact literal match (all metacharacters absent or escaped).
+    Exact(String),
+    /// Single leading `*` followed by a literal suffix (e.g. `*.rs`).
+    Suffix(String),
+    /// Literal prefix followed by a single trailing `*` (e.g. `test_*`).
+    Prefix(String),
+    /// General glob compiled to a regex.
+    Regex(Regex),
+}
+
+impl PartialEq for Matcher {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Exact(a), Self::Exact(b))
+            | (Self::Suffix(a), Self::Suffix(b))
+            | (Self::Prefix(a), Self::Prefix(b)) => a == b,
+            (Self::Regex(a), Self::Regex(b)) => a.as_str() == b.as_str(),
+            _ => false,
+        }
+    }
+}
+
+impl Eq for Matcher {}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Glob {
+    matcher: Matcher,
     anchored: bool,
 }
 
@@ -23,19 +49,79 @@ impl Glob {
         }
         let anchored = pattern.contains('/');
         let source = pattern.trim_start_matches('/');
-        let regex = Regex::new(&format!("^{}$", translate(source)?)).ok()?;
-        Some(Self { regex, anchored })
+        let matcher = if let Some(fast) = try_fast_matcher(source) {
+            fast
+        } else {
+            Matcher::Regex(Regex::new(&format!("^{}$", translate(source)?)).ok()?)
+        };
+        Some(Self { matcher, anchored })
     }
 
     /// Match a `/`-separated relative path. Unanchored patterns test the
     /// final component only.
     pub(in crate::tools) fn matches(&self, relative: &str) -> bool {
-        if self.anchored {
-            self.regex.is_match(relative)
+        let target = if self.anchored {
+            relative
         } else {
-            let name = relative.rsplit('/').next().unwrap_or(relative);
-            self.regex.is_match(name)
+            relative.rsplit('/').next().unwrap_or(relative)
+        };
+        match &self.matcher {
+            Matcher::Exact(lit) => target == lit,
+            Matcher::Suffix(suffix) => target
+                .strip_suffix(suffix.as_str())
+                .is_some_and(|head| !self.anchored || !head.contains('/')),
+            Matcher::Prefix(prefix) => target
+                .strip_prefix(prefix.as_str())
+                .is_some_and(|tail| !self.anchored || !tail.contains('/')),
+            Matcher::Regex(regex) => regex.is_match(target),
         }
+    }
+}
+
+/// Recognize common literal, `*.ext`, and `prefix*` globs without invoking the
+/// regex engine. Returns `None` for malformed patterns (so `translate` still
+/// rejects them) and for patterns needing general glob semantics.
+fn try_fast_matcher(source: &str) -> Option<Matcher> {
+    let mut literal = String::with_capacity(source.len());
+    let mut chars = source.chars().peekable();
+    let mut leading_star = false;
+    let mut trailing_star = false;
+    let mut saw_content = false;
+
+    while let Some(ch) = chars.next() {
+        match ch {
+            '*' => {
+                // `**` or multiple `*` falls back to regex.
+                if chars.peek() == Some(&'*') {
+                    return None;
+                }
+                if !saw_content && !leading_star {
+                    leading_star = true;
+                } else if chars.peek().is_none() && !leading_star && !trailing_star {
+                    trailing_star = true;
+                } else {
+                    return None;
+                }
+            }
+            '?' | '[' => return None,
+            '\\' => {
+                let next = chars.next()?;
+                literal.push(next);
+                saw_content = true;
+            }
+            other => {
+                literal.push(other);
+                saw_content = true;
+            }
+        }
+    }
+
+    if leading_star {
+        Some(Matcher::Suffix(literal))
+    } else if trailing_star {
+        Some(Matcher::Prefix(literal))
+    } else {
+        Some(Matcher::Exact(literal))
     }
 }
 
@@ -131,6 +217,19 @@ mod tests {
         assert!(!escaped.matches("axb"));
         let dot = Glob::new("a.b").unwrap();
         assert!(!dot.matches("axb"));
+        // Anchored suffix/prefix fast paths must not cross `/`.
+        let root_rs = Glob::new("/*.rs").unwrap();
+        assert!(root_rs.matches("main.rs"));
+        assert!(!root_rs.matches("src/main.rs"));
+        let docs_prefix = Glob::new("/docs/foo*").unwrap();
+        assert!(docs_prefix.matches("docs/foobar"));
+        assert!(!docs_prefix.matches("docs/foo/bar"));
+        let bare_prefix = Glob::new("test_*").unwrap();
+        assert!(bare_prefix.matches("src/test_one.rs"));
+        assert!(!bare_prefix.matches("src/my_test_one.rs"));
+        let exact = Glob::new("target").unwrap();
+        assert!(exact.matches("a/b/target"));
+        assert!(!exact.matches("a/b/target2"));
     }
 
     #[test]

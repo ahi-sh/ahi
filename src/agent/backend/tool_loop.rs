@@ -287,6 +287,7 @@ impl ToolRuntime {
             messages,
             sender,
             "an explicitly requested skill could not be loaded; no model request was sent",
+            false,
         )
     }
 
@@ -315,6 +316,7 @@ impl ToolRuntime {
             messages,
             sender,
             "an explicit read failed before inference",
+            false,
         )
     }
 
@@ -334,6 +336,7 @@ impl ToolRuntime {
             messages,
             sender,
             "task command failed before inference",
+            true,
         )?;
         match messages.last().and_then(|m| m.detail.as_ref()) {
             Some(ahi_durable::ToolDetail::Command {
@@ -353,6 +356,7 @@ impl ToolRuntime {
         messages: &mut Vec<ChatMessage>,
         sender: &Sender<ResponseEvent>,
         failure: &'static str,
+        keep_command_detail: bool,
     ) -> Result<()> {
         emit(
             sender,
@@ -367,7 +371,7 @@ impl ToolRuntime {
             native: None,
         });
         messages.push(request);
-        let results = self.run_round(&calls, sender)?;
+        let results = self.run_round_inner(&calls, sender, keep_command_detail)?;
         let failed = results
             .iter()
             .any(|message| message.role != (TranscriptRole::Tool { exit_code: EXIT_OK }));
@@ -384,6 +388,15 @@ impl ToolRuntime {
         &mut self,
         calls: &[ToolCall],
         sender: &Sender<ResponseEvent>,
+    ) -> Result<Vec<ChatMessage>> {
+        self.run_round_inner(calls, sender, false)
+    }
+
+    fn run_round_inner(
+        &mut self,
+        calls: &[ToolCall],
+        sender: &Sender<ResponseEvent>,
+        keep_command_detail: bool,
     ) -> Result<Vec<ChatMessage>> {
         let mut plans: Vec<Plan> = calls
             .iter()
@@ -431,7 +444,7 @@ impl ToolRuntime {
                     });
                 }),
             };
-            messages.push(deliver(call, outcome, sender)?);
+            messages.push(deliver(call, outcome, sender, keep_command_detail)?);
             self.confirm_recording(sender)?;
         }
         self.finish_reads(&mut reads, sender, &mut messages)?;
@@ -469,7 +482,12 @@ impl ToolRuntime {
                             .spawn_scoped(scope, || self.run(prepared, rule, |_| {}))
                     })
                     .collect();
-                messages.push(deliver(first, self.run(prepared, rule, |_| {}), sender)?);
+                messages.push(deliver(
+                    first,
+                    self.run(prepared, rule, |_| {}),
+                    sender,
+                    false,
+                )?);
                 for ((call, prepared, rule), worker) in remaining.iter().zip(workers) {
                     let outcome = match worker {
                         Ok(handle) => handle.join().unwrap_or_else(|_| {
@@ -477,7 +495,7 @@ impl ToolRuntime {
                         }),
                         Err(_) => self.run(prepared, rule, |_| {}),
                     };
-                    messages.push(deliver(call, outcome, sender)?);
+                    messages.push(deliver(call, outcome, sender, false)?);
                 }
                 Ok(())
             });
@@ -623,18 +641,22 @@ impl ToolRuntime {
         }
     }
 
-    /// The approving rule's toolchain pass-through list.
-    fn toolchain_env(&self, rule_id: &str) -> Vec<String> {
-        self.policy
-            .rule(rule_id)
-            .map(|rule| rule.toolchain_env.clone())
-            .unwrap_or_default()
-    }
-
-    fn command_sha256(&self, rule_id: &str) -> Option<String> {
-        self.policy
-            .rule(rule_id)
-            .and_then(|rule| rule.command_sha256.clone())
+    /// The approving command rule's toolchain pass-through list and optional
+    /// executable SHA-256 pin, looked up once and only for command calls.
+    fn command_rule_settings(
+        &self,
+        prepared: &PreparedCall,
+        rule_id: &str,
+    ) -> (&[String], Option<&str>) {
+        if !matches!(
+            prepared.arguments,
+            Arguments::Command { .. } | Arguments::SkillCommand { .. }
+        ) {
+            return (&[], None);
+        }
+        self.policy.rule(rule_id).map_or((&[], None), |rule| {
+            (&rule.toolchain_env, rule.command_sha256.as_deref())
+        })
     }
 
     fn granted(&self, prepared: &PreparedCall) -> bool {
@@ -787,8 +809,7 @@ impl ToolRuntime {
         if self.turn.cancel.load(Ordering::Relaxed) {
             return denied(prepared, "turn cancelled before this call started");
         }
-        let toolchain_env = self.toolchain_env(auth.rule_id());
-        let command_sha256 = self.command_sha256(auth.rule_id());
+        let (toolchain_env, command_sha256) = self.command_rule_settings(prepared, auth.rule_id());
         let started = Instant::now();
         // The turn's deadline bounds every call: nothing starts past it, and a
         // program gets at most the time that remains, so a timeout means what
@@ -825,8 +846,8 @@ impl ToolRuntime {
             &bounded,
             &self.workspace,
             &self.catalog,
-            &toolchain_env,
-            command_sha256.as_deref(),
+            toolchain_env,
+            command_sha256,
             &self.turn.cancel,
             command_update,
         );
@@ -1120,6 +1141,7 @@ fn deliver(
     call: &ToolCall,
     outcome: Outcome,
     sender: &Sender<ResponseEvent>,
+    keep_command_detail: bool,
 ) -> Result<ChatMessage> {
     let mut message = ChatMessage::new(
         TranscriptRole::Tool {
@@ -1132,7 +1154,16 @@ fn deliver(
         name: call.name.clone(),
         content: outcome.content.clone(),
     });
-    message.detail = outcome.detail.clone();
+    // Only keep lightweight metadata that the turn loop itself inspects on
+    // `results` (`ToolDetail::Read` for consecutive-page hints, and
+    // `ToolDetail::Command` during task preloads). Never clone multi-megabyte
+    // `ToolDetail::Write` before/after buffers into `ContextManager.messages`;
+    // the full `outcome.detail` moves directly into `ResponseEvent::ToolResult`.
+    message.detail = match &outcome.detail {
+        Some(detail @ ToolDetail::Read { .. }) => Some(detail.clone()),
+        Some(detail @ ToolDetail::Command { .. }) if keep_command_detail => Some(detail.clone()),
+        _ => None,
+    };
     message.elapsed = Some(outcome.elapsed);
     emit(
         sender,
@@ -1187,32 +1218,48 @@ fn denied(prepared: &PreparedCall, reason: &str) -> Outcome {
 }
 
 fn preview(content: &str, detail: Option<&ToolDetail>) -> String {
-    let mut lines: Vec<String> = content
-        .lines()
-        .take(PREVIEW_LINES)
-        .enumerate()
-        .map(|(index, line)| {
-            let line = match detail {
-                Some(ToolDetail::Read { lines, .. }) if (1..=*lines).contains(&index) => {
-                    line.split_once(" | ").map_or(line, |(_, text)| text)
-                }
-                _ => line,
-            };
-            let mut short: String = line.chars().take(PREVIEW_LINE_CHARS).collect();
-            if short.len() < line.len() {
-                short.push('…');
+    use std::fmt::Write as _;
+
+    if content.is_empty() {
+        return "(empty)".to_string();
+    }
+    let mut out = String::with_capacity(content.len().min(PREVIEW_LINES * 80));
+    let mut remaining = content;
+    let mut shown = 0usize;
+    while shown < PREVIEW_LINES && !remaining.is_empty() {
+        let (raw_line, rest) = match memchr::memchr(b'\n', remaining.as_bytes()) {
+            Some(nl) => (&remaining[..nl], &remaining[nl + 1..]),
+            None => (remaining, ""),
+        };
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let line = match detail {
+            Some(ToolDetail::Read { lines, .. }) if (1..=*lines).contains(&shown) => {
+                line.split_once(" | ").map_or(line, |(_, text)| text)
             }
-            short
-        })
-        .collect();
-    let total = content.lines().count();
-    if total > PREVIEW_LINES {
-        lines.push(format!("… {} more lines", total - PREVIEW_LINES));
+            _ => line,
+        };
+        if shown > 0 {
+            out.push('\n');
+        }
+        if line.len() <= PREVIEW_LINE_CHARS {
+            out.push_str(line);
+        } else if let Some((cutoff, _)) = line.char_indices().nth(PREVIEW_LINE_CHARS) {
+            out.push_str(&line[..cutoff]);
+            out.push('…');
+        } else {
+            out.push_str(line);
+        }
+        remaining = rest;
+        shown += 1;
     }
-    if lines.is_empty() {
-        lines.push("(empty)".to_string());
+    if !remaining.is_empty() {
+        let more = memchr::memchr_iter(b'\n', remaining.as_bytes()).count()
+            + usize::from(!remaining.ends_with('\n'));
+        if more > 0 {
+            let _ = write!(out, "\n… {more} more lines");
+        }
     }
-    lines.join("\n")
+    out
 }
 
 fn is_parallel_read_tool(tool: &str) -> bool {

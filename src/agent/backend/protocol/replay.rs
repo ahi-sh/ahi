@@ -49,7 +49,6 @@ pub(super) struct Exchanges {
     paired_results: BitSet,
     /// `(assistant message index, position of the call in its batch)`, sorted.
     answered: Vec<(u32, u16)>,
-    paired_bytes: usize,
     folded: HashMap<usize, String>,
 }
 
@@ -58,13 +57,45 @@ impl Exchanges {
         Self::plan(messages, Fold::None, &HashMap::new())
     }
 
+    /// Total bytes across paired tool results without allocating pairing tables.
+    pub(super) fn paired_bytes(messages: &[ChatMessage]) -> usize {
+        let mut total_result_bytes = 0usize;
+        let mut open: Option<(&[ToolCall], u64)> = None;
+        for message in messages {
+            match (&message.role, &message.tool) {
+                (TranscriptRole::Assistant, Some(ToolPayload::Calls { calls, .. })) => {
+                    open = Some((calls, 0));
+                }
+                (TranscriptRole::Assistant | TranscriptRole::Operator, _) => open = None,
+                (
+                    TranscriptRole::Tool { .. },
+                    Some(ToolPayload::Result {
+                        call_id, content, ..
+                    }),
+                ) => {
+                    if let Some((calls, taken)) = &mut open {
+                        let position =
+                            calls.iter().take(64).enumerate().position(|(p, call)| {
+                                call.id == *call_id && *taken & (1 << p) == 0
+                            });
+                        if let Some(position) = position {
+                            *taken |= 1 << position;
+                            total_result_bytes = total_result_bytes.saturating_add(content.len());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        total_result_bytes
+    }
+
     fn plan(messages: &[ChatMessage], mode: Fold, hints: &HashMap<usize, usize>) -> Self {
         let mut paired_results = BitSet::new(messages.len());
         let mut answered = Vec::new();
         // Record `(result_msg_index, assistant_msg_index, &ToolCall, content_len)`
         // for potential superseded-output folding.
         let mut paired_meta: Vec<(usize, usize, &ToolCall, usize)> = Vec::new();
-        let mut total_result_bytes = 0usize;
         // The open assistant batch: its index and which positions are answered.
         let mut open: Option<(usize, &[ToolCall], u64)> = None;
         for (index, message) in messages.iter().enumerate() {
@@ -90,7 +121,6 @@ impl Exchanges {
                             *taken |= 1 << position;
                             answered.push((*assistant as u32, position as u16));
                             paired_results.set(index);
-                            total_result_bytes = total_result_bytes.saturating_add(content.len());
                             if mode != Fold::None {
                                 paired_meta.push((
                                     index,
@@ -113,7 +143,6 @@ impl Exchanges {
         };
         Self {
             paired_results,
-            paired_bytes: total_result_bytes,
             answered,
             folded,
         }
@@ -198,29 +227,24 @@ fn compute_superseded_folds(
         }
         let batch = &paired[start..end];
 
-        if batch_assistant < latest_assistant {
-            for &(result_idx, _, call, byte_len) in batch {
-                if byte_len < MIN_FOLDABLE_BYTES || is_discovery(call) {
-                    continue;
-                }
-                let repeat_key =
-                    repeat_key(call, &messages[result_idx], hints.get(&result_idx), mode);
+        let mut batch_keys: Vec<Option<RepeatKey<'_>>> = Vec::with_capacity(batch.len());
+        for &(result_idx, _, call, byte_len) in batch {
+            if is_discovery(call) {
+                batch_keys.push(None);
+                continue;
+            }
+            let key = repeat_key(call, &messages[result_idx], hints.get(&result_idx), mode);
+            if batch_assistant < latest_assistant && byte_len >= MIN_FOLDABLE_BYTES {
                 let read_target = call_read_path(call);
-                let superseded_reason = if let Some(path) = read_target.as_deref() {
+                let superseded_reason = if let Some(path) = read_target {
                     if global_mutation || mutated_paths.contains(path) {
                         Some(format!("later edit of `{path}`"))
-                    } else if repeat_key
-                        .as_ref()
-                        .is_some_and(|k| seen_repeat_keys.contains(k))
-                    {
+                    } else if key.as_ref().is_some_and(|k| seen_repeat_keys.contains(k)) {
                         Some(format!("newer read of `{path}`"))
                     } else {
                         None
                     }
-                } else if repeat_key
-                    .as_ref()
-                    .is_some_and(|k| seen_repeat_keys.contains(k))
-                {
+                } else if key.as_ref().is_some_and(|k| seen_repeat_keys.contains(k)) {
                     Some(format!("newer `{}` call", call.name))
                 } else {
                     None
@@ -235,17 +259,15 @@ fn compute_superseded_folds(
                     );
                 }
             }
+            batch_keys.push(key);
         }
 
         // Commit this batch's keys/mutations only for strictly earlier batches.
-        for &(index, _, call, _) in batch {
-            if is_discovery(call) {
-                continue;
-            }
-            if let Some(key) = repeat_key(call, &messages[index], hints.get(&index), mode) {
+        for (&(_, _, call, _), key) in batch.iter().zip(batch_keys) {
+            if let Some(key) = key {
                 seen_repeat_keys.insert(key);
             }
-            if mode == Fold::Superseded {
+            if mode == Fold::Superseded && !is_discovery(call) {
                 collect_mutated_paths(call, &mut mutated_paths, &mut global_mutation);
             }
         }
@@ -263,13 +285,9 @@ fn is_discovery(call: &ToolCall) -> bool {
     )
 }
 
-fn call_read_path(call: &ToolCall) -> Option<String> {
+fn call_read_path(call: &ToolCall) -> Option<&str> {
     match call.name.as_str() {
-        "read_file" => call
-            .arguments
-            .get("path")
-            .and_then(|v| v.as_str())
-            .map(str::to_owned),
+        "read_file" => call.arguments.get("path").and_then(|v| v.as_str()),
         _ => None,
     }
 }
@@ -455,8 +473,7 @@ mod tests {
             ),
             mk_res("c2", "edit_file", "edited a.rs"),
         ];
-        let small_ex = Exchanges::of(&small);
-        assert!(small_ex.paired_bytes < FOLD_TRIGGER_BYTES);
+        assert!(Exchanges::paired_bytes(&small) < FOLD_TRIGGER_BYTES);
 
         // Above 64 KiB: superseded read_file + superseded run_command fold cleanly;
         // non-superseded read_file and latest batch stay untouched.

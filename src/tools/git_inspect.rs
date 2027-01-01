@@ -143,13 +143,12 @@ fn valid_rev(rev: &str) -> bool {
 }
 
 pub(super) fn prepare(call: &ToolCall) -> Result<PreparedCall, &'static str> {
-    let mut raw = call.arguments.clone();
-    let path = match raw.remove("path") {
+    let path = match call.arguments.get("path") {
         None => String::new(),
-        Some(Value::String(s)) => normalize_relative_path(&s).ok_or(INVALID)?,
+        Some(Value::String(s)) => normalize_relative_path(s).ok_or(INVALID)?,
         _ => return Err(INVALID),
     };
-    let mut op: Operation = serde_json::from_value(Value::Object(raw)).map_err(|_| INVALID)?;
+    let mut op: Operation = super::deserialize_arguments_without(&call.arguments, "path")?;
 
     if let Some(paths) = op.extra_paths_mut() {
         if paths.len() > MAX_PATHS {
@@ -257,40 +256,22 @@ fn resolve_tree<'a>(repo: &'a Repository, rev: &str) -> Result<git2::Tree<'a>, &
         .map_err(|_| "cannot resolve Git revision tree")
 }
 
-fn commit_touches_any(
-    commit: &git2::Commit,
-    parent: Option<&git2::Commit>,
-    filters: &[&str],
-) -> bool {
-    if filters.is_empty() {
-        return true;
-    }
-    let Ok(tree) = commit.tree() else {
-        return false;
-    };
-    let parent_tree = parent.and_then(|p| p.tree().ok());
-    for &p in filters {
-        let cur = tree.get_path(Path::new(p)).ok().map(|e| e.id());
-        let prev = parent_tree
-            .as_ref()
-            .and_then(|t| t.get_path(Path::new(p)).ok().map(|e| e.id()));
-        if cur != prev {
-            return true;
-        }
-    }
-    false
+fn filter_oids(tree: Option<&git2::Tree<'_>>, filters: &[&str]) -> Vec<Option<git2::Oid>> {
+    filters
+        .iter()
+        .map(|&p| tree.and_then(|t| t.get_path(Path::new(p)).ok().map(|e| e.id())))
+        .collect()
 }
 
 fn commit_changed_files(
     repo: &Repository,
-    commit: &git2::Commit,
-    parent: Option<&git2::Commit>,
+    tree: Option<&git2::Tree<'_>>,
+    parent_tree: Option<&git2::Tree<'_>>,
     filters: &[&str],
 ) -> Vec<String> {
-    let Ok(tree) = commit.tree() else {
+    let Some(tree) = tree else {
         return Vec::new();
     };
-    let parent_tree = parent.and_then(|p| p.tree().ok());
     let mut opts = DiffOptions::new();
     opts.ignore_submodules(true).disable_pathspec_match(true);
     for &p in filters {
@@ -298,8 +279,7 @@ fn commit_changed_files(
             return Vec::new();
         }
     }
-    let Ok(diff) = repo.diff_tree_to_tree(parent_tree.as_ref(), Some(&tree), Some(&mut opts))
-    else {
+    let Ok(diff) = repo.diff_tree_to_tree(parent_tree, Some(tree), Some(&mut opts)) else {
         return Vec::new();
     };
     let mut files = Vec::new();
@@ -480,7 +460,18 @@ pub(super) fn run(
                 }
             };
 
+            let need_trees = !filters.is_empty() || *include_files;
             let mut commit = start_commit;
+            let mut cur_tree = if need_trees {
+                commit.as_ref().and_then(|c| c.tree().ok())
+            } else {
+                None
+            };
+            let mut cur_oids = if !filters.is_empty() {
+                filter_oids(cur_tree.as_ref(), &filters)
+            } else {
+                Vec::new()
+            };
             let mut found = 0;
             for _ in 0..1000 {
                 let Some(c) = commit else { break };
@@ -492,7 +483,25 @@ pub(super) fn run(
                 } else {
                     None
                 };
-                if commit_touches_any(&c, parent.as_ref(), &filters) {
+                let parent_tree = if need_trees {
+                    parent.as_ref().and_then(|p| p.tree().ok())
+                } else {
+                    None
+                };
+                let (touches, prev_oids) = if filters.is_empty() {
+                    (true, Vec::new())
+                } else if cur_tree.is_none() {
+                    (false, filter_oids(parent_tree.as_ref(), &filters))
+                } else if cur_tree.as_ref().map(git2::Tree::id)
+                    == parent_tree.as_ref().map(git2::Tree::id)
+                {
+                    (false, cur_oids)
+                } else {
+                    let prev_oids = filter_oids(parent_tree.as_ref(), &filters);
+                    let changed = cur_oids != prev_oids;
+                    (changed, prev_oids)
+                };
+                if touches {
                     found += 1;
                     let line = format!(
                         "{} {}\n",
@@ -505,7 +514,12 @@ pub(super) fn run(
                         break;
                     }
                     if *include_files {
-                        let changed = commit_changed_files(&repo, &c, parent.as_ref(), &filters);
+                        let changed = commit_changed_files(
+                            &repo,
+                            cur_tree.as_ref(),
+                            parent_tree.as_ref(),
+                            &filters,
+                        );
                         for f in changed {
                             if !append(format!("  {f}\n").as_bytes()) {
                                 break;
@@ -520,6 +534,8 @@ pub(super) fn run(
                     return Err("Git inspection cancelled");
                 }
                 commit = parent;
+                cur_tree = parent_tree;
+                cur_oids = prev_oids;
             }
         }
         Operation::Show { rev, stat_only, .. } => {
@@ -600,7 +616,7 @@ pub(super) fn run(
                             .and_then(|c| c.summary().ok().flatten().map(str::to_owned))
                             .unwrap_or_default()
                     })
-                    .clone();
+                    .as_str();
                 let start = hunk.final_start_line();
                 let end = start.saturating_add(hunk.lines_in_hunk()).saturating_sub(1);
                 let row = format!("L{start}-L{end} | {short} | {author} | {summary}\n");
@@ -656,6 +672,8 @@ fn run_file_history(
         Err(e) if e.code() == git2::ErrorCode::UnbornBranch => None,
         Err(_) => return Err("cannot read HEAD"),
     };
+    let mut cur_tree = commit.as_ref().and_then(|c| c.tree().ok());
+    let mut cur_oids = filter_oids(cur_tree.as_ref(), filters);
     for _ in 0..500 {
         if cancel.load(Ordering::Relaxed) {
             return Err("Git inspection cancelled");
@@ -666,30 +684,33 @@ fn run_file_history(
         } else {
             None
         };
-        let Ok(tree) = c.tree() else {
-            commit = parent;
-            continue;
-        };
         let parent_tree = parent.as_ref().and_then(|p| p.tree().ok());
-        for &p in filters {
-            let cur = tree.get_path(Path::new(p)).ok().map(|e| e.id());
-            let prev = parent_tree
-                .as_ref()
-                .and_then(|t| t.get_path(Path::new(p)).ok().map(|e| e.id()));
-            if cur != prev {
-                *commit_counts.entry(p).or_insert(0) += 1;
-                last_commits.entry(p).or_insert_with(|| {
-                    let full = c.id().to_string();
-                    let short = &full[..full.len().min(7)];
-                    json!({
-                        "hash": short,
-                        "time": c.time().seconds(),
-                        "summary": c.summary().ok().flatten().unwrap_or(""),
-                    })
-                });
-            }
-        }
+        let prev_oids =
+            if cur_tree.as_ref().map(git2::Tree::id) == parent_tree.as_ref().map(git2::Tree::id) {
+                cur_oids
+            } else {
+                let prev_oids = filter_oids(parent_tree.as_ref(), filters);
+                if cur_tree.is_some() {
+                    for ((&p, cur), prev) in filters.iter().zip(&cur_oids).zip(&prev_oids) {
+                        if cur != prev {
+                            *commit_counts.entry(p).or_insert(0) += 1;
+                            last_commits.entry(p).or_insert_with(|| {
+                                let full = c.id().to_string();
+                                let short = &full[..full.len().min(7)];
+                                json!({
+                                    "hash": short,
+                                    "time": c.time().seconds(),
+                                    "summary": c.summary().ok().flatten().unwrap_or(""),
+                                })
+                            });
+                        }
+                    }
+                }
+                prev_oids
+            };
         commit = parent;
+        cur_tree = parent_tree;
+        cur_oids = prev_oids;
     }
 
     let rows: Vec<Value> = filters
@@ -774,26 +795,30 @@ fn run_impact(
             member_dirs.insert(String::new());
         }
         for dir in member_dirs {
-            let manifest_path = if dir.is_empty() {
-                "Cargo.toml".to_owned()
+            let owned_doc;
+            let doc = if dir.is_empty() {
+                &root_toml
             } else {
-                format!("{dir}/Cargo.toml")
+                let manifest_path = format!("{dir}/Cargo.toml");
+                let Ok(parsed) = read_small_manifest(ws, &manifest_path) else {
+                    continue;
+                };
+                owned_doc = parsed;
+                &owned_doc
             };
-            if let Ok(doc) = read_small_manifest(ws, &manifest_path) {
-                if let Some(name) = doc
-                    .get("package")
-                    .and_then(|p| p.get("name"))
-                    .and_then(toml::Value::as_str)
-                {
-                    pkg_roots.push((dir.clone(), name.to_owned()));
-                    let mut deps = Vec::new();
-                    for section in ["dependencies", "dev-dependencies", "build-dependencies"] {
-                        if let Some(tbl) = doc.get(section).and_then(toml::Value::as_table) {
-                            deps.extend(tbl.keys().cloned());
-                        }
+            if let Some(name) = doc
+                .get("package")
+                .and_then(|p| p.get("name"))
+                .and_then(toml::Value::as_str)
+            {
+                pkg_roots.push((dir.clone(), name.to_owned()));
+                let mut deps = Vec::new();
+                for section in ["dependencies", "dev-dependencies", "build-dependencies"] {
+                    if let Some(tbl) = doc.get(section).and_then(toml::Value::as_table) {
+                        deps.extend(tbl.keys().cloned());
                     }
-                    deps_by_pkg.insert(name.to_owned(), deps);
                 }
+                deps_by_pkg.insert(name.to_owned(), deps);
             }
         }
     }
@@ -820,7 +845,7 @@ fn run_impact(
             hdl_files.push(file.clone());
         }
         for (dir, pkg) in &pkg_roots {
-            if dir.is_empty() || file == dir || file.starts_with(&format!("{dir}/")) {
+            if crate::tool_policy::path_within(dir, file) {
                 direct_packages.insert(pkg.clone());
                 break;
             }

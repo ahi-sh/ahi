@@ -124,7 +124,7 @@ impl ContextManager {
         cancel: &AtomicBool,
         deadline: Option<Instant>,
     ) -> Result<&[ChatMessage]> {
-        let mut bytes = Exchanges::of(&self.messages).paired_bytes;
+        let mut bytes = Exchanges::paired_bytes(&self.messages);
         if let Some(job) = self.pending.take() {
             let plan = loop {
                 if cancel.load(Ordering::Relaxed) {
@@ -151,7 +151,7 @@ impl ContextManager {
                 }
             };
             if plan.is_some_and(|p| self.inject(p)) {
-                bytes = Exchanges::of(&self.messages).paired_bytes;
+                bytes = Exchanges::paired_bytes(&self.messages);
             }
         }
 

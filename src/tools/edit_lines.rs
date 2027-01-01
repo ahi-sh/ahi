@@ -98,7 +98,7 @@ pub(super) fn apply_in_memory(
     text: &str,
     hunks: &[Hunk],
 ) -> Result<(String, String, usize, usize), ToolFailure> {
-    let total = text.lines().count();
+    let total = super::write_file::line_count(text);
     if let Some(hunk) = hunks.iter().find(|hunk| hunk.end > total) {
         return Err(ToolFailure {
             message: format!(
@@ -161,7 +161,7 @@ pub(super) fn run(
     path: &Path,
     hunks: &[Hunk],
 ) -> Result<(String, WriteReport, WriteTexts), ToolFailure> {
-    let (text, before) = read_text(path)?;
+    let text = read_text(path)?;
     let (after, headers, added, removed) = apply_in_memory(&text, hunks)?;
     let name = path
         .file_name()
@@ -173,7 +173,7 @@ pub(super) fn run(
         if hunks.len() == 1 { "" } else { "s" }
     );
     content.push_str(&headers);
-    let report = WriteReport::replace(path, &before, after.as_bytes(), added, removed)?;
+    let report = WriteReport::replace(path, text.as_bytes(), after.as_bytes(), added, removed)?;
     Ok((
         content,
         report,
@@ -185,11 +185,12 @@ pub(super) fn run(
 }
 
 fn take_lines<'a>(remaining: &mut &'a str, count: usize) -> &'a str {
-    let bytes = remaining
-        .split_inclusive('\n')
-        .take(count)
-        .map(str::len)
-        .sum();
+    if count == 0 || remaining.is_empty() {
+        return "";
+    }
+    let bytes = memchr::memchr_iter(b'\n', remaining.as_bytes())
+        .nth(count - 1)
+        .map_or(remaining.len(), |nl| nl + 1);
     let (lines, rest) = remaining.split_at(bytes);
     *remaining = rest;
     lines

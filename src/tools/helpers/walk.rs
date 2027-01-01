@@ -10,9 +10,10 @@
 //! subdirectories are walked in parallel; one final sort of the span words
 //! by their path bytes makes the result identical however the work split.
 
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 
 use super::ignore::{IgnoreFile, IgnoreStack};
@@ -20,12 +21,14 @@ use super::workspace::Workspace;
 
 /// Entries examined (files and directories) before the walk gives up.
 pub(in crate::tools) const MAX_SCANNED: usize = 200_000;
+/// Batch size for flushing per-thread scanned counts into the shared cap atomic.
+const SCAN_BATCH: usize = 64;
 /// Arena bytes a single walk may hold (well above `MAX_SCANNED` paths of
 /// ordinary length); the span word reserves 40 bits for the offset.
 const MAX_ARENA: usize = 1 << 30;
 /// Longest relative path stored; the span word reserves 22 bits.
 const MAX_PATH_LEN: usize = (1 << 22) - 1;
-/// Top-level directories per thread below which one thread is used.
+/// Minimum top-level subdirectories required before spawning walker threads.
 const PARALLEL_FROM: usize = 2;
 
 const DIR_BIT: u64 = 1 << 63;
@@ -87,14 +90,30 @@ impl Tree {
             .map(|word| self.decode(*word).relative)
     }
 
+    #[cfg(test)]
     fn push(&mut self, relative: &str, is_dir: bool, is_symlink: bool) -> Result<(), &'static str> {
-        if relative.len() > MAX_PATH_LEN || self.arena.len() + relative.len() > MAX_ARENA {
+        self.push_joined("", relative, is_dir, is_symlink)
+    }
+
+    fn push_joined(
+        &mut self,
+        base: &str,
+        rest: &str,
+        is_dir: bool,
+        is_symlink: bool,
+    ) -> Result<(), &'static str> {
+        let sep = usize::from(!base.is_empty() && !base.ends_with('/'));
+        let len = base.len() + sep + rest.len();
+        if len > MAX_PATH_LEN || self.arena.len() + len > MAX_ARENA {
             return Err("too many files under this directory; narrow the path");
         }
         let offset = self.arena.len();
-        self.arena.push_str(relative);
-        self.spans
-            .push(span(offset, relative.len(), is_dir, is_symlink));
+        self.arena.push_str(base);
+        if sep == 1 {
+            self.arena.push('/');
+        }
+        self.arena.push_str(rest);
+        self.spans.push(span(offset, len, is_dir, is_symlink));
         Ok(())
     }
 
@@ -139,47 +158,80 @@ pub(in crate::tools) fn walk_depth(
     max_depth: Option<usize>,
 ) -> Result<Tree, &'static str> {
     let scanned = AtomicUsize::new(0);
-    let root_rules = IgnoreFile::load(directory);
     let mut ignore = IgnoreStack::default();
-    ignore.push("", root_rules.clone());
 
     // The top level is read once, here; its subdirectories are the units of
-    // parallel work.
+    // parallel work. Only stat/read `.gitignore` when `read_dir` actually sees one.
     let mut tree = Tree::default();
-    let mut children = Vec::new();
-    read_children(directory, "", &ignore, workspace, &scanned, &mut children)?;
+    let mut raw = Vec::new();
+    let has_root_gitignore = read_raw_entries(directory, &scanned, &mut raw)?;
+    let root_rules = if has_root_gitignore {
+        IgnoreFile::load(directory)
+    } else {
+        IgnoreFile::default()
+    };
+    ignore.push("", root_rules.clone());
+
     let mut subdirectories: Vec<(String, PathBuf)> = Vec::new();
     let descend_top = max_depth.is_none_or(|d| d > 1);
-    for child in children.drain(..) {
-        tree.push(&join(relative, &child.rel), child.is_dir, child.is_symlink)?;
-        if descend_top && child.is_dir && !child.is_symlink {
-            subdirectories.push((child.rel, child.abs));
+    for entry in raw.drain(..) {
+        let Some(name) = entry.name.to_str() else {
+            continue;
+        };
+        if ignore.ignored(name, entry.is_dir) {
+            continue;
+        }
+        let abs = if entry.is_dir {
+            let abs = directory.join(name);
+            if workspace.is_excluded(&abs) {
+                continue;
+            }
+            Some(abs)
+        } else {
+            None
+        };
+        tree.push_joined(relative, name, entry.is_dir, entry.is_symlink)?;
+        if descend_top && entry.is_dir && !entry.is_symlink {
+            subdirectories.push((name.to_owned(), abs.expect("dir has path")));
         }
     }
 
-    let threads = workspace.parallelism.min(16);
-    if subdirectories.len() < PARALLEL_FROM * 2 || threads == 1 {
+    let threads = workspace.parallelism.min(16).min(subdirectories.len());
+    if subdirectories.len() < PARALLEL_FROM || threads <= 1 {
         let mut walker = Walker::new(workspace, relative, &root_rules, &scanned, max_depth);
         for (rel, abs) in subdirectories {
             walker.descend(rel, abs, 2)?;
         }
         tree.append(walker.tree);
     } else {
-        // Static split of the top-level directories; each thread walks its
-        // share depth-first with its own ignore stack. Sorting afterwards
-        // removes any trace of the split.
-        let per_thread = subdirectories.len().div_ceil(threads).max(PARALLEL_FROM);
+        // Dynamic work-stealing over top-level directories so an unbalanced
+        // subtree (e.g. a large `src/`) does not strand idle threads; one
+        // final sort removes any trace of scheduling order.
+        let next = AtomicUsize::new(0);
+        let failed = AtomicBool::new(false);
         let parts = thread::scope(|scope| {
-            let handles: Vec<_> = subdirectories
-                .chunks(per_thread)
-                .map(|chunk| {
+            let handles: Vec<_> = (0..threads)
+                .map(|_| {
                     let root_rules = &root_rules;
                     let scanned = &scanned;
+                    let subdirectories = &subdirectories;
+                    let next = &next;
+                    let failed = &failed;
                     scope.spawn(move || -> Result<Tree, &'static str> {
                         let mut walker =
                             Walker::new(workspace, relative, root_rules, scanned, max_depth);
-                        for (rel, abs) in chunk {
-                            walker.descend(rel.clone(), abs.clone(), 2)?;
+                        loop {
+                            if failed.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            let idx = next.fetch_add(1, Ordering::Relaxed);
+                            let Some((rel, abs)) = subdirectories.get(idx) else {
+                                break;
+                            };
+                            if let Err(err) = walker.descend(rel.clone(), abs.clone(), 2) {
+                                failed.store(true, Ordering::Relaxed);
+                                return Err(err);
+                            }
                         }
                         Ok(walker.tree)
                     })
@@ -209,9 +261,8 @@ pub(in crate::tools) fn below<'a>(path: &'a str, base: &str) -> &'a str {
     }
 }
 
-struct Child {
-    rel: String,
-    abs: PathBuf,
+struct RawEntry {
+    name: OsString,
     is_dir: bool,
     is_symlink: bool,
 }
@@ -224,7 +275,8 @@ struct Walker<'a> {
     max_depth: Option<usize>,
     ignore: IgnoreStack,
     tree: Tree,
-    children: Vec<Child>,
+    raw: Vec<RawEntry>,
+    rel_buf: String,
     stack: Vec<(String, PathBuf, usize)>,
 }
 
@@ -245,7 +297,8 @@ impl<'a> Walker<'a> {
             max_depth,
             ignore,
             tree: Tree::default(),
-            children: Vec::new(),
+            raw: Vec::new(),
+            rel_buf: String::new(),
             stack: Vec::new(),
         }
     }
@@ -254,24 +307,47 @@ impl<'a> Walker<'a> {
         self.stack.push((rel, abs, depth));
         while let Some((rel_dir, abs_dir, cur_depth)) = self.stack.pop() {
             self.ignore.pop_to(&rel_dir);
-            self.ignore.push(&rel_dir, IgnoreFile::load(&abs_dir));
-            read_children(
-                &abs_dir,
-                &rel_dir,
-                &self.ignore,
-                self.workspace,
-                self.scanned,
-                &mut self.children,
-            )?;
+            let has_gitignore = read_raw_entries(&abs_dir, self.scanned, &mut self.raw)?;
+            if has_gitignore {
+                self.ignore.push(&rel_dir, IgnoreFile::load(&abs_dir));
+            }
             let can_descend = self.max_depth.is_none_or(|max| cur_depth < max);
-            for child in self.children.drain(..) {
-                self.tree.push(
-                    &join(self.relative, &child.rel),
-                    child.is_dir,
-                    child.is_symlink,
+            self.rel_buf.clear();
+            self.rel_buf.push_str(&rel_dir);
+            if !rel_dir.is_empty() && !rel_dir.ends_with('/') {
+                self.rel_buf.push('/');
+            }
+            let prefix_len = self.rel_buf.len();
+            for entry in self.raw.drain(..) {
+                let Some(name) = entry.name.to_str() else {
+                    continue;
+                };
+                self.rel_buf.truncate(prefix_len);
+                self.rel_buf.push_str(name);
+                if self.ignore.ignored(&self.rel_buf, entry.is_dir) {
+                    continue;
+                }
+                let abs = if entry.is_dir {
+                    let abs = abs_dir.join(name);
+                    if self.workspace.is_excluded(&abs) {
+                        continue;
+                    }
+                    Some(abs)
+                } else {
+                    None
+                };
+                self.tree.push_joined(
+                    self.relative,
+                    &self.rel_buf,
+                    entry.is_dir,
+                    entry.is_symlink,
                 )?;
-                if can_descend && child.is_dir && !child.is_symlink {
-                    self.stack.push((child.rel, child.abs, cur_depth + 1));
+                if can_descend && entry.is_dir && !entry.is_symlink {
+                    self.stack.push((
+                        self.rel_buf.clone(),
+                        abs.expect("dir has path"),
+                        cur_depth + 1,
+                    ));
                 }
             }
         }
@@ -279,57 +355,59 @@ impl<'a> Walker<'a> {
     }
 }
 
-/// Read one directory into `out` (cleared first), applying the ignore rules
-/// and the scan cap. Names that cannot be a policy key (non-UTF-8, control
-/// characters, or a `/`) are skipped.
-fn read_children(
+/// Read one directory's raw entries into `out` (cleared first), enforcing the
+/// scan cap in batches and reporting whether a regular `.gitignore` file was
+/// present. Names that cannot be a policy key (non-UTF-8, control characters,
+/// or a `/`) are skipped.
+fn read_raw_entries(
     abs_dir: &Path,
-    rel_dir: &str,
-    ignore: &IgnoreStack,
-    workspace: &Workspace,
     scanned: &AtomicUsize,
-    out: &mut Vec<Child>,
-) -> Result<(), &'static str> {
+    out: &mut Vec<RawEntry>,
+) -> Result<bool, &'static str> {
     out.clear();
     let read = fs::read_dir(abs_dir).map_err(|_| "cannot read a directory in the tree")?;
+    let mut has_gitignore = false;
+    let mut batch = 0usize;
     for entry in read {
-        if scanned.fetch_add(1, Ordering::Relaxed) + 1 > MAX_SCANNED {
-            return Err("too many files under this directory; narrow the path");
+        batch += 1;
+        if batch >= SCAN_BATCH {
+            if scanned.fetch_add(batch, Ordering::Relaxed) + batch > MAX_SCANNED {
+                return Err("too many files under this directory; narrow the path");
+            }
+            batch = 0;
         }
         let entry = entry.map_err(|_| "cannot read a directory in the tree")?;
         let kind = entry
             .file_type()
             .map_err(|_| "cannot read a directory in the tree")?;
         let name = entry.file_name();
-        let Some(name) = name.to_str() else {
+        let Some(name_str) = name.to_str() else {
             continue;
         };
-        if name.contains('/') || name.chars().any(char::is_control) {
+        if name_str.contains('/') || name_str.chars().any(char::is_control) {
             continue;
         }
-        let rel = join(rel_dir, name);
         let is_symlink = kind.is_symlink();
         let is_dir = kind.is_dir();
-        if ignore.ignored(&rel, is_dir) {
-            continue;
+        if name_str == ".gitignore" && !is_dir && !is_symlink && kind.is_file() {
+            has_gitignore = true;
         }
-        let abs = entry.path();
-        if is_dir && workspace.is_excluded(&abs) {
-            continue;
-        }
-        out.push(Child {
-            rel,
-            abs,
+        out.push(RawEntry {
+            name,
             is_dir,
             is_symlink,
         });
     }
-    Ok(())
+    if batch > 0 && scanned.fetch_add(batch, Ordering::Relaxed) + batch > MAX_SCANNED {
+        return Err("too many files under this directory; narrow the path");
+    }
+    Ok(has_gitignore)
 }
 
 /// `base` is the walked directory as the model names it: `""` for the
 /// workspace root, a relative prefix, or under Full Access an absolute host
 /// path, where the filesystem root `/` already ends with the separator.
+#[cfg(test)]
 fn join(base: &str, rest: &str) -> String {
     if base.is_empty() {
         rest.to_string()

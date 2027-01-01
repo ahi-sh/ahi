@@ -137,6 +137,7 @@ pub(super) enum Arguments {
     },
     Find {
         pattern: String,
+        glob: glob::Glob,
         limit: usize,
     },
     Search {
@@ -144,6 +145,7 @@ pub(super) enum Arguments {
         literal: bool,
         ignore_case: bool,
         glob: Option<String>,
+        compiled_glob: Option<glob::Glob>,
         limit: usize,
         extract: Option<String>,
         /// Lines shown around each match, 0 to `search_files::MAX_CONTEXT`.
@@ -730,6 +732,55 @@ struct RawArguments {
 
 const INVALID: &str = "invalid tool arguments";
 
+/// Deserialize a typed tool argument struct directly from a borrowed JSON
+/// object map without cloning the entire `serde_json::Map` (which can carry
+/// multi-megabyte `content`/`old`/`new` strings).
+pub(super) fn deserialize_arguments<T: serde::de::DeserializeOwned>(
+    map: &serde_json::Map<String, Value>,
+) -> Result<T, &'static str> {
+    T::deserialize(BorrowedMapDeserializer { map, skip: None }).map_err(|_| INVALID)
+}
+
+/// Like [`deserialize_arguments`], skipping one top-level key already
+/// extracted by the caller (e.g. `path` in `git_inspect`).
+pub(super) fn deserialize_arguments_without<T: serde::de::DeserializeOwned>(
+    map: &serde_json::Map<String, Value>,
+    skip: &str,
+) -> Result<T, &'static str> {
+    T::deserialize(BorrowedMapDeserializer {
+        map,
+        skip: Some(skip),
+    })
+    .map_err(|_| INVALID)
+}
+
+struct BorrowedMapDeserializer<'a> {
+    map: &'a serde_json::Map<String, Value>,
+    skip: Option<&'a str>,
+}
+
+impl<'de> serde::Deserializer<'de> for BorrowedMapDeserializer<'de> {
+    type Error = serde_json::Error;
+
+    fn deserialize_any<V>(self, visitor: V) -> Result<V::Value, Self::Error>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        let iter = self
+            .map
+            .iter()
+            .filter(move |(k, _)| self.skip.is_none_or(|skip| k.as_str() != skip))
+            .map(|(k, v)| (k.as_str(), v));
+        visitor.visit_map(serde::de::value::MapDeserializer::new(iter))
+    }
+
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+        bytes byte_buf option unit unit_struct newtype_struct seq tuple
+        tuple_struct map struct enum identifier ignored_any
+    }
+}
+
 /// Parse a call's arguments with the workspace-relative path contract every
 /// mode but Full Access uses. Errors never repeat the arguments.
 #[cfg(test)]
@@ -786,8 +837,7 @@ pub(super) fn prepare_with_targets(
         | BuiltinTool::Delegate
         | BuiltinTool::LoadSkill => {}
     }
-    let raw: RawArguments =
-        serde_json::from_value(Value::Object(call.arguments.clone())).map_err(|_| INVALID)?;
+    let raw: RawArguments = deserialize_arguments(&call.arguments)?;
     if raw.extract.is_some() && tool != SEARCH_FILES {
         return Err(INVALID);
     }
@@ -1067,9 +1117,10 @@ pub(super) fn prepare_with_targets(
                     && no_write,
             )?;
             let pattern = raw.pattern.ok_or(INVALID)?;
-            glob::Glob::new(&pattern).ok_or("invalid glob pattern")?;
+            let glob = glob::Glob::new(&pattern).ok_or("invalid glob pattern")?;
             Arguments::Find {
                 pattern,
+                glob,
                 limit: small(raw.limit)?.unwrap_or(find_files::DEFAULT_LIMIT),
             }
         }
@@ -1140,9 +1191,10 @@ pub(super) fn prepare_with_targets(
             if pattern.is_empty() || pattern.len() > 512 {
                 return Err("pattern must be 1 to 512 bytes");
             }
-            if let Some(glob) = &raw.glob {
-                glob::Glob::new(glob).ok_or("invalid glob pattern")?;
-            }
+            let compiled_glob = match &raw.glob {
+                Some(glob) => Some(glob::Glob::new(glob).ok_or("invalid glob pattern")?),
+                None => None,
+            };
             let context = match raw.context_lines {
                 None => 0,
                 Some(n) if n <= search_files::MAX_CONTEXT as u64 => n as usize,
@@ -1161,6 +1213,7 @@ pub(super) fn prepare_with_targets(
                 literal: raw.literal.unwrap_or(false),
                 ignore_case: raw.ignore_case.unwrap_or(false),
                 glob: raw.glob,
+                compiled_glob,
                 limit: small(raw.limit)?.unwrap_or(search_files::DEFAULT_LIMIT),
                 context,
             }
@@ -1336,7 +1389,8 @@ pub(super) fn execute(
                     } else {
                         toolchain_env
                     };
-                    run_command::run(
+                    let build_content = !(*structured_output && diagnostics.is_none());
+                    run_command::run_with_content_mode(
                         command,
                         &cwd,
                         *timeout_secs,
@@ -1345,6 +1399,7 @@ pub(super) fn execute(
                         diagnostics
                             .as_ref()
                             .map(|request| (request, workspace.cache.as_path())),
+                        build_content,
                         cancel,
                         command_update,
                     )
@@ -1511,10 +1566,14 @@ pub(super) fn execute(
                 detail: None,
             })
         }
-        Arguments::Find { pattern, limit } => {
+        Arguments::Find {
+            pattern,
+            glob,
+            limit,
+        } => {
             let path = workspace.resolve(&call.path)?;
             let (content, matches) =
-                find_files::run(workspace, &path, &call.path, pattern, *limit)?;
+                find_files::run_compiled(workspace, &path, &call.path, glob, *limit)?;
             Ok(Executed {
                 detail: Some(ToolDetail::Find {
                     pattern: pattern.clone(),
@@ -1533,6 +1592,7 @@ pub(super) fn execute(
             literal,
             ignore_case,
             glob,
+            compiled_glob,
             limit,
             context,
         } => {
@@ -1546,6 +1606,7 @@ pub(super) fn execute(
                     literal: *literal,
                     ignore_case: *ignore_case,
                     glob: glob.as_deref(),
+                    compiled_glob: compiled_glob.as_ref(),
                     limit: *limit,
                     context: *context,
                     extract: extract.as_deref(),
@@ -1668,6 +1729,7 @@ mod tests {
             find.arguments,
             Arguments::Find {
                 pattern: "*.rs".into(),
+                glob: glob::Glob::new("*.rs").unwrap(),
                 limit: 200
             }
         );
@@ -1679,6 +1741,7 @@ mod tests {
                 literal: true,
                 ignore_case: false,
                 glob: None,
+                compiled_glob: None,
                 limit: 100,
                 context: 0
             }
@@ -1693,6 +1756,7 @@ mod tests {
                 literal: false,
                 ignore_case: false,
                 glob: None,
+                compiled_glob: None,
                 limit: 100,
                 context: 0
             }
@@ -2107,6 +2171,7 @@ mod tests {
                     path: path.into(),
                     arguments: Arguments::Find {
                         pattern: pattern.into(),
+                        glob: glob::Glob::new(pattern).unwrap(),
                         limit,
                     },
                 },
@@ -2149,6 +2214,7 @@ mod tests {
                             literal,
                             ignore_case,
                             glob: glob.map(str::to_string),
+                            compiled_glob: glob.and_then(glob::Glob::new),
                             limit,
                             context: 0,
                         },
@@ -2584,6 +2650,7 @@ mod tests {
                         literal: true,
                         ignore_case: false,
                         glob: None,
+                        compiled_glob: None,
                         limit,
                         context,
                     },
@@ -2961,6 +3028,7 @@ mod tests {
                 path: abs(""),
                 arguments: Arguments::Find {
                     pattern: "*.txt".into(),
+                    glob: glob::Glob::new("*.txt").unwrap(),
                     limit: 200,
                 },
             },
@@ -2977,6 +3045,7 @@ mod tests {
                     literal: true,
                     ignore_case: false,
                     glob: None,
+                    compiled_glob: None,
                     limit: 100,
                     context: 0,
                 },
@@ -4108,6 +4177,7 @@ mod timing {
                 literal: true,
                 ignore_case: false,
                 glob: None,
+                compiled_glob: None,
                 limit: 500,
                 context: 0,
             };
@@ -4125,6 +4195,7 @@ mod timing {
                 literal: false,
                 ignore_case: false,
                 glob: Some("*.rs"),
+                compiled_glob: None,
                 limit: 500,
                 context: 0,
             };

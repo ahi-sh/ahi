@@ -13,9 +13,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::json;
 
 use super::edit_lines::{self, Hunk, RawHunk};
 use super::helpers::Workspace;
@@ -146,8 +147,7 @@ pub(super) fn schema(host_paths: bool) -> ToolSchema {
 }
 
 pub(super) fn prepare(call: &ToolCall, host_paths: bool) -> Result<PreparedCall, &'static str> {
-    let raw: RawArgs =
-        serde_json::from_value(Value::Object(call.arguments.clone())).map_err(|_| INVALID)?;
+    let raw: RawArgs = super::deserialize_arguments(&call.arguments)?;
     if raw.edits.is_empty() || raw.edits.len() > MAX_BATCH_EDITS {
         return Err("edits must contain between 1 and 16 file entries");
     }
@@ -252,7 +252,7 @@ struct PlannedWrite {
     rel_path: String,
     disk_path: PathBuf,
     existed: bool,
-    before_bytes: Option<Vec<u8>>,
+    before_bytes: Option<Arc<[u8]>>,
     after_bytes: Vec<u8>,
     added: usize,
     removed: usize,
@@ -293,30 +293,32 @@ pub(super) fn run(
                         ran: None,
                     });
                 }
-                let (text, before) = read_text(&disk_path).map_err(|msg| ToolFailure {
+                let text = read_text(&disk_path).map_err(|msg| ToolFailure {
                     message: format!("{}: {msg}", entry.path),
                     ran: None,
                 })?;
-                let matches = text.matches(old.as_str()).count();
-                if matches == 0 {
-                    return Err(ToolFailure {
-                        message: format!("{}: old text not found", entry.path),
-                        ran: None,
-                    });
-                }
-                if matches > 1 && !*replace_all {
-                    return Err(ToolFailure {
-                        message: format!(
-                            "{}: old text matched {matches} times; include more context or set replace_all",
-                            entry.path
-                        ),
-                        ran: None,
-                    });
-                }
-                let after = if *replace_all {
-                    text.replace(old.as_str(), new.as_str())
-                } else {
-                    text.replacen(old.as_str(), new.as_str(), 1)
+                let (after, matches) = match super::edit_file::replace_single_pass(
+                    &text,
+                    old.as_str(),
+                    new.as_str(),
+                    *replace_all,
+                ) {
+                    Ok(ok) => ok,
+                    Err(0) => {
+                        return Err(ToolFailure {
+                            message: format!("{}: old text not found", entry.path),
+                            ran: None,
+                        });
+                    }
+                    Err(matches) => {
+                        return Err(ToolFailure {
+                            message: format!(
+                                "{}: old text matched {matches} times; include more context or set replace_all",
+                                entry.path
+                            ),
+                            ran: None,
+                        });
+                    }
                 };
                 let added = line_count(new) * matches;
                 let removed = line_count(old) * matches;
@@ -324,7 +326,7 @@ pub(super) fn run(
                     rel_path: entry.path.clone(),
                     disk_path,
                     existed: true,
-                    before_bytes: Some(before),
+                    before_bytes: Some(Arc::from(text.into_bytes())),
                     after_bytes: after.into_bytes(),
                     added,
                     removed,
@@ -343,7 +345,7 @@ pub(super) fn run(
                         ran: None,
                     });
                 }
-                let (text, before) = read_text(&disk_path).map_err(|msg| ToolFailure {
+                let text = read_text(&disk_path).map_err(|msg| ToolFailure {
                     message: format!("{}: {msg}", entry.path),
                     ran: None,
                 })?;
@@ -356,7 +358,7 @@ pub(super) fn run(
                     rel_path: entry.path.clone(),
                     disk_path,
                     existed: true,
-                    before_bytes: Some(before),
+                    before_bytes: Some(Arc::from(text.into_bytes())),
                     after_bytes: after.into_bytes(),
                     added,
                     removed,
@@ -402,17 +404,16 @@ pub(super) fn run(
                             ran: None,
                         });
                     }
-                    let (before_text, before) =
-                        read_text(&disk_path).map_err(|msg| ToolFailure {
-                            message: format!("{}: {msg}", entry.path),
-                            ran: None,
-                        })?;
+                    let before_text = read_text(&disk_path).map_err(|msg| ToolFailure {
+                        message: format!("{}: {msg}", entry.path),
+                        ran: None,
+                    })?;
                     let removed = line_count(&before_text);
                     planned.push(PlannedWrite {
                         rel_path: entry.path.clone(),
                         disk_path,
                         existed: true,
-                        before_bytes: Some(before),
+                        before_bytes: Some(Arc::from(before_text.into_bytes())),
                         after_bytes: content.as_bytes().to_vec(),
                         added: lines,
                         removed,
@@ -446,7 +447,7 @@ pub(super) fn run(
     }
 
     // Record an automatic in-session undo checkpoint before writing any bytes.
-    let mut snapshot_map: BTreeMap<String, Option<Vec<u8>>> = BTreeMap::new();
+    let mut snapshot_map: BTreeMap<String, Option<Arc<[u8]>>> = BTreeMap::new();
     for item in &planned {
         // Checkpoints store workspace-relative paths only.
         if !std::path::Path::new(&item.rel_path).is_absolute() {

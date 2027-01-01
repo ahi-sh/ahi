@@ -256,6 +256,7 @@ fn measure_search_tree(label: &str, root: &Path, warmups: usize, samples: usize)
             literal: true,
             ignore_case: false,
             glob: None,
+            compiled_glob: None,
             limit: search_files::DEFAULT_LIMIT,
             context: 0,
         };
@@ -271,6 +272,7 @@ fn measure_search_tree(label: &str, root: &Path, warmups: usize, samples: usize)
             literal: true,
             ignore_case: false,
             glob: None,
+            compiled_glob: None,
             limit: search_files::DEFAULT_LIMIT,
             context: 0,
         };

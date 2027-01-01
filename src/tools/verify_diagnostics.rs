@@ -8,8 +8,9 @@
 //! context lines from the workspace so the model can diagnose and fix failures
 //! in a single round-trip.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{BufRead, BufReader};
+use std::io::Read;
 
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -247,7 +248,13 @@ pub(super) fn parse_raw(
         parser = "cargo-json";
     }
 
-    let combined = format!("{stdout}\n{stderr}");
+    let combined: Cow<'_, str> = if stdout.is_empty() {
+        Cow::Borrowed(stderr)
+    } else if stderr.is_empty() {
+        Cow::Borrowed(stdout)
+    } else {
+        Cow::Owned(format!("{stdout}\n{stderr}"))
+    };
     let clean_combined = strip_ansi(&combined);
     let lines: Vec<&str> = clean_combined.lines().collect();
 
@@ -342,7 +349,7 @@ pub(super) fn parse_raw(
                 tail.push_str("...[truncated head]\n");
                 tail.extend(stripped.chars().skip(skip));
             } else {
-                tail = stripped;
+                tail = stripped.into_owned();
             }
             if tail.is_empty() {
                 None
@@ -626,7 +633,10 @@ fn clean_rel_path(raw: &str) -> String {
     s.strip_prefix("./").unwrap_or(&s).to_owned()
 }
 
-fn strip_ansi(input: &str) -> String {
+fn strip_ansi(input: &str) -> Cow<'_, str> {
+    if !input.contains('\x1b') {
+        return Cow::Borrowed(input);
+    }
     let mut out = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
     while let Some(ch) = chars.next() {
@@ -641,11 +651,47 @@ fn strip_ansi(input: &str) -> String {
             out.push(ch);
         }
     }
-    out
+    Cow::Owned(out)
+}
+
+struct IndexedFile {
+    text: String,
+    /// Byte start offset of each 0-based line.
+    starts: Vec<usize>,
+}
+
+impl IndexedFile {
+    fn from_text(text: String) -> Self {
+        let mut starts = Vec::new();
+        if !text.is_empty() {
+            starts.push(0);
+            for nl in memchr::memchr_iter(b'\n', text.as_bytes()) {
+                if nl + 1 < text.len() {
+                    starts.push(nl + 1);
+                }
+            }
+        }
+        Self { text, starts }
+    }
+
+    fn len(&self) -> usize {
+        self.starts.len()
+    }
+
+    fn line(&self, one_based: usize) -> &str {
+        let idx = one_based - 1;
+        let start = self.starts[idx];
+        let end = self.starts.get(idx + 1).copied().unwrap_or(self.text.len());
+        let slice = &self.text[start..end];
+        slice
+            .strip_suffix("\r\n")
+            .or_else(|| slice.strip_suffix('\n'))
+            .unwrap_or(slice)
+    }
 }
 
 fn attach_source_context(workspace: &Workspace, report: &mut StructuredReport) {
-    let mut cache: BTreeMap<String, Option<Vec<String>>> = BTreeMap::new();
+    let mut cache: BTreeMap<String, Option<IndexedFile>> = BTreeMap::new();
     let mut sites_used = 0usize;
 
     let mut fetch_context = |file: &str, line_no: usize| -> Vec<String> {
@@ -658,40 +704,32 @@ fn attach_source_context(workspace: &Workspace, report: &mut StructuredReport) {
         if norm.is_empty() || protected(&norm) || workspace.overlaps_state(&norm) {
             return Vec::new();
         }
-        let lines_opt = cache.entry(norm.clone()).or_insert_with(|| {
-            let opened = workspace.open_read(&norm).ok()?;
+        let indexed_opt = cache.entry(norm.clone()).or_insert_with(|| {
+            let mut opened = workspace.open_read(&norm).ok()?;
             if opened.size > MAX_CONTEXT_FILE_BYTES {
                 return None;
             }
-            let mut reader = BufReader::new(opened.file);
-            let mut lines = Vec::new();
-            let mut buf = String::new();
-            while reader.read_line(&mut buf).ok()? > 0 {
-                if buf.contains('\0') {
-                    return None;
-                }
-                let trimmed = buf
-                    .strip_suffix("\r\n")
-                    .or_else(|| buf.strip_suffix('\n'))
-                    .unwrap_or(&buf);
-                lines.push(trimmed.to_owned());
-                buf.clear();
+            let mut bytes = Vec::with_capacity(opened.size as usize);
+            opened.file.read_to_end(&mut bytes).ok()?;
+            if memchr::memchr(0, &bytes).is_some() {
+                return None;
             }
-            Some(lines)
+            let text = String::from_utf8(bytes).ok()?;
+            Some(IndexedFile::from_text(text))
         });
-        let Some(lines) = lines_opt.as_ref() else {
+        let Some(indexed) = indexed_opt.as_ref() else {
             return Vec::new();
         };
-        if line_no > lines.len() {
+        if line_no > indexed.len() {
             return Vec::new();
         }
         sites_used += 1;
         let start = line_no.saturating_sub(CONTEXT_RADIUS).max(1);
-        let end = (line_no + CONTEXT_RADIUS).min(lines.len());
+        let end = (line_no + CONTEXT_RADIUS).min(indexed.len());
         (start..=end)
             .map(|n| {
                 let marker = if n == line_no { '>' } else { ' ' };
-                format!("{marker}{n:>4} | {}", lines[n - 1])
+                format!("{marker}{n:>4} | {}", indexed.line(n))
             })
             .collect()
     };

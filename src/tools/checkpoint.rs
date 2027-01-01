@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 
 use super::helpers::Workspace;
 use super::write_file::{line_count, read_text, WriteReport};
-use super::{protected, Arguments, PreparedCall, ToolCall, ToolFailure, ToolSchema, INVALID};
+use super::{protected, Arguments, PreparedCall, ToolCall, ToolFailure, ToolSchema};
 use crate::tool_policy::normalize_relative_path;
 
 pub(crate) const WORKSPACE_CHECKPOINT: &str = "workspace_checkpoint";
@@ -33,7 +33,7 @@ struct Checkpoint {
     label: String,
     /// Map from workspace-relative path to `Some(original_bytes)` or `None` if
     /// the file did not exist when the checkpoint was recorded.
-    files: BTreeMap<String, Option<Vec<u8>>>,
+    files: BTreeMap<String, Option<Arc<[u8]>>>,
     total_bytes: usize,
 }
 
@@ -54,11 +54,11 @@ impl CheckpointStore {
     pub(super) fn record_snapshot(
         &self,
         label: impl Into<String>,
-        files: BTreeMap<String, Option<Vec<u8>>>,
+        files: BTreeMap<String, Option<Arc<[u8]>>>,
     ) -> Option<String> {
         let total_bytes: usize = files
             .values()
-            .map(|opt| opt.as_ref().map_or(0, Vec::len))
+            .map(|opt| opt.as_ref().map_or(0, |bytes| bytes.len()))
             .sum();
         if files.is_empty()
             || files.len() > MAX_CHECKPOINT_FILES
@@ -202,8 +202,7 @@ fn normalize_paths(raw: Option<Vec<String>>) -> Result<Vec<String>, &'static str
 }
 
 pub(super) fn prepare(call: &ToolCall) -> Result<PreparedCall, &'static str> {
-    let raw: RawArgs =
-        serde_json::from_value(Value::Object(call.arguments.clone())).map_err(|_| INVALID)?;
+    let raw: RawArgs = super::deserialize_arguments(&call.arguments)?;
     let op = match raw.operation.as_str() {
         "save" => {
             if raw.id.is_some() {
@@ -272,7 +271,7 @@ pub(super) fn run(
             if target_paths.len() > MAX_CHECKPOINT_FILES {
                 return Err("too many files to checkpoint (max 128); pass explicit `paths`".into());
             }
-            let mut snapshots: BTreeMap<String, Option<Vec<u8>>> = BTreeMap::new();
+            let mut snapshots: BTreeMap<String, Option<Arc<[u8]>>> = BTreeMap::new();
             let mut total_bytes = 0usize;
             for rel in &target_paths {
                 if protected(rel) || workspace.overlaps_state(rel) {
@@ -280,7 +279,8 @@ pub(super) fn run(
                 }
                 let (disk, exists) = workspace.resolve_for_write(rel)?;
                 if exists {
-                    let (_, bytes) = read_text(&disk)?;
+                    let text = read_text(&disk)?;
+                    let bytes: Arc<[u8]> = Arc::from(text.into_bytes());
                     total_bytes = total_bytes.saturating_add(bytes.len());
                     if total_bytes > MAX_CHECKPOINT_BYTES {
                         return Err("checkpoint exceeds 16 MiB total cap".into());
@@ -320,15 +320,9 @@ pub(super) fn run(
                 let current = workspace
                     .resolve_for_write(rel)
                     .ok()
-                    .and_then(|(disk, exists)| {
-                        exists
-                            .then(|| read_text(&disk).ok().map(|(t, _)| t))
-                            .flatten()
-                    });
-                let saved_text = saved
-                    .as_ref()
-                    .map(|b| String::from_utf8_lossy(b).into_owned());
-                if saved_text == current {
+                    .and_then(|(disk, exists)| exists.then(|| read_text(&disk).ok()).flatten());
+                let saved_text = saved.as_deref().map(String::from_utf8_lossy);
+                if saved_text.as_deref() == current.as_deref() {
                     continue;
                 }
                 changed_files += 1;
@@ -398,16 +392,13 @@ pub(super) fn run(
             let mut last_report: Option<WriteReport> = None;
 
             for (_rel, disk, saved) in &resolved {
-                let current_bytes = disk
-                    .symlink_metadata()
-                    .ok()
-                    .and_then(|_| read_text(disk).ok().map(|(_, b)| b));
-                match (saved, current_bytes) {
-                    (Some(orig), Some(cur)) if orig == &cur => {}
+                let current_text = read_text(disk).ok();
+                match (saved, current_text) {
+                    (Some(orig), Some(cur)) if orig.as_ref() == cur.as_bytes() => {}
                     (Some(orig), Some(cur)) => {
                         let added = line_count(&String::from_utf8_lossy(orig));
-                        let removed = line_count(&String::from_utf8_lossy(&cur));
-                        let rep = WriteReport::replace(disk, &cur, orig, added, removed)?;
+                        let removed = line_count(&cur);
+                        let rep = WriteReport::replace(disk, cur.as_bytes(), orig, added, removed)?;
                         total_added += added;
                         total_removed += removed;
                         restored_files += 1;
@@ -435,7 +426,7 @@ pub(super) fn run(
                         fs::remove_file(disk).map_err(|_| {
                             ToolFailure::from("cannot remove file created after checkpoint")
                         })?;
-                        let removed = line_count(&String::from_utf8_lossy(&cur));
+                        let removed = line_count(&cur);
                         total_removed += removed;
                         removed_files += 1;
                         last_report = Some(WriteReport {

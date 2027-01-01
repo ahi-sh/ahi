@@ -84,9 +84,15 @@ pub(super) fn run(
     if !exists {
         return Err("file does not exist; overwrite applies to an existing file");
     }
-    let (before_text, before) = read_text(path)?;
+    let before_text = read_text(path)?;
     let removed = line_count(&before_text);
-    let report = WriteReport::replace(path, &before, content.as_bytes(), lines, removed)?;
+    let report = WriteReport::replace(
+        path,
+        before_text.as_bytes(),
+        content.as_bytes(),
+        lines,
+        removed,
+    )?;
     Ok((
         format!("replaced {name}: {lines} {unit} (was {removed})"),
         report,
@@ -98,7 +104,7 @@ pub(super) fn run(
 }
 
 /// Read a regular UTF-8 text file without following a symbolic link.
-pub(super) fn read_text(path: &Path) -> Result<(String, Vec<u8>), &'static str> {
+pub(super) fn read_text(path: &Path) -> Result<String, &'static str> {
     let metadata = path
         .symlink_metadata()
         .map_err(|_| "cannot read file metadata")?;
@@ -112,16 +118,15 @@ pub(super) fn read_text(path: &Path) -> Result<(String, Vec<u8>), &'static str> 
     File::open(path)
         .and_then(|mut file| file.read_to_end(&mut bytes))
         .map_err(|_| "cannot read file")?;
-    if bytes.contains(&0) {
+    if memchr::memchr(0, &bytes).is_some() {
         return Err("file is not UTF-8 text");
     }
-    let text = String::from_utf8(bytes.clone()).map_err(|_| "file is not UTF-8 text")?;
-    Ok((text, bytes))
+    String::from_utf8(bytes).map_err(|_| "file is not UTF-8 text")
 }
 
 /// Lines in `text`: newline count, plus one for a final unterminated line.
 pub(super) fn line_count(text: &str) -> usize {
-    let newlines = text.matches('\n').count();
+    let newlines = memchr::memchr_iter(b'\n', text.as_bytes()).count();
     if text.is_empty() || text.ends_with('\n') {
         newlines
     } else {
@@ -130,10 +135,12 @@ pub(super) fn line_count(text: &str) -> usize {
 }
 
 fn hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     let digest = Sha256::digest(bytes);
     let mut out = String::with_capacity(64);
     for byte in digest {
-        out.push_str(&format!("{byte:02x}"));
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
     }
     out
 }
