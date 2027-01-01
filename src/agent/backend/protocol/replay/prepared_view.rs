@@ -11,7 +11,7 @@ const START: usize = (FOLD_TRIGGER_BYTES * 7).div_ceil(10);
 const INSTRUCTION: &str = "Summarize goals, decisions, unresolved questions and evidence. Preserve uncertainty. Do not call tools.";
 
 fn paired_bytes(messages: &[ChatMessage]) -> usize {
-    Exchanges::of(messages).paired_bytes
+    Exchanges::paired_bytes(messages)
 }
 
 fn read(messages: &mut Vec<ChatMessage>, id: &str, content: &str) {

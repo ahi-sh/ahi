@@ -36,7 +36,7 @@ impl PartialEq for Matcher {
 impl Eq for Matcher {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(in crate::tools) struct Glob {
+pub(crate) struct Glob {
     matcher: Matcher,
     anchored: bool,
 }

@@ -7,6 +7,7 @@ use super::helpers::{glob::Glob, walk, Workspace};
 pub(super) const DEFAULT_LIMIT: usize = 200;
 pub(super) const MAX_LIMIT: usize = 1000;
 
+#[cfg(test)]
 pub(super) fn run(
     workspace: &Workspace,
     directory: &Path,
@@ -14,10 +15,20 @@ pub(super) fn run(
     pattern: &str,
     limit: usize,
 ) -> Result<(String, usize), &'static str> {
+    let glob = Glob::new(pattern).ok_or("invalid glob pattern")?;
+    run_compiled(workspace, directory, relative, &glob, limit)
+}
+
+pub(super) fn run_compiled(
+    workspace: &Workspace,
+    directory: &Path,
+    relative: &str,
+    glob: &Glob,
+    limit: usize,
+) -> Result<(String, usize), &'static str> {
     if !directory.is_dir() {
         return Err("not a directory");
     }
-    let glob = Glob::new(pattern).ok_or("invalid glob pattern")?;
     let limit = limit.clamp(1, MAX_LIMIT);
     let tree = walk::walk(workspace, directory, relative)?;
     let mut out = String::new();

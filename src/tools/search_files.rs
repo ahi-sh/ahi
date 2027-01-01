@@ -45,6 +45,7 @@ pub(super) struct Query<'a> {
     pub(super) literal: bool,
     pub(super) ignore_case: bool,
     pub(super) glob: Option<&'a str>,
+    pub(super) compiled_glob: Option<&'a Glob>,
     pub(super) limit: usize,
     /// Lines shown before and after each match, `path:line-text`, with
     /// `--` between groups that are not adjacent. Zero keeps the output to
@@ -77,17 +78,19 @@ pub(super) fn run(
         .dfa_size_limit(1 << 20)
         .build()
         .map_err(|_| "invalid regular expression")?;
-    let glob = match query.glob {
-        Some(glob) => Some(Glob::new(glob).ok_or("invalid glob pattern")?),
-        None => None,
+    let owned_glob = match (query.compiled_glob, query.glob) {
+        (Some(_), _) => None,
+        (None, Some(glob)) => Some(Glob::new(glob).ok_or("invalid glob pattern")?),
+        (None, None) => None,
     };
+    let glob = query.compiled_glob.or(owned_glob.as_ref());
     let limit = query.limit.clamp(1, MAX_LIMIT);
     let tree = walk::walk(workspace, directory, relative)?;
     // Candidate names in sorted order. Enumeration filters observed symlinks
     // and ahi's directories; opening must still handle later replacements.
     let files: Vec<&str> = tree
         .files()
-        .filter(|path| match &glob {
+        .filter(|path| match glob {
             Some(glob) => glob.matches(walk::below(path, relative)),
             None => true,
         })

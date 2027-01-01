@@ -322,6 +322,7 @@ fn scan(
     lines: &str,
     tool: &str,
     commands: &mut Vec<Vec<String>>,
+    commands_bytes: &mut usize,
     findings: &mut Vec<Diagnostic>,
     omitted: &mut bool,
 ) {
@@ -341,9 +342,9 @@ fn scan(
         if commands.len() < 32 && line.len() <= 8192 {
             if let Some(command) = observed_command(line) {
                 if !commands.contains(&command) {
-                    if json!(&commands).to_string().len() + json!(&command).to_string().len()
-                        < 24 * 1024
-                    {
+                    let entry_len = serde_json::to_string(&command).map_or(usize::MAX, |s| s.len());
+                    if commands_bytes.saturating_add(entry_len) < 24 * 1024 {
+                        *commands_bytes = commands_bytes.saturating_add(entry_len + 1);
                         commands.push(command);
                     } else {
                         *omitted = true;
@@ -590,6 +591,7 @@ pub(super) fn report_at(
     };
     let tool = executable_name(argv);
     let mut commands = vec![argv.to_vec()];
+    let mut commands_bytes = serde_json::to_string(&commands).map_or(0, |s| s.len());
     let mut findings = Vec::new();
     let wrapper = matches!(
         tool,
@@ -600,8 +602,22 @@ pub(super) fn report_at(
     } else {
         tool
     };
-    scan(&out, producer, &mut commands, &mut findings, &mut omitted);
-    scan(&err, producer, &mut commands, &mut findings, &mut omitted);
+    scan(
+        &out,
+        producer,
+        &mut commands,
+        &mut commands_bytes,
+        &mut findings,
+        &mut omitted,
+    );
+    scan(
+        &err,
+        producer,
+        &mut commands,
+        &mut commands_bytes,
+        &mut findings,
+        &mut omitted,
+    );
     for item in &mut findings {
         if !wrapper {
             break;
@@ -656,15 +672,16 @@ pub(super) fn report_at(
             }
         }
     }
-    if result.to_string().len() > super::search_files::MAX_OUTPUT_BYTES - 256 {
+    let mut used = result.to_string().len();
+    if used > super::search_files::MAX_OUTPUT_BYTES - 256 {
         if let Some(commands) = result["commands"].as_array_mut() {
             for command in commands {
                 command["argv"] = Value::Null;
             }
         }
         result["abbreviated"] = json!(true);
+        used = result.to_string().len();
     }
-    let mut used = result.to_string().len();
     let mut items = Vec::new();
     for item in findings {
         let mut value = serde_json::to_value(item)?;

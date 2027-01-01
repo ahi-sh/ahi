@@ -359,6 +359,7 @@ fn search_counts_matches_past_limit_handles_multi_hit_lines_and_respects_cancel(
         literal: true,
         ignore_case: false,
         glob: None,
+        compiled_glob: None,
         limit: 3,
         context: 1,
     };

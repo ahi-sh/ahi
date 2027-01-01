@@ -67,14 +67,26 @@ pub fn toolchain_name_error(name: &str) -> Option<String> {
 }
 
 pub fn is_secret_env_name(name: &str) -> bool {
-    let upper = name.to_ascii_uppercase();
-    upper.starts_with("AWS_")
-        || upper.starts_with("AZURE_")
-        || upper.starts_with("GITHUB_")
-        || upper.contains("TOKEN")
-        || upper.contains("SECRET")
-        || upper.contains("PASSWORD")
-        || upper.contains("KEY")
+    let bytes = name.as_bytes();
+    starts_with_ignore_ascii_case(bytes, b"AWS_")
+        || starts_with_ignore_ascii_case(bytes, b"AZURE_")
+        || starts_with_ignore_ascii_case(bytes, b"GITHUB_")
+        || contains_ignore_ascii_case(bytes, b"TOKEN")
+        || contains_ignore_ascii_case(bytes, b"SECRET")
+        || contains_ignore_ascii_case(bytes, b"PASSWORD")
+        || contains_ignore_ascii_case(bytes, b"KEY")
+}
+
+fn starts_with_ignore_ascii_case(haystack: &[u8], prefix: &[u8]) -> bool {
+    haystack
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+}
+
+fn contains_ignore_ascii_case(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
 }
 
 pub fn scrub_env<I, K, V>(vars: I, toolchain_env: &[String]) -> Vec<(OsString, OsString)>

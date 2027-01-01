@@ -95,10 +95,10 @@ pub(super) fn read_page(
     let wanted = limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
 
     let mut reader = BufReader::with_capacity(64 * 1024, opened.file);
-    let mut page: Vec<String> = Vec::new();
+    let mut page_buf = String::new();
+    let mut page_ends: Vec<usize> = Vec::new();
     let mut raw = Vec::new();
     let mut line_number = 0usize;
-    let mut body_bytes = 0usize;
     let mut stopped_by_cap = false;
     loop {
         let next = if stopped_by_cap || line_number >= first.saturating_add(wanted - 1) {
@@ -115,7 +115,7 @@ pub(super) fn read_page(
             break;
         }
         line_number += 1;
-        if raw.contains(&0) {
+        if memchr::memchr(0, &raw).is_some() {
             return Err("file is not UTF-8 text");
         }
         let text = std::str::from_utf8(&raw).map_err(|_| "file is not UTF-8 text")?;
@@ -127,13 +127,14 @@ pub(super) fn read_page(
             .or_else(|| text.strip_suffix('\n'))
             .unwrap_or(text);
         let width = line_number.ilog10() as usize + 1;
-        let row_bytes = body_bytes + text.len() + (page.len() + 1) * (width + " | \n".len());
+        let row_bytes =
+            page_buf.len() + text.len() + (page_ends.len() + 1) * (width + " | \n".len());
         if row_bytes > budget {
             stopped_by_cap = true;
             continue;
         }
-        body_bytes += text.len();
-        page.push(text.to_string());
+        page_buf.push_str(text);
+        page_ends.push(page_buf.len());
     }
     let total = line_number;
     if first > total.max(1) {
@@ -142,8 +143,9 @@ pub(super) fn read_page(
     if total == 0 {
         return Ok(("[empty file]\n".into(), 0));
     }
-    while !page.is_empty() {
-        let shown = page.len();
+    while !page_ends.is_empty() {
+        let shown = page_ends.len();
+        let body_bytes = page_ends[shown - 1];
         let last = first + shown - 1;
         let width = last.ilog10() as usize + 1;
         let header = format!("[lines {first}-{last} of {total}]\n");
@@ -168,16 +170,16 @@ pub(super) fn read_page(
             }
             let mut out = String::with_capacity(size);
             out.push_str(&header);
-            for (number, text) in (first..=last).zip(&page) {
+            let mut start = 0usize;
+            for (number, &end) in (first..=last).zip(&page_ends) {
+                let text = &page_buf[start..end];
+                start = end;
                 writeln!(out, "{number:>width$} | {text}").expect("writing to String");
             }
             out.push_str(&footer);
             return Ok((out, shown));
         }
-        let Some(dropped) = page.pop() else {
-            break;
-        };
-        body_bytes -= dropped.len();
+        page_ends.pop();
     }
     Err(line_too_long(budget))
 }

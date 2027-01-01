@@ -641,18 +641,22 @@ impl ToolRuntime {
         }
     }
 
-    /// The approving rule's toolchain pass-through list.
-    fn toolchain_env(&self, rule_id: &str) -> Vec<String> {
-        self.policy
-            .rule(rule_id)
-            .map(|rule| rule.toolchain_env.clone())
-            .unwrap_or_default()
-    }
-
-    fn command_sha256(&self, rule_id: &str) -> Option<String> {
-        self.policy
-            .rule(rule_id)
-            .and_then(|rule| rule.command_sha256.clone())
+    /// The approving command rule's toolchain pass-through list and optional
+    /// executable SHA-256 pin, looked up once and only for command calls.
+    fn command_rule_settings(
+        &self,
+        prepared: &PreparedCall,
+        rule_id: &str,
+    ) -> (&[String], Option<&str>) {
+        if !matches!(
+            prepared.arguments,
+            Arguments::Command { .. } | Arguments::SkillCommand { .. }
+        ) {
+            return (&[], None);
+        }
+        self.policy.rule(rule_id).map_or((&[], None), |rule| {
+            (&rule.toolchain_env, rule.command_sha256.as_deref())
+        })
     }
 
     fn granted(&self, prepared: &PreparedCall) -> bool {
@@ -805,8 +809,7 @@ impl ToolRuntime {
         if self.turn.cancel.load(Ordering::Relaxed) {
             return denied(prepared, "turn cancelled before this call started");
         }
-        let toolchain_env = self.toolchain_env(auth.rule_id());
-        let command_sha256 = self.command_sha256(auth.rule_id());
+        let (toolchain_env, command_sha256) = self.command_rule_settings(prepared, auth.rule_id());
         let started = Instant::now();
         // The turn's deadline bounds every call: nothing starts past it, and a
         // program gets at most the time that remains, so a timeout means what
@@ -843,8 +846,8 @@ impl ToolRuntime {
             &bounded,
             &self.workspace,
             &self.catalog,
-            &toolchain_env,
-            command_sha256.as_deref(),
+            toolchain_env,
+            command_sha256,
             &self.turn.cancel,
             command_update,
         );
@@ -1215,32 +1218,48 @@ fn denied(prepared: &PreparedCall, reason: &str) -> Outcome {
 }
 
 fn preview(content: &str, detail: Option<&ToolDetail>) -> String {
-    let mut lines: Vec<String> = content
-        .lines()
-        .take(PREVIEW_LINES)
-        .enumerate()
-        .map(|(index, line)| {
-            let line = match detail {
-                Some(ToolDetail::Read { lines, .. }) if (1..=*lines).contains(&index) => {
-                    line.split_once(" | ").map_or(line, |(_, text)| text)
-                }
-                _ => line,
-            };
-            let mut short: String = line.chars().take(PREVIEW_LINE_CHARS).collect();
-            if short.len() < line.len() {
-                short.push('…');
+    use std::fmt::Write as _;
+
+    if content.is_empty() {
+        return "(empty)".to_string();
+    }
+    let mut out = String::with_capacity(content.len().min(PREVIEW_LINES * 80));
+    let mut remaining = content;
+    let mut shown = 0usize;
+    while shown < PREVIEW_LINES && !remaining.is_empty() {
+        let (raw_line, rest) = match memchr::memchr(b'\n', remaining.as_bytes()) {
+            Some(nl) => (&remaining[..nl], &remaining[nl + 1..]),
+            None => (remaining, ""),
+        };
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let line = match detail {
+            Some(ToolDetail::Read { lines, .. }) if (1..=*lines).contains(&shown) => {
+                line.split_once(" | ").map_or(line, |(_, text)| text)
             }
-            short
-        })
-        .collect();
-    let total = content.lines().count();
-    if total > PREVIEW_LINES {
-        lines.push(format!("… {} more lines", total - PREVIEW_LINES));
+            _ => line,
+        };
+        if shown > 0 {
+            out.push('\n');
+        }
+        if line.len() <= PREVIEW_LINE_CHARS {
+            out.push_str(line);
+        } else if let Some((cutoff, _)) = line.char_indices().nth(PREVIEW_LINE_CHARS) {
+            out.push_str(&line[..cutoff]);
+            out.push('…');
+        } else {
+            out.push_str(line);
+        }
+        remaining = rest;
+        shown += 1;
     }
-    if lines.is_empty() {
-        lines.push("(empty)".to_string());
+    if !remaining.is_empty() {
+        let more = memchr::memchr_iter(b'\n', remaining.as_bytes()).count()
+            + usize::from(!remaining.ends_with('\n'));
+        if more > 0 {
+            let _ = write!(out, "\n… {more} more lines");
+        }
     }
-    lines.join("\n")
+    out
 }
 
 fn is_parallel_read_tool(tool: &str) -> bool {

@@ -226,6 +226,7 @@ pub(super) fn collect<O: Send, E: Send>(
     })
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run(
     argv: &[String],
@@ -234,6 +235,31 @@ pub(super) fn run(
     toolchain_env: &[String],
     protocol_envelope: bool,
     diagnostics: Option<(&super::diagnostics::Request, &Path)>,
+    cancel: &AtomicBool,
+    report: impl FnMut(CommandUpdate),
+) -> Result<(String, CommandReport, CommandOutput), RunError> {
+    run_with_content_mode(
+        argv,
+        cwd,
+        timeout_secs,
+        toolchain_env,
+        protocol_envelope,
+        diagnostics,
+        true,
+        cancel,
+        report,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_with_content_mode(
+    argv: &[String],
+    cwd: &Path,
+    timeout_secs: u64,
+    toolchain_env: &[String],
+    protocol_envelope: bool,
+    diagnostics: Option<(&super::diagnostics::Request, &Path)>,
+    build_content: bool,
     cancel: &AtomicBool,
     report: impl FnMut(CommandUpdate),
 ) -> Result<(String, CommandReport, CommandOutput), RunError> {
@@ -279,8 +305,8 @@ pub(super) fn run(
             ));
         }
         let streams = CommandOutput {
-            stdout: String::from_utf8_lossy(&out).into_owned(),
-            stderr: String::from_utf8_lossy(&err).into_owned(),
+            stdout: into_utf8_lossy(out),
+            stderr: into_utf8_lossy(err),
             stdout_cut: out_cut,
             stderr_cut: err_cut,
         };
@@ -294,29 +320,64 @@ pub(super) fn run(
         };
         return Ok((content, report, output));
     }
+    let out_was_empty = out.is_empty();
+    let err_was_empty = err.is_empty();
+    let output = CommandOutput {
+        stdout: into_utf8_trimmed(out),
+        stderr: into_utf8_trimmed(err),
+        stdout_cut: out_cut,
+        stderr_cut: err_cut,
+    };
+    let content = if build_content {
+        format_content(exit_code, &output, out_was_empty, err_was_empty)
+    } else {
+        String::new()
+    };
+    Ok((content, report, output))
+}
+
+pub(super) fn format_content(
+    exit_code: Option<i32>,
+    output: &CommandOutput,
+    out_was_empty: bool,
+    err_was_empty: bool,
+) -> String {
     let mut content = match exit_code {
         Some(code) => format!("exit {code}"),
         None => "exit (killed by signal)".to_string(),
     };
-    section(&mut content, "stdout", &out, out_cut);
-    section(&mut content, "stderr", &err, err_cut);
-    if out.is_empty() && err.is_empty() {
+    section(
+        &mut content,
+        "stdout",
+        &output.stdout,
+        out_was_empty,
+        output.stdout_cut,
+    );
+    section(
+        &mut content,
+        "stderr",
+        &output.stderr,
+        err_was_empty,
+        output.stderr_cut,
+    );
+    if out_was_empty && err_was_empty {
         content.push_str(" (no output)");
     }
-    Ok((
-        content,
-        report,
-        CommandOutput {
-            stdout: String::from_utf8_lossy(&out)
-                .trim_end_matches('\n')
-                .to_string(),
-            stderr: String::from_utf8_lossy(&err)
-                .trim_end_matches('\n')
-                .to_string(),
-            stdout_cut: out_cut,
-            stderr_cut: err_cut,
-        },
-    ))
+    content
+}
+
+fn into_utf8_lossy(bytes: Vec<u8>) -> String {
+    match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
+    }
+}
+
+fn into_utf8_trimmed(bytes: Vec<u8>) -> String {
+    let mut text = into_utf8_lossy(bytes);
+    let trimmed_len = text.trim_end_matches('\n').len();
+    text.truncate(trimmed_len);
+    text
 }
 
 /// End the child and, on Unix, every process in its group, then reap it.
@@ -379,15 +440,14 @@ fn drain(
     (kept, cut, complete)
 }
 
-fn section(content: &mut String, name: &str, bytes: &[u8], cut: bool) {
-    if bytes.is_empty() {
+fn section(content: &mut String, name: &str, text: &str, was_empty: bool, cut: bool) {
+    if was_empty {
         return;
     }
     content.push_str("\n--- ");
     content.push_str(name);
     content.push('\n');
-    let text = String::from_utf8_lossy(bytes);
-    content.push_str(text.trim_end_matches('\n'));
+    content.push_str(text);
     if cut {
         content.push_str(&format!("\n[{name} truncated at {MAX_STREAM_BYTES} bytes]"));
     }

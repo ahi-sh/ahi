@@ -98,7 +98,7 @@ pub(super) fn apply_in_memory(
     text: &str,
     hunks: &[Hunk],
 ) -> Result<(String, String, usize, usize), ToolFailure> {
-    let total = text.lines().count();
+    let total = super::write_file::line_count(text);
     if let Some(hunk) = hunks.iter().find(|hunk| hunk.end > total) {
         return Err(ToolFailure {
             message: format!(
@@ -185,11 +185,12 @@ pub(super) fn run(
 }
 
 fn take_lines<'a>(remaining: &mut &'a str, count: usize) -> &'a str {
-    let bytes = remaining
-        .split_inclusive('\n')
-        .take(count)
-        .map(str::len)
-        .sum();
+    if count == 0 || remaining.is_empty() {
+        return "";
+    }
+    let bytes = memchr::memchr_iter(b'\n', remaining.as_bytes())
+        .nth(count - 1)
+        .map_or(remaining.len(), |nl| nl + 1);
     let (lines, rest) = remaining.split_at(bytes);
     *remaining = rest;
     lines

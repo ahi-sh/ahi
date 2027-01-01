@@ -137,6 +137,7 @@ pub(super) enum Arguments {
     },
     Find {
         pattern: String,
+        glob: glob::Glob,
         limit: usize,
     },
     Search {
@@ -144,6 +145,7 @@ pub(super) enum Arguments {
         literal: bool,
         ignore_case: bool,
         glob: Option<String>,
+        compiled_glob: Option<glob::Glob>,
         limit: usize,
         extract: Option<String>,
         /// Lines shown around each match, 0 to `search_files::MAX_CONTEXT`.
@@ -1115,9 +1117,10 @@ pub(super) fn prepare_with_targets(
                     && no_write,
             )?;
             let pattern = raw.pattern.ok_or(INVALID)?;
-            glob::Glob::new(&pattern).ok_or("invalid glob pattern")?;
+            let glob = glob::Glob::new(&pattern).ok_or("invalid glob pattern")?;
             Arguments::Find {
                 pattern,
+                glob,
                 limit: small(raw.limit)?.unwrap_or(find_files::DEFAULT_LIMIT),
             }
         }
@@ -1188,9 +1191,10 @@ pub(super) fn prepare_with_targets(
             if pattern.is_empty() || pattern.len() > 512 {
                 return Err("pattern must be 1 to 512 bytes");
             }
-            if let Some(glob) = &raw.glob {
-                glob::Glob::new(glob).ok_or("invalid glob pattern")?;
-            }
+            let compiled_glob = match &raw.glob {
+                Some(glob) => Some(glob::Glob::new(glob).ok_or("invalid glob pattern")?),
+                None => None,
+            };
             let context = match raw.context_lines {
                 None => 0,
                 Some(n) if n <= search_files::MAX_CONTEXT as u64 => n as usize,
@@ -1209,6 +1213,7 @@ pub(super) fn prepare_with_targets(
                 literal: raw.literal.unwrap_or(false),
                 ignore_case: raw.ignore_case.unwrap_or(false),
                 glob: raw.glob,
+                compiled_glob,
                 limit: small(raw.limit)?.unwrap_or(search_files::DEFAULT_LIMIT),
                 context,
             }
@@ -1384,7 +1389,8 @@ pub(super) fn execute(
                     } else {
                         toolchain_env
                     };
-                    run_command::run(
+                    let build_content = !(*structured_output && diagnostics.is_none());
+                    run_command::run_with_content_mode(
                         command,
                         &cwd,
                         *timeout_secs,
@@ -1393,6 +1399,7 @@ pub(super) fn execute(
                         diagnostics
                             .as_ref()
                             .map(|request| (request, workspace.cache.as_path())),
+                        build_content,
                         cancel,
                         command_update,
                     )
@@ -1559,10 +1566,14 @@ pub(super) fn execute(
                 detail: None,
             })
         }
-        Arguments::Find { pattern, limit } => {
+        Arguments::Find {
+            pattern,
+            glob,
+            limit,
+        } => {
             let path = workspace.resolve(&call.path)?;
             let (content, matches) =
-                find_files::run(workspace, &path, &call.path, pattern, *limit)?;
+                find_files::run_compiled(workspace, &path, &call.path, glob, *limit)?;
             Ok(Executed {
                 detail: Some(ToolDetail::Find {
                     pattern: pattern.clone(),
@@ -1581,6 +1592,7 @@ pub(super) fn execute(
             literal,
             ignore_case,
             glob,
+            compiled_glob,
             limit,
             context,
         } => {
@@ -1594,6 +1606,7 @@ pub(super) fn execute(
                     literal: *literal,
                     ignore_case: *ignore_case,
                     glob: glob.as_deref(),
+                    compiled_glob: compiled_glob.as_ref(),
                     limit: *limit,
                     context: *context,
                     extract: extract.as_deref(),
@@ -1716,6 +1729,7 @@ mod tests {
             find.arguments,
             Arguments::Find {
                 pattern: "*.rs".into(),
+                glob: glob::Glob::new("*.rs").unwrap(),
                 limit: 200
             }
         );
@@ -1727,6 +1741,7 @@ mod tests {
                 literal: true,
                 ignore_case: false,
                 glob: None,
+                compiled_glob: None,
                 limit: 100,
                 context: 0
             }
@@ -1741,6 +1756,7 @@ mod tests {
                 literal: false,
                 ignore_case: false,
                 glob: None,
+                compiled_glob: None,
                 limit: 100,
                 context: 0
             }
@@ -2155,6 +2171,7 @@ mod tests {
                     path: path.into(),
                     arguments: Arguments::Find {
                         pattern: pattern.into(),
+                        glob: glob::Glob::new(pattern).unwrap(),
                         limit,
                     },
                 },
@@ -2197,6 +2214,7 @@ mod tests {
                             literal,
                             ignore_case,
                             glob: glob.map(str::to_string),
+                            compiled_glob: glob.and_then(glob::Glob::new),
                             limit,
                             context: 0,
                         },
@@ -2632,6 +2650,7 @@ mod tests {
                         literal: true,
                         ignore_case: false,
                         glob: None,
+                        compiled_glob: None,
                         limit,
                         context,
                     },
@@ -3009,6 +3028,7 @@ mod tests {
                 path: abs(""),
                 arguments: Arguments::Find {
                     pattern: "*.txt".into(),
+                    glob: glob::Glob::new("*.txt").unwrap(),
                     limit: 200,
                 },
             },
@@ -3025,6 +3045,7 @@ mod tests {
                     literal: true,
                     ignore_case: false,
                     glob: None,
+                    compiled_glob: None,
                     limit: 100,
                     context: 0,
                 },
@@ -4156,6 +4177,7 @@ mod timing {
                 literal: true,
                 ignore_case: false,
                 glob: None,
+                compiled_glob: None,
                 limit: 500,
                 context: 0,
             };
@@ -4173,6 +4195,7 @@ mod timing {
                 literal: false,
                 ignore_case: false,
                 glob: Some("*.rs"),
+                compiled_glob: None,
                 limit: 500,
                 context: 0,
             };

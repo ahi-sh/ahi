@@ -297,26 +297,28 @@ pub(super) fn run(
                     message: format!("{}: {msg}", entry.path),
                     ran: None,
                 })?;
-                let matches = text.matches(old.as_str()).count();
-                if matches == 0 {
-                    return Err(ToolFailure {
-                        message: format!("{}: old text not found", entry.path),
-                        ran: None,
-                    });
-                }
-                if matches > 1 && !*replace_all {
-                    return Err(ToolFailure {
-                        message: format!(
-                            "{}: old text matched {matches} times; include more context or set replace_all",
-                            entry.path
-                        ),
-                        ran: None,
-                    });
-                }
-                let after = if *replace_all {
-                    text.replace(old.as_str(), new.as_str())
-                } else {
-                    text.replacen(old.as_str(), new.as_str(), 1)
+                let (after, matches) = match super::edit_file::replace_single_pass(
+                    &text,
+                    old.as_str(),
+                    new.as_str(),
+                    *replace_all,
+                ) {
+                    Ok(ok) => ok,
+                    Err(0) => {
+                        return Err(ToolFailure {
+                            message: format!("{}: old text not found", entry.path),
+                            ran: None,
+                        });
+                    }
+                    Err(matches) => {
+                        return Err(ToolFailure {
+                            message: format!(
+                                "{}: old text matched {matches} times; include more context or set replace_all",
+                                entry.path
+                            ),
+                            ran: None,
+                        });
+                    }
                 };
                 let added = line_count(new) * matches;
                 let removed = line_count(old) * matches;

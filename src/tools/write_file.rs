@@ -126,7 +126,7 @@ pub(super) fn read_text(path: &Path) -> Result<String, &'static str> {
 
 /// Lines in `text`: newline count, plus one for a final unterminated line.
 pub(super) fn line_count(text: &str) -> usize {
-    let newlines = text.matches('\n').count();
+    let newlines = memchr::memchr_iter(b'\n', text.as_bytes()).count();
     if text.is_empty() || text.ends_with('\n') {
         newlines
     } else {
@@ -135,10 +135,12 @@ pub(super) fn line_count(text: &str) -> usize {
 }
 
 fn hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     let digest = Sha256::digest(bytes);
     let mut out = String::with_capacity(64);
     for byte in digest {
-        out.push_str(&format!("{byte:02x}"));
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
     }
     out
 }
