@@ -16,7 +16,7 @@ checksum = "50728490b66730cd4c31f60e94bcc7e28cbbecd088a0896fa4356eae549dbcaf"
 
 [[package]]
 name = "ahi"
-version = "0.50.0"
+version = "0.51.0"
 dependencies = [
  "ahi-agent",
  "ahi-durable",
